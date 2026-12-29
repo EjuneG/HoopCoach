@@ -20,6 +20,7 @@ from .primitives import (
     blizzard_camp_lv3_fri_heal,
     blizzard_is_final_train,
     blizzard_next_building_cost,
+    estimate_shop_window_stamina_room,
     get_active_nightly_ps_regen,
     get_blizzard_enhance_mat_bonus,
     get_blizzard_lamp_info,
@@ -193,12 +194,21 @@ def get_blizzard_schedule_context(
             exp_r not in blocked_next_lamp_rounds
             and not blizzard_is_final_train(state, exp_r, int(state.get("round", 1) or 1))
         )
-        if lamp_next_ev == 6101002 and can_pop_lamp_next:
+        if lamp_next_ev == 6101001 and can_pop_lamp_next:
+            weekday_next_turn_choice_heal = 30
+            weekday_heal_note = "🏮薪火之灯50熟：下训前可触发回体(+30体/+30金)"
+        elif lamp_next_ev == 6101002 and can_pop_lamp_next:
             weekday_next_turn_choice_heal = 40
             weekday_heal_note = "🏮薪火之灯50熟：下训前可触发回体(+40体/+40金)"
+        elif lamp_next_ev == 6101003 and can_pop_lamp_next:
+            weekday_next_turn_choice_heal = 50
+            weekday_heal_note = "🏮薪火之灯70熟：下训前可触发事件(+50体/+40金)"
         elif lamp_next_ev == 6101004 and can_pop_lamp_next:
             weekday_next_turn_choice_heal = 70
             weekday_heal_note = "🏮薪火之灯70熟：下训前可触发事件(+70体/上限+100)"
+        elif lamp_next_ev == 6101005 and can_pop_lamp_next:
+            weekday_next_turn_choice_heal = 50
+            weekday_heal_note = "🏮薪火之灯满熟：下训前可触发事件(+50体/+40金)"
         elif lamp_next_ev == 6101006 and can_pop_lamp_next:
             weekday_next_turn_choice_heal = 70
             weekday_heal_note = "🏮薪火之灯满熟：下训前可触发事件(+70体/+50金)"
@@ -305,8 +315,15 @@ def get_blizzard_schedule_context(
             hud_lookahead = "🎓 终店不刷新 · 余钱留决赛前清仓"
 
     # 薪火之灯待弹回体事件平滑下调下周买药目标（防溢体）
-    if next_week_trains > 0 and lamp_next_ev in (6101002, 6101004, 6101006):
-        lamp_heal_est = {6101002: 40, 6101004: 60, 6101006: 70}[lamp_next_ev]
+    if next_week_trains > 0 and lamp_next_ev in (6101001, 6101002, 6101003, 6101004, 6101005, 6101006):
+        lamp_heal_est = {
+            6101001: 30,
+            6101002: 40,
+            6101003: 50,
+            6101004: 60,
+            6101005: 50,
+            6101006: 70,
+        }[lamp_next_ev]
         if lamp_heal_est >= 60:
             target_pot_ps = min(target_pot_ps, 98 if week_no != 3 else 112)
             safe_ps_floor = min(safe_ps_floor, 68 if week_no != 3 else 84)
@@ -326,7 +343,7 @@ def get_blizzard_schedule_context(
     lineup_cids = set(state.get("teammate_char_ids") or [])
     if state.get("main_char_id"):
         lineup_cids.add(state.get("main_char_id"))
-    if (1012 in lineup_cids or 1009 in lineup_cids) and next_week_trains >= 2 and lamp_next_ev != 6101006:
+    if (1012 in lineup_cids or 1009 in lineup_cids) and next_week_trains >= 2 and lamp_next_ev not in (6101005, 6101006):
         ps_cap_ctx = get_ps_max(state)
         safe_ps_floor = min(115, safe_ps_floor + 6)
         target_pot_ps = min(ps_cap_ctx, target_pot_ps + 6)
@@ -701,8 +718,8 @@ def resolve_stamina_potential_curve(
         b2 = min(cap, 75 + low_lamp_shift)
         raw_target = int(ctx.get("target_pot_ps", 110))
         lamp_next_ev = str(ctx.get("lamp_next_event") or "") if is_bliz_vps else ""
-        has_queued_lamp_heal = lamp_next_ev in ("6101002", "6101004", "6101006")
-        has_queued_big_lamp_heal = lamp_next_ev in ("6101004", "6101006")
+        has_queued_lamp_heal = lamp_next_ev in ("6101001", "6101002", "6101003", "6101004", "6101005", "6101006")
+        has_queued_big_lamp_heal = lamp_next_ev in ("6101003", "6101004", "6101005", "6101006")
         has_queued_heal_ev = bool(ctx.get("queued_id70") or ctx.get("queued_id71") or has_queued_lamp_heal)
         expand_weeks = (2, 3, 4, 5) if is_bliz_vps else (2, 3, 4)
         if cap > ps_cap and week_no in expand_weeks and not has_queued_heal_ev:
@@ -935,6 +952,219 @@ def calc_stamina_potential_delta(
         pre_train_buffer=pre_train_buffer,
     )
     return round(v_end - v_start, 2)
+
+
+def _eval_shelf_buffered_curve_value(
+    ps: int,
+    curve: dict,
+    gap_room: int,
+    shelf_potions: list[tuple[int, float]],
+) -> float:
+    """
+    在同源跨日延展凹势曲线 V_ext(x) 上计算有限货架稳药库存的精确上确界卷积（凹包络）：
+        V*(x) = max_{0 <= q_i <= Q_i} [ V_ext(x + sum q_i) - sum c_i * q_i ]
+    - 严格连续、单调非减、保持离散凹性 (Δ²V* <= 0) 与同回合 Telescoping 零重复计价；
+    - 免费药 (c=0) 精确退化为跨日活期血库右移，廉价药 (c>0) 自动按单位成本截平高于 c 的边际斜率且绝不压塌高价段；
+    - 无可用稳药或所有稳药单位成本 >= 曲线最高斜率时严格退化为原版 V_ps(ps)。
+    """
+    cap = int(curve["cap"])
+    use_five = bool(curve["use_five_seg"])
+    b1, b2, b3, b4 = int(curve["b1"]), int(curve["b2"]), int(curve["b3"]), int(curve["b4"])
+    s1, s2, s3, s4, s5 = (
+        float(curve["s1"]),
+        float(curve["s2"]),
+        float(curve["s3"]),
+        float(curve["s4"]),
+        float(curve["s5"]),
+    )
+    g_room = max(0, int(gap_room or 0))
+    cap_eff = cap + g_room
+
+    # 构建严格单调分段 (seg_end, slope)
+    segs: list[tuple[int, float]] = [(b1, s1)]
+    if b2 > b1:
+        segs.append((b2, s2))
+    if b3 > b2:
+        segs.append((b3, s3))
+    if use_five:
+        if b4 > b3:
+            segs.append((b4, s4))
+        b_last = b4
+        s_healthy = s4
+        s_near_cap = s5
+    else:
+        b_last = b3
+        s_healthy = s3
+        s_near_cap = s4
+
+    if g_room > 0:
+        tail_w = max(0, cap - b_last)
+        b_tail_start = max(b_last, cap_eff - tail_w)
+        s_bank = 0.0 if s_near_cap <= 0.0 else round(min(s_healthy, max(s_near_cap, s_healthy * 0.65)), 2)
+        if b_tail_start > b_last:
+            segs.append((b_tail_start, s_bank))
+        if cap_eff > b_tail_start:
+            segs.append((cap_eff, s_near_cap))
+    elif cap > b_last:
+        segs.append((cap, s_near_cap))
+
+    x_raw = max(0, min(cap, int(ps)))
+    cur_x = min(cap_eff, x_raw + int(curve.get("eff_auto_shift", 0) or 0))
+
+    # 1. 基础点 V_ext(cur_x)
+    v = 0.0
+    prev_e = 0
+    for seg_e, seg_s in segs:
+        if cur_x <= prev_e:
+            break
+        w_seg = min(cur_x, seg_e) - prev_e
+        if w_seg > 0:
+            v += w_seg * seg_s
+        prev_e = seg_e
+
+    # 2. 按单位边际成本 c_i 从低到高贪心消耗有限库存 Q_i（仅当段斜率 > c_i 时兑现）
+    ordered_pots = sorted(
+        (
+            (int(q_ps), max(0.0, float(u_cost)))
+            for q_ps, u_cost in shelf_potions
+            if int(q_ps or 0) > 0
+        ),
+        key=lambda item: item[1],
+    )
+    seg_idx = 0
+    n_segs = len(segs)
+    while seg_idx < n_segs and cur_x >= segs[seg_idx][0]:
+        seg_idx += 1
+
+    for rem_q, u_cost in ordered_pots:
+        while rem_q > 0 and seg_idx < n_segs:
+            seg_e, seg_s = segs[seg_idx]
+            if cur_x >= seg_e:
+                seg_idx += 1
+                continue
+            if seg_s <= u_cost + 1e-9:
+                break
+            take = min(rem_q, seg_e - cur_x)
+            v += take * (seg_s - u_cost)
+            cur_x += take
+            rem_q -= take
+            if cur_x >= seg_e:
+                seg_idx += 1
+
+    return round(v, 2)
+
+
+def calc_stamina_potential_with_shelf_buffer(
+    ps: int,
+    state: dict,
+    *,
+    shelf_potions: Optional[list[tuple[int, float]]] = None,
+    shelf_rem_rounds: int = 1,
+    extra_w_gain: int = 0,
+    cap_override: Optional[int] = None,
+    sched_ctx: Optional[dict] = None,
+    is_weekend: Optional[bool] = None,
+    strategy: Optional[dict] = None,
+    vps_scale_override: Optional[float] = None,
+    pre_train_buffer: int = 0,
+) -> float:
+    """
+    感知货架可随时兑现免费/超低价稳药后的平日体力势能 V*(ps)：
+    - 无可用货架药缓冲或处于周末曲线时严格退化为 calc_stamina_potential（零漂移）；
+    - 仅由平日训练打分显式传入 shelf_potions，绝不污染买药自身估值、周末 DP 与剧情事件血库。
+    """
+    if not shelf_potions or bool(is_weekend):
+        return calc_stamina_potential(
+            ps,
+            state,
+            extra_w_gain=extra_w_gain,
+            cap_override=cap_override,
+            sched_ctx=sched_ctx,
+            is_weekend=is_weekend,
+            strategy=strategy,
+            vps_scale_override=vps_scale_override,
+            pre_train_buffer=pre_train_buffer,
+        )
+    curve = resolve_stamina_potential_curve(
+        state,
+        extra_w_gain=extra_w_gain,
+        cap_override=cap_override,
+        sched_ctx=sched_ctx,
+        is_weekend=is_weekend,
+        strategy=strategy,
+        vps_scale_override=vps_scale_override,
+        pre_train_buffer=pre_train_buffer,
+    )
+    if curve is None:
+        return 0.0
+    gap_room = estimate_shop_window_stamina_room(state, max(1, int(shelf_rem_rounds or 1)))
+    return _eval_shelf_buffered_curve_value(ps, curve, gap_room, shelf_potions)
+
+
+def calc_stamina_potential_delta_with_shelf_buffer(
+    start_ps: int,
+    end_ps: int,
+    state: dict,
+    *,
+    shelf_potions: Optional[list[tuple[int, float]]] = None,
+    shelf_rem_rounds: int = 1,
+    extra_w_gain: int = 0,
+    cap_override: Optional[int] = None,
+    sched_ctx: Optional[dict] = None,
+    is_weekend: Optional[bool] = None,
+    strategy: Optional[dict] = None,
+    vps_scale_override: Optional[float] = None,
+    pre_train_buffer: int = 0,
+) -> float:
+    """
+    感知货架可随时兑现免费/超低价稳药后的平日单步体力势能增量 V*(end_ps) - V*(start_ps)：
+    - 严守物理单调护栏：有货架药绝不会令正回体更值钱，也绝不会令扣体更痛；
+    - 无货架药缓冲或周末模式下与 calc_stamina_potential_delta 严格逐比特一致。
+    """
+    raw_delta = calc_stamina_potential_delta(
+        start_ps,
+        end_ps,
+        state,
+        extra_w_gain=extra_w_gain,
+        cap_override=cap_override,
+        sched_ctx=sched_ctx,
+        is_weekend=is_weekend,
+        strategy=strategy,
+        vps_scale_override=vps_scale_override,
+        pre_train_buffer=pre_train_buffer,
+    )
+    if not shelf_potions or bool(is_weekend) or int(start_ps) == int(end_ps):
+        return raw_delta
+    v_end = calc_stamina_potential_with_shelf_buffer(
+        end_ps,
+        state,
+        shelf_potions=shelf_potions,
+        shelf_rem_rounds=shelf_rem_rounds,
+        extra_w_gain=extra_w_gain,
+        cap_override=cap_override,
+        sched_ctx=sched_ctx,
+        is_weekend=is_weekend,
+        strategy=strategy,
+        vps_scale_override=vps_scale_override,
+        pre_train_buffer=pre_train_buffer,
+    )
+    v_start = calc_stamina_potential_with_shelf_buffer(
+        start_ps,
+        state,
+        shelf_potions=shelf_potions,
+        shelf_rem_rounds=shelf_rem_rounds,
+        extra_w_gain=extra_w_gain,
+        cap_override=cap_override,
+        sched_ctx=sched_ctx,
+        is_weekend=is_weekend,
+        strategy=strategy,
+        vps_scale_override=vps_scale_override,
+        pre_train_buffer=pre_train_buffer,
+    )
+    adj = round(v_end - v_start, 2)
+    if int(end_ps) > int(start_ps):
+        return round(max(0.0, min(raw_delta, adj)), 2)
+    return round(min(0.0, max(raw_delta, adj)), 2)
 
 
 def get_stamina_unit_ev(state: dict, ps_override: int = None, *, strategy: Optional[dict] = None) -> float:

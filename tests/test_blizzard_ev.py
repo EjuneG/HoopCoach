@@ -9786,5 +9786,279 @@ class TestBlizzardStormGuaranteedMaterialsAndFakeGreatReserve(unittest.TestCase)
         self.assertLessEqual(ev_locked, ev_cold)
 
 
+class TestShelfPotionStaminaBufferAndFlipFix(unittest.TestCase):
+    """2026-12-30 R24 实机复现：货架免费/廉价稳药体力势能缓冲 + 下游买药翻盘对照组与标尺一致性回归。"""
+
+    def _store_strat(self) -> dict:
+        strat = ev.load_strategy("store_flow")
+        strat["_focus_override"] = (None, 1.0)
+        return strat
+
+    def _make_r24_state(self, **overrides) -> dict:
+        st = {
+            "chapter_cfg_id": 6,
+            "season_id": 2,
+            "exp_round": 24,  # W4 周三（距周一 R29 刷店还有 5 天）
+            "round": 17,
+            "round_type": 1,
+            "weekend_day": 0,
+            "ps": 85,
+            "max_ps": 130,
+            "gold": 653,
+            "main_char_id": 1011,  # 羽田朱志香
+            "teammate_char_ids": [1019, 1045, 1041, 1038],  # 名雪 / 白神 / 岚山 / 降旗
+            "char_talents": {1019: {10192: 1}, 1041: {}, 1011: {}, 1045: {}, 1038: {}},
+            "props": {101: 720, 102: 680, 103: 650, 104: 700, 105: 660, 106: 690},
+            "prop_max": {k: 1800 for k in range(101, 107)},
+            "building_levels_by_mat": {21: 6, 22: 7, 23: 6},
+            "building_materials": {21: 12, 22: 8, 23: 10},
+            "store_ppa": {0: 0, 1: 0, 2: 20, 3: 30, 4: 30, 5: 30},
+            "store_extra_effect_pct": 12,  # eff66 +12% -> 31000 单瓶 +22 体，2 瓶 +44 体
+            "item_restock_tbl": {},
+            "temperature": 2,
+            "active_states": set(),
+            "state_rounds": {},
+            "supactor_trammel": {11010: 85, 32003: 90, 16004: 100, 35002: 100, 36004: 100},
+            "store_items": [
+                {"id": 31000, "num": 2, "price": 0, "orig_price": 30},   # 2 瓶名雪折 0 金精力饮料 (+22 体/瓶)
+                {"id": 31018, "num": 2, "price": 30, "orig_price": 30},  # 5 种 30 金属性货（R24 零 ΔPPA 可无损清槽）
+                {"id": 31022, "num": 2, "price": 30, "orig_price": 30},
+                {"id": 31026, "num": 2, "price": 30, "orig_price": 30},
+                {"id": 31030, "num": 2, "price": 30, "orig_price": 30},
+                {"id": 31034, "num": 2, "price": 30, "orig_price": 30},
+            ],
+        }
+        st.update(overrides)
+        return st
+
+    def test_r24_shelf_free_potion_ranks_body_train_above_iq_and_blocks_false_flip(self):
+        """R24 实机端到端：85/130 体 + 2 瓶 0 金精力饮料下，4号·体能直接排第 1，且商店绝不触发先买药再训与清槽大扫货。"""
+        strat = self._store_strat()
+        st = self._make_r24_state()
+
+        # 构造使 4号·体能 纯面板收益领先 6号·意识 约 +24~28 EV（含小灯合训，无缓冲时会因 27.0 体力势能差被 6号·意识 反超）
+        cmd_body = _make_cmd(
+            4,
+            gains={104: 34, 102: 14},
+            ps=-30,
+            fail_rate=0,
+            mate_ids=[1011],
+            mate_count=1,
+            has_xiaodeng=True,
+            currency_tbl={22: 29},
+        )
+        cmd_iq = _make_cmd(
+            6,
+            gains={106: 29, 104: 12},
+            ps=6,
+            fail_rate=0,
+            mate_ids=[1041],
+            mate_count=1,
+            currency_tbl={23: 25},
+        )
+        cmds = [cmd_body, cmd_iq]
+
+        # 对照：抽空货架药时，6号·意识 因未感知血库压过 4号·体能（复现原始现象）
+        st_no_pot = dict(st, store_items=[it for it in st["store_items"] if it["id"] != 31000])
+        scored_no_pot = ev.score_training_turn(st_no_pot, cmds, strat)
+        by_idx_no_pot = {x["idx"]: x for x in scored_no_pot}
+        self.assertGreater(
+            by_idx_no_pot[4]["non_ps_score"] - by_idx_no_pot[6]["non_ps_score"],
+            20.0,
+            f"测试前置条件应满足 4号·体能 纯面板显著领先 6号·意识: {by_idx_no_pot}",
+        )
+        self.assertEqual(
+            scored_no_pot[0]["idx"],
+            6,
+            f"无货架药对照应复现 6号·意识 凭 27.0 体力势能差压过 4号·体能: {scored_no_pot}",
+        )
+
+        # 修复后（带 2 瓶 0 金精力饮料）：4号·体能 扣体罚分合理收窄、6号·意识 不再被虚捧，4号·体能 稳居第 1
+        scored = ev.score_training_turn(st, cmds, strat)
+        by_idx = {x["idx"]: x for x in scored}
+        self.assertEqual(scored[0]["idx"], 4, f"R24 有 2 瓶 0 金药缓冲时 4号·体能 应直接排第 1: {scored}")
+        self.assertGreater(by_idx[4]["score"] - by_idx[6]["score"], 5.0)
+        self.assertGreater(by_idx[4]["score"], by_idx_no_pot[4]["score"] + 5.0)
+        self.assertLess(by_idx[6]["score"], by_idx_no_pot[6]["score"] - 1.0)
+
+        # 商店建议：绝不触发先买药再训，也绝不引爆岚山清槽大扫货
+        pot_adv = ev.eval_weekday_stamina_potion_advice(st, st["store_items"], scored_cmds=scored, strategy=strat)
+        self.assertIsNone(pot_adv, f"R24 85体 0%失败率绝不应提示先买药再训: {pot_adv}")
+        shop_items = ev.extract_weekday_shop_items(st, scored_cmds=scored, strategy=strat)
+        self.assertFalse(
+            any(x.get("kind") in ("potion", "stat") for x in shop_items),
+            f"R24 不得触发买药与连环清槽扫货: {shop_items}",
+        )
+
+    def test_downstream_self_delay_and_scale_unity_blocks_false_flip_independently(self):
+        """下游独立止损：即便上游输入仍把 6号·意识 排第 1、4号·体能(0%失败)排第 2，补齐裸训对照+统一标尺后仍绝不误推买药。"""
+        strat = self._store_strat()
+        st = self._make_r24_state()
+        scored_forced = [
+            {
+                "idx": 6,
+                "name": "6号·意识",
+                "score": 82.6,
+                "raw_zero_fail_score": 82.6,
+                "sat_risk_ev": 0.0,
+                "reasons": "回体+6",
+                "cmd": {"fail_rate": 0, "ps": 6},
+            },
+            {
+                "idx": 4,
+                "name": "4号·体能",
+                "score": 82.0,
+                "raw_zero_fail_score": 82.0,
+                "sat_risk_ev": 0.0,
+                "reasons": "",
+                "cmd": {"fail_rate": 0, "ps": -30},
+            },
+        ]
+        pot_adv = ev.eval_weekday_stamina_potion_advice(st, st["store_items"], scored_cmds=scored_forced, strategy=strat)
+        self.assertIsNone(
+            pot_adv,
+            f"85体 0% 失败率今日裸训 4号·体能 + 明日喝药与今日喝药等价，绝不可误触翻盘买药: {pot_adv}",
+        )
+
+    def test_arashiyama_high_slot_cost_zero_gold_potion_does_not_flatten_stamina(self):
+        """护栏验证：R22 营舍即将升 Lv6（高 ΔPPA 禁清槽且占槽成本 >20 EV）时，占槽 0 金药绝不白白压低体力估值。"""
+        strat = self._store_strat()
+        st_r22 = self._make_r24_state(
+            exp_round=22,
+            round=15,
+            ps=85,
+            gold=920,
+            building_levels_by_mat={21: 5, 22: 6, 23: 4},
+            building_materials={21: 31, 22: 40, 23: 13},
+            store_items=[
+                {"id": 31000, "num": 2, "price": 0, "orig_price": 30},
+                {"id": 31037, "num": 1, "price": 100, "orig_price": 100},
+                {"id": 31013, "num": 1, "price": 100, "orig_price": 100},
+                {"id": 31012, "num": 1, "price": 70, "orig_price": 70},
+                {"id": 31020, "num": 1, "price": 70, "orig_price": 70},
+                {"id": 31024, "num": 1, "price": 70, "orig_price": 70},
+            ],
+        )
+        st_r22_no_pot = dict(st_r22, store_items=[it for it in st_r22["store_items"] if it["id"] != 31000])
+        cmds = [
+            _make_cmd(4, gains={104: 34, 102: 14}, ps=-30, fail_rate=0),
+            _make_cmd(6, gains={106: 29, 104: 12}, ps=6, fail_rate=0),
+        ]
+        s_with = {x["idx"]: x["score"] for x in ev.score_training_turn(st_r22, cmds, strat)}
+        s_without = {x["idx"]: x["score"] for x in ev.score_training_turn(st_r22_no_pot, cmds, strat)}
+        self.assertEqual(s_with[4], s_without[4], "高槽损占槽药不得压低 4号·体能 扣体势能")
+        self.assertEqual(s_with[6], s_without[6], "高槽损占槽药不得压低 6号·意识 回体势能")
+
+    def test_positive_controls_low_ps_passive_line_and_refresh_eve_still_trigger(self):
+        """正向对照：低体高失败率、望月体力线破线、周五保周六门槛、刷店前夜均照常灵敏触发买药。"""
+        strat = self._store_strat()
+
+        # 1) 低体高失败率（45 体，4号·体能 22% 失败率）：买药救训与岚山方案 B 照常触发
+        st_low = self._make_r24_state(ps=45)
+        scored_low = [
+            {"idx": 6, "name": "6号·意识", "score": 78.0, "raw_zero_fail_score": 78.0, "sat_risk_ev": 0.0, "reasons": "", "cmd": {"fail_rate": 0, "ps": 6}},
+            {"idx": 4, "name": "4号·体能", "score": 45.0, "raw_zero_fail_score": 118.0, "sat_risk_ev": 0.0, "reasons": "失败率22%", "cmd": {"fail_rate": 22, "ps": -26}},
+        ]
+        adv_low = ev.eval_weekday_stamina_potion_advice(st_low, st_low["store_items"], scored_cmds=scored_low, strategy=strat)
+        self.assertIsNotNone(adv_low, f"45体高失败大训必须正常触发买药救训: {adv_low}")
+        self.assertEqual(adv_low["pot"]["id"], 31000)
+
+        # 2) 0% 失败但带 1012 望月透且当前已跌破望月体力线（ps=52 < 59）：买药保线照常放行
+        st_mo = self._make_r24_state(
+            ps=52,
+            teammate_char_ids=[1012, 1019, 1045, 1038],  # 无岚山、带 1012 望月透
+            char_talents={1012: {}, 1019: {10192: 1}, 1011: {}, 1045: {}, 1038: {}},
+            store_items=[{"id": 31000, "num": 1, "price": 0, "orig_price": 30}],
+        )
+        scored_mo = [
+            {"idx": 6, "name": "6号·意识", "score": 82.0, "raw_zero_fail_score": 82.0, "sat_risk_ev": 0.0, "reasons": "", "cmd": {"fail_rate": 0, "ps": 6}},
+            {"idx": 4, "name": "4号·体能", "score": 80.5, "raw_zero_fail_score": 80.5, "sat_risk_ev": 0.0, "reasons": "", "cmd": {"fail_rate": 0, "ps": -26}},
+        ]
+        adv_mo = ev.eval_weekday_stamina_potion_advice(st_mo, st_mo["store_items"], scored_cmds=scored_mo, strategy=strat)
+        self.assertIsNotNone(adv_mo, f"0%失败但已跌破望月线时，喝药保线应正常放行: {adv_mo}")
+        self.assertEqual(adv_mo["kind"], "passive")
+
+        # 3) 0% 失败但周五进周六百目鬼 <49 体风险（sat_risk_ev=35.0）：买药保周六照常放行
+        st_fri_sat = self._make_r24_state(
+            exp_round=26,
+            round=19,
+            ps=68,
+            teammate_char_ids=[1013, 1019, 1045, 1038],
+            building_levels_by_mat={21: 2, 22: 7, 23: 6},  # 营舍 <Lv3 无周五+20回体
+            store_items=[{"id": 30049, "num": 1, "price": 0}],
+        )
+        scored_fri_sat = [
+            {"idx": 6, "name": "6号·意识", "score": 80.0, "raw_zero_fail_score": 80.0, "sat_risk_ev": 0.0, "reasons": "", "cmd": {"fail_rate": 0, "ps": 6}},
+            {"idx": 4, "name": "4号·体能", "score": 76.0, "raw_zero_fail_score": 76.0, "sat_risk_ev": 35.0, "reasons": "周六加训低体风险(-35)", "cmd": {"fail_rate": 0, "ps": -26}},
+        ]
+        adv_sat = ev.eval_weekday_stamina_potion_advice(st_fri_sat, st_fri_sat["store_items"], scored_cmds=scored_fri_sat, strategy=strat)
+        self.assertIsNotNone(adv_sat, f"0%失败但触及周六低体风险时，喝药解除风险应正常放行: {adv_sat}")
+
+        # 4) 刷店前夜（R09）：上游不给跨日缓冲、下游不扣明日延迟对照，照常买药不浪费货架
+        st_r09 = self._make_r24_state(
+            exp_round=9,
+            round=7,
+            ps=76,
+            teammate_char_ids=[1019, 1045, 1038, 1006],
+            store_items=[{"id": 30049, "num": 1, "price": 0}],
+        )
+        scored_r09 = [
+            {"idx": 6, "name": "6号·意识", "score": 82.0, "raw_zero_fail_score": 82.0, "sat_risk_ev": 0.0, "reasons": "", "cmd": {"fail_rate": 0, "ps": 6}},
+            {"idx": 4, "name": "4号·体能", "score": 76.0, "raw_zero_fail_score": 76.0, "sat_risk_ev": 0.0, "reasons": "", "cmd": {"fail_rate": 0, "ps": -26}},
+        ]
+        adv_r09 = ev.eval_weekday_stamina_potion_advice(st_r09, st_r09["store_items"], scored_cmds=scored_r09, strategy=strat)
+        self.assertIsNotNone(adv_r09, f"刷店前夜 R09 不应扣明日延迟对照，应放行免费药: {adv_r09}")
+
+    def test_shelf_buffered_potential_concavity_monotonicity_and_paid_zero_drift(self):
+        """数学不变量：货架缓冲势函数严格单调非减、离散凹、物理夹逼，且常规付费药（30/70 金）严格零漂移。"""
+        strat = self._store_strat()
+        st = self._make_r24_state(max_ps=140)
+        pots_mixed = [(44, 0.0), (22, 0.45)]
+        vals = [
+            ev.calc_stamina_potential_with_shelf_buffer(
+                p, st, shelf_potions=pots_mixed, shelf_rem_rounds=5, is_weekend=False, strategy=strat
+            )
+            for p in range(141)
+        ]
+        for p in range(140):
+            self.assertGreaterEqual(vals[p + 1], vals[p] - 1e-6, f"非单调: p={p}")
+        for p in range(1, 140):
+            d_left = vals[p] - vals[p - 1]
+            d_right = vals[p + 1] - vals[p]
+            self.assertLessEqual(d_right, d_left + 0.02, f"破坏凹性: p={p}, dl={d_left}, dr={d_right}")
+
+        # 物理夹逼：有药不让回体更值钱、不让扣体更痛
+        raw_up = ev.calc_stamina_potential_delta(85, 91, st, is_weekend=False, strategy=strat)
+        adj_up = ev.calc_stamina_potential_delta_with_shelf_buffer(
+            85, 91, st, shelf_potions=pots_mixed, shelf_rem_rounds=5, is_weekend=False, strategy=strat
+        )
+        self.assertGreaterEqual(adj_up, 0.0)
+        self.assertLessEqual(adj_up, raw_up)
+
+        raw_dn = ev.calc_stamina_potential_delta(85, 55, st, is_weekend=False, strategy=strat)
+        adj_dn = ev.calc_stamina_potential_delta_with_shelf_buffer(
+            85, 55, st, shelf_potions=pots_mixed, shelf_rem_rounds=5, is_weekend=False, strategy=strat
+        )
+        self.assertLessEqual(adj_dn, 0.0)
+        self.assertGreaterEqual(adj_dn, raw_dn)
+
+        # 常规付费药（30 金/70 金）不得触发平日训练打分漂移
+        st_paid = self._make_r24_state(
+            store_items=[
+                {"id": 31000, "num": 2, "price": 30, "orig_price": 30},
+                {"id": 31002, "num": 1, "price": 70, "orig_price": 70},
+            ]
+        )
+        st_empty = self._make_r24_state(store_items=[])
+        cmds = [
+            _make_cmd(4, gains={104: 34, 102: 14}, ps=-30, fail_rate=0),
+            _make_cmd(6, gains={106: 29, 104: 12}, ps=6, fail_rate=0),
+        ]
+        self.assertEqual(
+            [x["score"] for x in ev.score_training_turn(st_paid, cmds, strat)],
+            [x["score"] for x in ev.score_training_turn(st_empty, cmds, strat)],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

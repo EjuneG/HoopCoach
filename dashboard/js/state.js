@@ -33,6 +33,7 @@ export const state = {
   plannerMode: "score",
   plannerFocus: "",
   plannerNoteTab: "borrow",
+  plannerBorrowScope: "auto",
   plannerEquipTab: "owned",
   plannerData: null,
   boxSubTab: "gap",

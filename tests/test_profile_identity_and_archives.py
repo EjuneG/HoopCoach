@@ -222,6 +222,39 @@ class TestLiveLogMirrorRoleDetection(unittest.TestCase):
                 self.assertEqual(mirror.state["active_profile_info"]["display_name"], "副号小奈")
                 self.assertEqual(ps.get_active_profile_id(base_dir=tmp), "20002")
 
+    def test_offline_replay_defaults_to_no_profile_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = os.path.join(tmp, "Downloads")
+            os.makedirs(logs_dir)
+            lp = os.path.join(logs_dir, "player_bug.txt")
+            with open(lp, "w", encoding="utf-8") as f:
+                f.write("dispatch: client.sc_enter_game { eid = 771557, uid = 771557 }\n")
+                f.write('[SDK_JF] CommitEvent {"roleId":"771557","roleName":"外服玩家"}\n')
+
+            # 默认构造（不传 profile_base_dir 也不传 track_profiles=True）：严禁写入 profiles.json 或触发切号
+            with patch.object(ps, "record_seen_profile") as mock_record:
+                with LiveLogMirror(logs_dir) as mirror:
+                    self.assertFalse(mirror._track_profiles)
+                    self.assertTrue(mirror.attach_latest())
+                    evs = mirror._feed_line("dispatch: client.sc_enter_game { eid = 856755, uid = 856755 }\n")
+                    self.assertEqual(evs, [])
+                    self.assertEqual(mirror._role_tracker.role_id, "856755")
+                mock_record.assert_not_called()
+
+            # 显式传入 track_profiles=False 时，即使带 profile_base_dir 也不落盘
+            with LiveLogMirror(logs_dir, profile_base_dir=tmp, track_profiles=False) as mirror:
+                self.assertFalse(mirror._track_profiles)
+                self.assertTrue(mirror.attach_latest())
+                self.assertEqual(mirror._role_tracker.role_id, "771557")
+                self.assertFalse(os.path.exists(ps.get_registry_path(tmp)))
+
+            # 显式传入 track_profiles=True（正式运行态）时，正常建档与切换
+            with LiveLogMirror(logs_dir, profile_base_dir=tmp, track_profiles=True) as mirror:
+                self.assertTrue(mirror._track_profiles)
+                self.assertTrue(mirror.attach_latest())
+                self.assertEqual(ps.get_primary_role_id(base_dir=tmp), "771557")
+                self.assertEqual(mirror.state["active_profile_info"]["display_name"], "外服玩家")
+
 
 class TestAnalyzerPerProfileArchiving(unittest.TestCase):
     def test_routes_primary_legacy_and_secondary_runs_without_auto_switch(self) -> None:

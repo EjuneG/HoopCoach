@@ -219,14 +219,17 @@ def eval_weekday_stamina_potion_advice(
         ps_cost = int(rescue_info.get("ps_cost", 0) or 0)
         ps_end_old = max(0, ps - ps_cost)
         ps_end_new = max(0, ps_after - ps_cost)
-        supply_vps_scale = get_weekday_supply_vps_scale(strategy)
+        is_non_fail_train_flip = (not rescue_info.get("is_fail_rescue")) and (not top_is_rest)
+        # 高危低体救训 / 翻盘免休息保留 supply_vps_scale (如 0.68) 防止商店流平日缩放连坐压杀救命药；
+        # 非高危非休息的纯训练翻盘比价必须与 zf_ev / baseline_ev 严格共用平日训练标尺，杜绝 0.68 vs 0.48 跨标尺凭空套利。
+        eff_vps_scale = None if is_non_fail_train_flip else get_weekday_supply_vps_scale(strategy)
         fri_camp_heal_p = blizzard_camp_lv3_fri_heal(state, exp_r=exp_r) if is_bliz else 0
         dv_end = calc_stamina_potential_delta(
             min(ps_cap, ps_end_old + fri_camp_heal_p),
             min(ps_cap, ps_end_new + fri_camp_heal_p),
             state,
             strategy=strategy,
-            vps_scale_override=supply_vps_scale,
+            vps_scale_override=eff_vps_scale,
         )
         price_p = int(pot.get("price", 0) or 0)
         pot_qty_p = max(1, int(pot.get("qty", 1) or 1))
@@ -281,7 +284,7 @@ def eval_weekday_stamina_potion_advice(
             and has_pending_blizzard_shop_ppa_growth(state)
         )
 
-        if not rescue_info.get("is_fail_rescue") and not top_is_rest:
+        if is_non_fail_train_flip:
             if not shop_refreshes_next:
                 ps_top_end = min(ps_cap, max(0, ps + top_cmd_ps_delta))
                 ps_top_tom = min(ps_cap, ps_top_end + gain)
@@ -290,14 +293,29 @@ def eval_weekday_stamina_potion_advice(
                     min(ps_cap, ps_top_tom + fri_camp_heal_p),
                     state,
                     strategy=strategy,
-                    vps_scale_override=supply_vps_scale,
+                    vps_scale_override=eff_vps_scale,
                 )
                 top_sat_relieved = (
                     float((top_cmd or {}).get("sat_risk_ev", 0.0) or 0.0)
                     if (ps_top_tom + fri_camp_heal_p) >= 49
                     else 0.0
                 )
-                b2_extra = max(0.0, p_hit * (dv_tom + top_sat_relieved) + stat_ev_p - gold_opp_p)
+                b2_top_delay = max(0.0, p_hit * (dv_tom + top_sat_relieved) + stat_ev_p - gold_opp_p)
+                # 同步补齐「今日直接裸训目标训练 + 明日再买同款药」等价对照组：
+                # 当 fail_rate==0 且裸训无周六低体/望月体力线惩罚时，今日先买药再训与今日裸训明日再买药终态等价
+                # （若今日先喝药撞顶溢出反而更亏），自然抵消伪翻盘增益；若裸训有失败率、破被动或周六风险则如实保留真实救场收益。
+                self_raw_ev = float(item_x.get("score", rescue_info["zf_ev"]))
+                ps_self_tom = min(ps_cap, ps_end_old + gain)
+                dv_self_tom = calc_stamina_potential_delta(
+                    min(ps_cap, ps_end_old + fri_camp_heal_p),
+                    min(ps_cap, ps_self_tom + fri_camp_heal_p),
+                    state,
+                    strategy=strategy,
+                    vps_scale_override=eff_vps_scale,
+                )
+                b2_self_total = self_raw_ev + max(0.0, p_hit * dv_self_tom + stat_ev_p - gold_opp_p)
+                b2_self_delay = max(0.0, b2_self_total - baseline_ev)
+                b2_extra = max(b2_top_delay, b2_self_delay)
                 net_val -= b2_extra
                 if is_early_ppa_pot:
                     net_val -= stat_ev_p * 0.15

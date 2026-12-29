@@ -21,9 +21,11 @@ from .primitives import (
     blizzard_camp_lv3_fri_heal,
     blizzard_is_final_train,
     calc_1200_marginal_weight,
+    calc_blizzard_cycle_expected_dppa,
     calc_raw_cap_headroom,
     calc_train_cap_proximity_mult,
     calc_train_fail_penalty,
+    get_days_until_shop_refresh,
     get_remaining_trains,
     get_store_item_meta,
     get_store_potion_effective_ps,
@@ -46,14 +48,158 @@ from .facility import (
     eval_single_card_trammel_gain_ev,
     facility_stat_cap_room_factor,
 )
-from .stamina import calc_stamina_potential_delta, get_upcoming_schedule_context
+from .stamina import (
+    calc_stamina_potential_delta,
+    calc_stamina_potential_delta_with_shelf_buffer,
+    get_upcoming_schedule_context,
+)
 from .keep_gold import calc_keep_gold_ev
-from .shop_core import find_best_stamina_potion, get_stamina_potion_meta
+from .shop_core import (
+    can_item_consume_arashiyama_slot,
+    estimate_potion_stat_ev,
+    find_best_stamina_potion,
+    get_arashiyama_restock_profile,
+    get_stamina_potion_meta,
+    gold_after_store_buy_with_hinata,
+)
+from .shop_advice import (
+    calc_arashiyama_slot_opp_cost,
+    eval_arashiyama_midweek_early_drain,
+)
 from .blizzard import (
     calc_blizzard_building_material_ev,
     calc_blizzard_temperature_ev,
     calc_blizzard_weekday_rest_material_ev,
 )
+
+
+def _collect_weekday_shelf_potion_buffer(
+    state: dict,
+    strategy: Optional[dict] = None,
+) -> tuple[list[tuple[int, float]], int]:
+    """
+    扫描平日商店货架上可随时兑现、且扣完金币机会成本与岚山补货槽损后仍具高性价比的稳定补体药缓冲：
+    - 仅在平日训练（round_type==1、非周六加训）、非刷店最后日（rem_shop >= 2）、非决赛收官训生效；
+    - 仅纳入 0 金免费稳药（白神特制饮料 / 名雪折 0 金稳药 / 剩余 >=2 回合的买单期 0 金药）与雪原大额折后极廉价稳药 (<=15 金且不破底仓)；
+    - 严扣金币机会成本与 1041 岚山占槽成本（按直接吞槽与清满槽再喝的较小真实槽损折算），高 ΔPPA 占槽药绝不虚压体力估值；
+    - 返回 `(shelf_potions, effective_rem_rounds)`，其中每项为 `(total_ps, unit_cost_ev_per_ps)`。
+    """
+    if int(state.get("round_type", 1) or 1) != 1 or bool(state.get("weekend_train")):
+        return [], 1
+    store_items = state.get("store_items") or []
+    if not store_items:
+        return [], 1
+    rem_shop = get_days_until_shop_refresh(state)
+    if rem_shop < 2:
+        return [], 1
+    exp_r = infer_exp_round(state)
+    is_bliz = is_blizzard_chapter(state)
+    if is_bliz:
+        if blizzard_is_final_train(state, exp_r, int(state.get("round", 1) or 1)):
+            return [], 1
+        if int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 40:
+            return [], 1
+    if exp_r >= 45:
+        return [], 1
+
+    gold = int(state.get("gold", 0) or 0)
+    gold_reserve, _ = get_weekday_gold_reserve(state, strategy=strategy)
+    spendable_gold = max(0, gold - int(gold_reserve or 0))
+    active_states = state.get("active_states") or set()
+    state_rounds = state.get("state_rounds") or {}
+    has_free_spree = 377 in active_states
+    free_spree_rem = max(1, int(state_rounds.get(377, 1) or 1)) if has_free_spree else rem_shop
+
+    arashi_prof = get_arashiyama_restock_profile(state)
+    arashi_active = bool(arashi_prof.get("active") and int(arashi_prof.get("rem_total", 0)) > 0)
+    arashi_dppa = None
+
+    entries: list[tuple[int, float]] = []
+    total_ps_w = 0
+    weighted_rem = 0
+    for it in store_items:
+        if not isinstance(it, dict) or not is_store_item_buyable(it):
+            continue
+        iid = int(it.get("id", 0) or 0)
+        price = int(it.get("price", 0) or 0)
+        num = max(0, int(it.get("num", 0) or 0))
+        if iid <= 0 or num <= 0:
+            continue
+        if price > 0 and not (is_bliz and price <= 15 and spendable_gold >= price):
+            continue
+        meta = get_stamina_potion_meta(iid, price, state=state)
+        if not meta or meta.get("cat") != "stamina":
+            continue
+        if bool(meta.get("is_gamble", False)) or float(meta.get("stat_delta", 0) or 0) < 0.0:
+            continue
+        if price > 0 and bool(meta.get("uses_store_ppa", False)):
+            continue
+        eff_ps, _ = get_store_potion_effective_ps(meta, state)
+        if eff_ps <= 0:
+            continue
+        is_shira_free = bool(meta.get("is_shirakami_free", False))
+        orig_p = int(it.get("orig_price", meta.get("orig_price", 0)) or 0)
+        item_rem = min(rem_shop, free_spree_rem) if (price == 0 and has_free_spree and not is_shira_free and orig_p > 0) else rem_shop
+        if item_rem < 2:
+            continue
+
+        cnt = min(num, 4) if price == 0 else min(num, 2, spendable_gold // max(1, price))
+        if cnt <= 0:
+            continue
+        tot_ps = eff_ps * cnt
+
+        if price > 0:
+            gold_opp_1 = max(
+                0.0,
+                calc_keep_gold_ev(gold, state, strategy=strategy)
+                - calc_keep_gold_ev(
+                    gold_after_store_buy_with_hinata(gold, price, state, step_buys=1),
+                    state,
+                    strategy=strategy,
+                ),
+            )
+            stat_ev_1 = float(estimate_potion_stat_ev(meta, state, strategy=strategy) or 0.0)
+            base_unit_cost = max(0.0, (gold_opp_1 - stat_ev_1) / float(eff_ps))
+        else:
+            base_unit_cost = 0.0
+
+        slot_unit_cost = 0.0
+        if arashi_active and can_item_consume_arashiyama_slot(it, state, profile=arashi_prof):
+            if arashi_dppa is None:
+                arashi_dppa = calc_blizzard_cycle_expected_dppa(state)
+            slot_opp_1 = float(
+                calc_arashiyama_slot_opp_cost(
+                    state,
+                    store_items,
+                    [{"id": iid, "qty": 1, "price": price}],
+                    strategy=strategy,
+                    expected_dppa=arashi_dppa,
+                )
+                or 0.0
+            )
+            if slot_opp_1 > 0.0:
+                slot_unit_cost = slot_opp_1 / float(eff_ps)
+                drain_res = eval_arashiyama_midweek_early_drain(
+                    state,
+                    store_items,
+                    price,
+                    strategy=strategy,
+                    expected_dppa=arashi_dppa,
+                    exclude_item_ids={iid},
+                )
+                if drain_res.get("feasible"):
+                    clear_cost = max(0.0, float(drain_res.get("early_clear_cost", 0.0) or 0.0))
+                    slot_unit_cost = min(slot_unit_cost, clear_cost / float(tot_ps))
+
+        unit_cost = round(base_unit_cost + slot_unit_cost, 4)
+        entries.append((tot_ps, unit_cost))
+        total_ps_w += tot_ps
+        weighted_rem += tot_ps * item_rem
+
+    if not entries or total_ps_w <= 0:
+        return [], 1
+    eff_rem = max(2, int(round(weighted_rem / float(total_ps_w))))
+    return entries, eff_rem
 
 
 def _calc_safe_potion_reach_min_opp(
@@ -676,13 +822,17 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
         )
     ]
     ps_after_turn = cur_ps
+    shelf_potions_tr = turn_ctx.get("shelf_potions") or []
+    shelf_rem_tr = int(turn_ctx.get("shelf_rem_rounds", 1) or 1)
     if ps_cost < 0:
         ps_after_cost = max(0, cur_ps + ps_cost)
         ps_after_turn = ps_after_cost
-        score += calc_stamina_potential_delta(
+        score += calc_stamina_potential_delta_with_shelf_buffer(
             min(ps_cap_tr, cur_ps + fri_camp_heal_existing),
             min(ps_cap_tr, ps_after_cost + fri_camp_heal_existing),
             state,
+            shelf_potions=shelf_potions_tr if not is_sat_train else None,
+            shelf_rem_rounds=shelf_rem_tr,
             sched_ctx=sched_ctx,
             is_weekend=is_sat_train,
             strategy=strategy,
@@ -741,10 +891,12 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
         eff_heal = min(ps_cost, max(0, ps_cap_tr - cur_ps))
         ps_after_heal = min(ps_cap_tr, cur_ps + ps_cost)
         ps_after_turn = ps_after_heal
-        score += calc_stamina_potential_delta(
+        score += calc_stamina_potential_delta_with_shelf_buffer(
             min(ps_cap_tr, cur_ps + fri_camp_heal_existing),
             min(ps_cap_tr, ps_after_heal + fri_camp_heal_existing),
             state,
+            shelf_potions=shelf_potions_tr if not is_sat_train else None,
+            shelf_rem_rounds=shelf_rem_tr,
             sched_ctx=sched_ctx,
             is_weekend=is_sat_train,
             strategy=strategy,
@@ -1052,11 +1204,15 @@ def score_weekday_rest_candidate(
     if is_last_r:
         rest_score = -99.0  # 最后一训绝不休息
     else:
-        # 统一使用全引擎凹势函数 calc_stamina_potential_delta（自动感知 ps_max=140、next_heal、雪原周五营舍Lv3+20体 与 R44/R46 剩余训封顶）
-        rest_score = calc_stamina_potential_delta(
+        shelf_potions_r = turn_ctx.get("shelf_potions") or []
+        shelf_rem_r = int(turn_ctx.get("shelf_rem_rounds", 1) or 1)
+        # 统一使用全引擎凹势函数 calc_stamina_potential_delta_with_shelf_buffer（自动感知 ps_max=140、next_heal、雪原周五营舍Lv3+20体、货架免费/超低价稳药缓冲与 R44/R46 剩余训封顶）
+        rest_score = calc_stamina_potential_delta_with_shelf_buffer(
             min(ps_cap_rest, ps + fri_camp_heal_r),
             min(ps_cap_rest, ps + exp_gain + fri_camp_heal_r),
             state,
+            shelf_potions=shelf_potions_r,
+            shelf_rem_rounds=shelf_rem_r,
             sched_ctx=sched_ctx,
             is_weekend=False,
             strategy=strategy,
@@ -1079,10 +1235,12 @@ def score_weekday_rest_candidate(
                 weekday_next_turn_choice_heal=0,
                 weekday_next_turn_heal=next_auto_heal,
             )
-            raw_rest_pot = calc_stamina_potential_delta(
+            raw_rest_pot = calc_stamina_potential_delta_with_shelf_buffer(
                 min(ps_cap_rest, ps + fri_camp_heal_r),
                 min(ps_cap_rest, ps + exp_gain + fri_camp_heal_r),
                 state,
+                shelf_potions=shelf_potions_r,
+                shelf_rem_rounds=shelf_rem_r,
                 sched_ctx=ctx_no_choice,
                 is_weekend=False,
                 strategy=strategy,
@@ -1300,6 +1458,9 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
             if int(tv or 0) >= 100 and not is_non_crit_equip(int(cfg_k), state)
         )
 
+    shelf_potions_turn, shelf_rem_turn = (
+        ([], 1) if is_sat_train else _collect_weekday_shelf_potion_buffer(state, strategy)
+    )
     turn_ctx = {
         "w": w,
         "rc": rc,
@@ -1326,6 +1487,8 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
         "focus_cur_ratio": focus_cur_ratio,
         "already_maxed_crit_cnt": already_maxed_crit_cnt,
         "is_blizzard": is_bliz_turn,
+        "shelf_potions": shelf_potions_turn,
+        "shelf_rem_rounds": shelf_rem_turn,
     }
 
     scored = [score_single_training_cmd(cmd, state, strategy, turn_ctx) for cmd in cmds]

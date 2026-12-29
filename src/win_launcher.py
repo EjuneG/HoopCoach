@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime
+import gc
 import glob
 import io
 import json
@@ -4303,7 +4304,7 @@ class LQSNCoachDesktopApp:
         self._set_connection_status("warn", "正在读取最新游戏日志...")
 
         def _worker():
-            mirror = LiveLogMirror(self.log_dir)
+            mirror = LiveLogMirror(self.log_dir, track_profiles=True)
             ok = False
             err = ""
             try:
@@ -5561,16 +5562,8 @@ class LQSNCoachDesktopApp:
         return bool(getattr(self, "_hud_enabled_flag", True))
 
     def _dispatch_from_tray(self, fn) -> None:
-        """将系统托盘线程的菜单/左键事件通过 root.after(0, ...) 安全切回 Tk 主线程。"""
-        if getattr(self, "_closing", False):
-            return
-        root = getattr(self, "root", None)
-        if root is None:
-            return
-        try:
-            root.after(0, fn)
-        except Exception:
-            pass
+        """将系统托盘线程的菜单/左键事件通过 _post_to_ui 安全切回 Tk 主线程（与关闭清理互斥）。"""
+        self._post_to_ui(fn)
 
     def _restore_from_tray(self) -> None:
         """从系统托盘唤起并置顶控制台主窗（须在 Tk 主线程执行）。"""
@@ -7028,6 +7021,16 @@ class LQSNCoachDesktopApp:
             try:
                 chars, rules, rel_scores, _entries_cat = self._get_note_static_db()
                 pool = self._get_note_pool()
+                cur_log_dir = getattr(self, "log_dir", None)
+                borrow_quota = (
+                    lc.load_live_note_borrow_quota(
+                        logs_dir=cur_log_dir,
+                        cache_file=profile_store.get_daily_status_path(base_dir=pc.BASE_DIR),
+                        base_dir=pc.BASE_DIR,
+                    )
+                    if cur_log_dir
+                    else None
+                )
                 adv = lc.recommend_notes_for_character(
                     int(state["pre_edu_char_id"]),
                     chars,
@@ -7035,6 +7038,7 @@ class LQSNCoachDesktopApp:
                     rel_scores,
                     pool,
                     plan_mode=self.hud_cfg.get("skill_mode", "score"),
+                    borrow_quota=borrow_quota,
                 )
                 if adv:
                     self.hud.render_note_selection(adv, "", "")
@@ -8691,11 +8695,32 @@ class LQSNCoachDesktopApp:
                         if isinstance(item, (dict, list)):
                             _strip_tk_refs(item, depth + 1)
 
+        # 保留 Tkinter 核心内部属性（尤其是 root.tk / master / _tclCommands）：
+        # 当 _on_close 经系统托盘 root.after(0, ...) 触发时，外层 callit 的 finally
+        # 仍会访问 self.tk.deletecommand(name)；若裸清 root.__dict__ 会触发
+        # Tk.__getattr__('tk') 无限递归导致 RecursionError。
+        _TK_CORE_ATTRS = frozenset({
+            "tk",
+            "master",
+            "_w",
+            "_name",
+            "children",
+            "_tclCommands",
+            "_tkloaded",
+            "_last_child_ids",
+            "widgetName",
+        })
         for w in widgets_to_clear:
             try:
                 wdict = getattr(w, "__dict__", None)
                 if isinstance(wdict, dict):
-                    wdict.clear()
+                    for wk in list(wdict.keys()):
+                        if wk in _TK_CORE_ATTRS:
+                            continue
+                        try:
+                            del wdict[wk]
+                        except Exception:
+                            pass
             except Exception:
                 pass
 
@@ -8709,7 +8734,14 @@ class LQSNCoachDesktopApp:
                 self.__dict__[k] = ()
 
     def run(self) -> None:
-        self.root.mainloop()
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            root.mainloop()
+        finally:
+            root = None
+            gc.collect()
 
 
 def main(

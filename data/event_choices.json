@@ -1531,7 +1531,7 @@
     "name": "一砖入魂·一",
     "branches": {
       "1": {
-        "count": 9,
+        "count": 10,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1569,7 +1569,7 @@
         }
       },
       "1": {
-        "count": 6,
+        "count": 7,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -1964,7 +1964,7 @@
     "name": "羽田加练事件",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 392,
         "ps": 10,
         "coins": 0,
@@ -2448,11 +2448,24 @@
       }
     }
   },
+  "6101001": {
+    "name": "薪火之灯-50熟练度",
+    "branches": {
+      "3": {
+        "count": 1,
+        "effect_id": 6110003,
+        "ps": 0,
+        "coins": 30,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
   "6101002": {
     "name": "薪火之灯-50熟练度",
     "branches": {
       "2": {
-        "count": 13,
+        "count": 14,
         "effect_id": 6110004,
         "ps": 40,
         "coins": 0,
@@ -2462,6 +2475,19 @@
       "3": {
         "count": 18,
         "effect_id": 6110006,
+        "ps": 0,
+        "coins": 40,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "6101003": {
+    "name": "薪火之灯-70熟练度",
+    "branches": {
+      "3": {
+        "count": 1,
+        "effect_id": 6110009,
         "ps": 0,
         "coins": 40,
         "props": {},
@@ -2490,10 +2516,23 @@
         "max_props": {}
       },
       "3": {
-        "count": 12,
+        "count": 13,
         "effect_id": 6110012,
         "ps": 0,
         "coins": 50,
+        "props": {},
+        "max_props": {}
+      }
+    }
+  },
+  "6101005": {
+    "name": "薪火之灯-100熟练度",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 6110013,
+        "ps": 50,
+        "coins": 0,
         "props": {},
         "max_props": {}
       }
@@ -2511,7 +2550,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 11,
+        "count": 12,
         "effect_id": 6110018,
         "ps": 0,
         "coins": 50,
@@ -2726,6 +2765,15 @@
         "coins": 0,
         "props": {},
         "max_props": {}
+      },
+      "1": {
+        "count": 1,
+        "effect_id": 7312,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {},
+        "random_prop": 15
       }
     }
   },
@@ -2733,7 +2781,7 @@
     "name": "值日生的特权",
     "branches": {
       "2": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7229,
         "ps": 0,
         "coins": 0,
@@ -2794,7 +2842,7 @@
     "name": "整洁的白板笔",
     "branches": {
       "1": {
-        "count": 6,
+        "count": 7,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2817,7 +2865,7 @@
     "name": "烘干机的香气",
     "branches": {
       "2": {
-        "count": 7,
+        "count": 8,
         "effect_id": 7218,
         "ps": 0,
         "coins": 0,
@@ -2847,7 +2895,7 @@
     "name": "不排队的澡堂",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7000,
         "ps": 10,
         "coins": 0,
@@ -2908,7 +2956,7 @@
     "name": "本能反应",
     "branches": {
       "1": {
-        "count": 4,
+        "count": 5,
         "effect_id": 7308,
         "ps": 0,
         "coins": 0,
@@ -3065,7 +3113,7 @@
     "name": "一砖入魂·三",
     "branches": {
       "1": {
-        "count": 3,
+        "count": 4,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -3153,6 +3201,21 @@
         "max_props": {},
         "label": "精力+10",
         "source": "ocr"
+      }
+    }
+  },
+  "100158": {
+    "name": "提前停掉的雨",
+    "branches": {
+      "2": {
+        "count": 2,
+        "effect_id": 7228,
+        "ps": 0,
+        "coins": 0,
+        "props": {
+          "104": 20
+        },
+        "max_props": {}
       }
     }
   }

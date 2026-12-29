@@ -239,6 +239,7 @@ export async function loadPlanner(opts = {}) {
     const qs = new URLSearchParams({
       char_id: String(targetCid),
       focus: state.plannerFocus,
+      borrow_scope: state.plannerBorrowScope || "auto",
     });
     if (state.plannerPlanMode === "score" || state.plannerPlanMode === "combat") {
       qs.set("plan_mode", state.plannerPlanMode);
@@ -743,15 +744,94 @@ export function renderPlannerNotes(opts = {}) {
     return;
   }
 
+  const ba = (p.notes && p.notes.borrow_availability) || {};
+  const activeScope = String(ba.scope || state.plannerBorrowScope || "auto");
+  const hasQuota = ba.friend_remaining != null || ba.guild_remaining != null;
+  const fRem = ba.friend_remaining;
+  const gRem = ba.guild_remaining;
+  const fTar = Number(ba.friend_target || 3);
+  const gTar = Number(ba.guild_target || 3);
+  const fPool = Number(ba.friend_pool_count || 0);
+  const gPool = Number(ba.guild_pool_count || 0);
+  const hasBorrowPool = !p.notes.is_empty_pool && Number(ba.raw_borrow_count || 0) > 0;
+
+  const renderBorrowScopeBar = () => {
+    if (tab !== "borrow" || !hasBorrowPool) return "";
+    const fLabel = hasQuota && fRem != null ? `好友 · 剩${fRem}/${fTar}` : `好友 (${fPool})`;
+    const gLabel = hasQuota && gRem != null ? `协会 · 剩${gRem}/${gTar}` : `协会 (${gPool})`;
+    const pills = [
+      { key: "auto", label: "当前可借", title: "按今日好友/协会剩余次数自动筛选（好友用完自动切协会）" },
+      { key: "guild", label: gLabel, title: `仅在协会笔记池（${gPool}本）中推荐`, depleted: hasQuota && gRem === 0 },
+      { key: "friend", label: fLabel, title: `仅在好友笔记池（${fPool}本）中推荐`, depleted: hasQuota && fRem === 0 },
+      { key: "all", label: "全部", title: "忽略今日额度与已借标记，展示全部助战理论顶配" },
+    ];
+    let noticeText = "";
+    if (ba.status === "guild_only") {
+      noticeText = `好友今日次数已用完（0/${fTar}），已自动切换为可借的协会笔记（协会剩 ${gRem}/${gTar}）`;
+    } else if (ba.status === "friend_only") {
+      noticeText = `协会今日次数已用完（0/${gTar}），当前仅在好友池内推荐（好友剩 ${fRem}/${fTar}）`;
+    } else if (ba.status === "exhausted") {
+      noticeText = `今日借用次数已用完（好友 0/${fTar} · 协会 0/${gTar}），建议切换「纯自备」或点「全部」预览理论顶配`;
+    } else if (ba.empty_reason === "no_guild_notes") {
+      noticeText = `好友次数已用完，协会剩 ${gRem != null ? `${gRem}/${gTar}` : "有次数"}，但暂未收录协会笔记（在协会助战列表扫码入库后即可自动推荐）`;
+    } else if (ba.empty_reason === "no_friend_notes") {
+      noticeText = `协会次数已用完，当前尚未收录好友笔记`;
+    } else if (ba.empty_reason === "all_borrowed_today") {
+      noticeText = `当前可借池内记录的助战笔记今日均已借过，可切换「纯自备」或点「全部」查看`;
+    }
+    return `
+      <div class="planner-borrow-bar" role="group" aria-label="借用渠道筛选">
+        <div class="borrow-scope-pills">
+          ${pills.map((it) => `
+            <button type="button" class="borrow-scope-pill${activeScope === it.key ? " active" : ""}${it.depleted ? " is-depleted" : ""}" data-bscope="${it.key}" title="${esc(it.title)}">${esc(it.label)}</button>
+          `).join("")}
+        </div>
+        ${noticeText ? `<div class="planner-borrow-notice">${esc(noticeText)}</div>` : ""}
+      </div>
+    `;
+  };
+
+  const bindBorrowScopeControls = () => {
+    host.querySelectorAll("[data-bscope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextScope = String(btn.dataset.bscope || "auto");
+        if (nextScope === (state.plannerBorrowScope || "auto")) return;
+        state.plannerBorrowScope = nextScope;
+        loadPlanner();
+      });
+    });
+  };
+
   let combos = tab === "own" ? (p.notes.pure_own_combos || []) : (p.notes.borrow_combos || []);
   let isGenericFallback = false;
-  if (!combos.length && (p.notes.generic_combos || []).length) {
+  const filteredBorrowEmpty = tab === "borrow" && !combos.length && hasBorrowPool && Boolean(ba.active);
+  if (!combos.length && !filteredBorrowEmpty && (p.notes.generic_combos || []).length) {
     combos = p.notes.generic_combos;
     isGenericFallback = true;
   }
   if (!combos.length) {
     swapContentSmoothly(host, () => {
-      host.innerHTML = '<div class="empty-state">当前笔记池暂无可用配对</div>';
+      if (filteredBorrowEmpty) {
+        host.innerHTML = renderBorrowScopeBar() + `
+          <div class="empty-state planner-borrow-empty">
+            <div>当前筛选条件下暂无可借配对</div>
+            <div class="planner-borrow-empty-actions">
+              <button type="button" class="mini-btn" data-jump-own="1">查看纯自备方案</button>
+              <button type="button" class="mini-btn" data-bscope="all">忽略额度看全部</button>
+            </div>
+          </div>
+        `;
+        bindBorrowScopeControls();
+        const ownBtn = host.querySelector("[data-jump-own]");
+        if (ownBtn) {
+          ownBtn.addEventListener("click", () => {
+            const tabEl = document.querySelector('#planner-note-tab button[data-ntab="own"]');
+            if (tabEl) tabEl.click();
+          });
+        }
+      } else {
+        host.innerHTML = '<div class="empty-state">当前笔记池暂无可用配对</div>';
+      }
     }, { immediate: Boolean(opts.immediate) });
     return;
   }
@@ -802,6 +882,21 @@ export function renderPlannerNotes(opts = {}) {
     return `<span class="badge badge-passive-stat" title="命中目标角色专属被动/绝技受影响联动属性（实战重加权）">🔗 ${esc(linked)}</span>`;
   };
 
+  const renderBorrowTagBadge = (n) => {
+    if (!n.friend) return "";
+    const srcShort = String(n.borrow_source_short || "");
+    if (srcShort === "协") {
+      return `<span class="badge badge-borrow-guild" title="协会助战笔记">协·${esc(n.friend)}</span>`;
+    }
+    if (srcShort === "友") {
+      return `<span class="badge badge-gold badge-borrow-diff" title="好友助战笔记">友·${esc(n.friend)}</span>`;
+    }
+    if (srcShort === "友·协") {
+      return `<span class="badge badge-gold badge-borrow-diff" title="同时在好友与协会列表可见">友协·${esc(n.friend)}</span>`;
+    }
+    return `<span class="badge badge-gold badge-borrow-diff">借:${esc(n.friend)}</span>`;
+  };
+
   const renderMiniNote = (n, tag) => `
     <div class="note-mini${n.friend ? " is-borrow" : ""}">
       ${avatarHtml(n.head, n.actor_name, "avatar-sm")}
@@ -809,7 +904,7 @@ export function renderPlannerNotes(opts = {}) {
         <div class="note-mini-title">
           <span>${esc(n.actor_name)}</span>
           ${n.rank ? noteTierBadgeHtml(n.rank, n.score) : '<span class="badge badge-own-quiet">通用搭档</span>'}
-          ${n.friend ? `<span class="badge badge-gold badge-borrow-diff">借:${esc(n.friend)}</span>` : `<span class="badge badge-own-quiet">${esc(tag)}</span>`}
+          ${n.friend ? renderBorrowTagBadge(n) : `<span class="badge badge-own-quiet">${esc(tag)}</span>`}
           ${renderPosAptNoteBadge(n)}
           ${renderNoteSkillBadge(n)}
           ${renderPassiveStatBadge(n)}
@@ -890,7 +985,7 @@ export function renderPlannerNotes(opts = {}) {
       : "");
 
   swapContentSmoothly(host, () => {
-    host.innerHTML = bannerHtml + `<div class="combo-list">${shownCombos.map((cb, idx) => `
+    host.innerHTML = renderBorrowScopeBar() + bannerHtml + `<div class="combo-list">${shownCombos.map((cb, idx) => `
       <div class="combo-card${idx === 0 ? " is-top-pick" : ""}${cb.is_max_rainbow_alt ? " is-rainbow-alt" : ""}">
         <div class="combo-head">
           <div class="combo-head-left">
@@ -912,6 +1007,7 @@ export function renderPlannerNotes(opts = {}) {
       </div>
     `).join("")}</div>`;
 
+    bindBorrowScopeControls();
     host.querySelectorAll(".btn-combo-sandbox").forEach((btn) => {
       btn.addEventListener("click", () => {
         const cb = shownCombos[Number(btn.dataset.comboIdx)];

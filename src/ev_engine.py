@@ -219,6 +219,8 @@ from ev.facility import (
 from ev.stamina import (
     calc_stamina_potential,
     calc_stamina_potential_delta,
+    calc_stamina_potential_delta_with_shelf_buffer,
+    calc_stamina_potential_with_shelf_buffer,
     calc_weekday_shop_potion_reserve,
     estimate_blizzard_max_future_heat,
     get_blizzard_schedule_context,

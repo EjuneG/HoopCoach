@@ -38,7 +38,9 @@ BLIZZARD_TEMP_STATE_IDS: dict[int, str] = {
 BLIZZARD_WITCH_BURST_STATE_ID: int = 9903300
 BLIZZARD_ONSEN_BUFF_STATE_ID: int = 9903412
 BLIZZARD_LAMP_CFG_ID: int = 11010
-BLIZZARD_LAMP_STORY_EVENT_IDS: frozenset[str] = frozenset(("6101002", "6101004", "6101006"))
+BLIZZARD_LAMP_STORY_EVENT_IDS: frozenset[str] = frozenset(
+    ("6101001", "6101002", "6101003", "6101004", "6101005", "6101006")
+)
 # 建筑 build_id -> 对应材料 key（21=营舍, 22=餐车, 23=球场；build_id=1 为总建筑汇总等级）
 BLIZZARD_BUILD_ID_TO_MAT: dict[int, int] = {
     2: 23,  # 大师 ch6 球场
@@ -504,7 +506,7 @@ def _crowd_get_known_entities() -> dict[str, frozenset[int]]:
     if _CROWD_KNOWN_ENTITY_CACHE is not None:
         return _CROWD_KNOWN_ENTITY_CACHE
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    known_events: set[int] = {70, 71, 6101002, 6101004, 6101006}
+    known_events: set[int] = {70, 71, 6101001, 6101002, 6101003, 6101004, 6101005, 6101006}
     known_states: set[int] = (
         set(BLIZZARD_TEMP_STATE_IDS.keys())
         | {BLIZZARD_WITCH_BURST_STATE_ID, BLIZZARD_ONSEN_BUFF_STATE_ID}

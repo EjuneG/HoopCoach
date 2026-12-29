@@ -274,13 +274,20 @@ def get_blizzard_lamp_info(state: dict) -> dict:
             tram = max(tram, int(c_tram.get(cid_k, 0) or 0))
     tram = min(100, max(0, tram))
     fired = {int(x) for x in (state.get("lamp_fired_events") or set()) if str(x).isdigit()}
-    awake_lv = int(state.get("lamp_awake_level", 0) or 0)
+    raw_awake = state.get("lamp_awake_level")
+    awake_lv = int(raw_awake or 0)
     break_lv = int(state.get("lamp_break_level", 0) or 0)
     next_ev: Optional[int] = None
     if has_lamp:
-        for thresh_t, ev_id in ((50, 6101002), (70, 6101004), (100, 6101006)):
-            if tram >= thresh_t and ev_id not in fired:
-                next_ev = ev_id
+        # 0★ 未觉醒触发奇数版 (6101001/03/05)，1★+ 觉醒触发偶数版 (6101002/04/06)；
+        # 同熟练度档位任一版本已触发即视为该里程碑已消耗（未显式传入 lamp_awake_level 时兼容旧桩默认偶数版）
+        use_base_variant = (
+            (raw_awake is not None and awake_lv <= 0 and not (fired & {6101002, 6101004, 6101006}))
+            or bool(fired & {6101001, 6101003, 6101005})
+        )
+        for thresh_t, base_ev, awake_ev in ((50, 6101001, 6101002), (70, 6101003, 6101004), (100, 6101005, 6101006)):
+            if tram >= thresh_t and not (fired & {base_ev, awake_ev}):
+                next_ev = base_ev if use_base_variant else awake_ev
                 break
     return {
         "has_lamp": has_lamp,

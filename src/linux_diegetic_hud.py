@@ -118,6 +118,7 @@ from note_advisor import (
     capture_game_screenshot,
     format_character_note_advice_hud_markup,
     format_character_note_advice_terminal,
+    load_live_note_borrow_quota,
     load_static_db as load_note_static_db,
     recommend_notes_for_character,
     scan_notes_from_screen,
@@ -4314,18 +4315,36 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         if os.path.exists(_resolve_active_note_pool_file())
         else 0.0
     )
+    daily_status_f_init = profile_store.get_daily_status_path(base_dir=BASE_DIR)
+    daily_status_mtime = os.path.getmtime(daily_status_f_init) if os.path.exists(daily_status_f_init) else 0.0
     active_profile_rev = _get_active_profile_revision_safe()
     active_profile_id = profile_store.get_active_profile_id(base_dir=BASE_DIR)
     role_tracker = RoleIdentityTracker()
+
+    def _load_cur_borrow_quota() -> Optional[dict]:
+        cur_log_dir = os.path.dirname(latest_log) if latest_log else None
+        return load_live_note_borrow_quota(
+            logs_dir=cur_log_dir,
+            cache_file=profile_store.get_daily_status_path(base_dir=BASE_DIR),
+            base_dir=BASE_DIR,
+        )
 
     def _note_pool_brief_sig(pool_obj: Optional[dict]) -> tuple:
         if not isinstance(pool_obj, dict):
             return ()
         own = pool_obj.get("own_notes") or {}
         bor = pool_obj.get("borrowed_notes") or {}
+        bor_sig = tuple(
+            (
+                str(k),
+                tuple(sorted(str(s) for s in ((v or {}).get("borrow_sources") or []))) if isinstance(v, dict) else (),
+                bool((v or {}).get("borrowed_today", False)) if isinstance(v, dict) else False,
+            )
+            for k, v in sorted(bor.items(), key=lambda kv: str(kv[0]))
+        )
         return (
             tuple(sorted(str(k) for k in own.keys())),
-            tuple(sorted(str(k) for k in bor.keys())),
+            bor_sig,
             tuple(sorted(int(x) for x in (pool_obj.get("owned_actors") or []))),
         )
 
@@ -4365,6 +4384,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             note_rel_scores,
                             note_pool,
                             plan_mode=hud_cfg.get("skill_mode", "score"),
+                            borrow_quota=_load_cur_borrow_quota(),
                         )
                         if adv_fresh:
                             hud.render_note_selection(adv_fresh, "", "")
@@ -4746,6 +4766,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         note_rel_scores,
                         note_pool,
                         plan_mode=hud_cfg.get("skill_mode", "score"),
+                        borrow_quota=_load_cur_borrow_quota(),
                     )
 
                     def _apply_if_still_current():
@@ -4936,6 +4957,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 note_rel_scores,
                 note_pool,
                 plan_mode=hud_cfg.get("skill_mode", "score"),
+                borrow_quota=_load_cur_borrow_quota(),
             )
             print("\n" + format_character_note_advice_terminal(adv_note))
             if hud:
@@ -5005,7 +5027,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
     def poll_log():
         nonlocal f, latest_log, buf, partial_line
-        nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, last_rendered_skill_sig
+        nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, daily_status_mtime, last_rendered_skill_sig
         nonlocal hud_cfg, hud_cfg_mtime, last_train_cmds
         nonlocal last_cfg_check_ts, last_dir_scan_ts, last_dir_mtime, last_pool_check_ts
         nonlocal active_profile_rev, active_profile_id, role_tracker
@@ -5046,7 +5068,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         invalidate_http_scorer()
             now_mono = time.monotonic()
             def _apply_profile_switch_reload(notice_payload: Optional[dict] = None) -> None:
-                nonlocal active_profile_rev, active_profile_id, note_pool, note_pool_mtime, cur_pre_edu_cid
+                nonlocal active_profile_rev, active_profile_id, note_pool, note_pool_mtime, daily_status_mtime, cur_pre_edu_cid
                 cur_rev_p = _get_active_profile_revision_safe()
                 cur_pid_p = profile_store.get_active_profile_id(base_dir=BASE_DIR)
                 pid_changed = cur_pid_p != active_profile_id
@@ -5065,6 +5087,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
                 pf_now = _resolve_active_note_pool_file()
                 note_pool_mtime = os.path.getmtime(pf_now) if os.path.exists(pf_now) else 0.0
+                df_now = profile_store.get_daily_status_path(base_dir=BASE_DIR)
+                daily_status_mtime = os.path.getmtime(df_now) if os.path.exists(df_now) else 0.0
                 invalidate_http_scorer(new_run=True)
                 notice_eff = notice_payload
                 if notice_eff is None:
@@ -5082,6 +5106,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         note_rel_scores,
                         note_pool,
                         plan_mode=hud_cfg.get("skill_mode", "score"),
+                        borrow_quota=_load_cur_borrow_quota(),
                     )
                     if hud and adv_sw:
                         hud.render_note_selection(adv_sw, "👤已切号", "")
@@ -5385,6 +5410,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         note_rel_scores,
                         note_pool,
                         plan_mode=hud_cfg.get("skill_mode", "score"),
+                        borrow_quota=_load_cur_borrow_quota(),
                     )
                     if adv_note:
                         print("\n" + format_character_note_advice_terminal(adv_note))
@@ -5670,23 +5696,35 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     cur_pre_edu_cid = None
                 else:
                     pool_f = _resolve_active_note_pool_file()
+                    daily_f = profile_store.get_daily_status_path(base_dir=BASE_DIR)
+                    refreshed_by = ""
                     if os.path.exists(pool_f):
                         cur_mtime = os.path.getmtime(pool_f)
                         if cur_mtime > note_pool_mtime + 0.05:
                             note_pool = sync_note_and_actor_pool(note_chars, note_entries_cat)
                             post_mtime = os.path.getmtime(pool_f) if os.path.exists(pool_f) else cur_mtime
                             note_pool_mtime = max(cur_mtime, post_mtime)
-                            adv_note = recommend_notes_for_character(
-                                cur_pre_edu_cid,
-                                note_chars,
-                                note_rules,
-                                note_rel_scores,
-                                note_pool,
-                                plan_mode=hud_cfg.get("skill_mode", "score"),
-                            )
-                            print("\n" + format_character_note_advice_terminal(adv_note))
-                            if hud and adv_note and compute_active_hud_view_mode(state) == "initactor":
-                                hud.render_note_selection(adv_note, "✅库存已刷新", "")
+                            refreshed_by = "pool"
+                    if os.path.exists(daily_f):
+                        cur_daily_mt = os.path.getmtime(daily_f)
+                        if cur_daily_mt > daily_status_mtime + 0.05:
+                            daily_status_mtime = cur_daily_mt
+                            if not refreshed_by:
+                                refreshed_by = "daily"
+                    if refreshed_by:
+                        adv_note = recommend_notes_for_character(
+                            cur_pre_edu_cid,
+                            note_chars,
+                            note_rules,
+                            note_rel_scores,
+                            note_pool,
+                            plan_mode=hud_cfg.get("skill_mode", "score"),
+                            borrow_quota=_load_cur_borrow_quota(),
+                        )
+                        print("\n" + format_character_note_advice_terminal(adv_note))
+                        if hud and adv_note and compute_active_hud_view_mode(state) == "initactor":
+                            badge_lbl = "✅库存已刷新" if refreshed_by == "pool" else "✅借用额度已更新"
+                            hud.render_note_selection(adv_note, badge_lbl, "")
         except Exception as e:
             print(f"⚠️ [星奈军师] 实时日志解析异常（已自动恢复继续监听）: {e}")
         return True

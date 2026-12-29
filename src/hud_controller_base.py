@@ -1822,9 +1822,12 @@ class HUDControllerBase:
         top_b = adv["borrow_combos"][0] if adv.get("borrow_combos") else None
         top_o = adv["pure_own_combos"][0] if adv.get("pure_own_combos") else None
         if top_b:
+            b_row0 = (pregame_card.get("rows") or [{}])[0] if isinstance(pregame_card, dict) else {}
+            b_src = str(b_row0.get("borrow_source") or "") if isinstance(b_row0, dict) else ""
+            b_lbl = "协借" if b_src == "协" else "借"
             mini = (
                 f"<span foreground='#1B5BFF' weight='bold'>★{cname}</span>  "
-                f"<span foreground='#E03A12' weight='bold'>借:{html.escape(top_b['note1']['actor_name'])}+{html.escape(top_b['note2']['actor_name'])}({top_b['total_compat']}·{html.escape(top_b['rank_name'])})</span>"
+                f"<span foreground='#E03A12' weight='bold'>{b_lbl}:{html.escape(top_b['note1']['actor_name'])}+{html.escape(top_b['note2']['actor_name'])}({top_b['total_compat']}·{html.escape(top_b['rank_name'])})</span>"
             )
         elif top_o:
             mini = (

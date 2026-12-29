@@ -39,6 +39,7 @@ import dataclasses  # noqa: F401
 import datetime  # noqa: F401
 import difflib  # noqa: F401
 import faulthandler  # noqa: F401
+import gc  # noqa: F401
 import getpass  # noqa: F401
 import glob  # noqa: F401
 import hashlib  # noqa: F401
@@ -1127,7 +1128,7 @@ def launch_with_boot_guard(
                 return 0
         _show_fatal_error(
             base_dir,
-            "HoopCoach 启动失败",
+            "HoopCoach 运行异常" if verified[0] else "HoopCoach 启动失败",
             err_tb,
         )
         return 1

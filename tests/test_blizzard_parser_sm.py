@@ -1494,6 +1494,69 @@ class TestBlizzardParserAndStateMachine(unittest.TestCase):
         self.assertFalse(st["store_feature_open"])
         self.assertFalse(st["store_open"])
 
+    def test_zero_star_lamp_story_events_6101001_03_05_end_to_end(self):
+        """回归 #58（致谢 Sebastian）：0★ 未觉醒薪火之灯 50/70/100 熟事件 6101001/03/05 全链路识别、估值、跳 OCR 与状态机记账。"""
+        import ev_engine as ev
+        import hud_badges as hb
+        import live_coach as lc
+        import story_visual_parser as svp
+
+        st = esm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["exp_round"] = 11
+        st["round"] = 1
+        st["round_type"] = 1
+        st["ps"] = 112
+        st["ps_max"] = 130
+        st["gold"] = 62
+        st["has_lamp"] = True
+        st["lamp_awake_level"] = 0
+        st["lamp_break_level"] = 4
+        st["lamp_trammel"] = 52
+        st["in_story_choice"] = True
+        st["props"] = {101: 621, 102: 813, 103: 797, 104: 544, 105: 461, 106: 499}
+        st["prop_max"] = {101: 2107, 102: 2450, 103: 2416, 104: 2110, 105: 2256, 106: 2110}
+
+        # 1) 0★ 灯里程碑路由至奇数版 6101001/03/05；同档触发后立即推进下一档且不重复触发
+        info_50 = ev.get_blizzard_lamp_info(st)
+        self.assertEqual(info_50["next_event"], 6101001)
+        sched_50 = ev.get_upcoming_schedule_context(st)
+        self.assertEqual(sched_50["lamp_next_event"], "6101001")
+        self.assertEqual(sched_50["weekday_next_turn_heal"], 30)
+
+        # 2) 三档 0★ 事件均输出 3 个竖排评分分支并跳过无数值胶囊 OCR
+        db = lc.load_event_db()
+        strat = {}
+        for eid, ename, expected_b3_coins in (
+            ("6101001", "薪火之灯-50熟练度", 30),
+            ("6101003", "薪火之灯-70熟练度", 40),
+            ("6101005", "薪火之灯-100熟练度", 40),
+        ):
+            self.assertFalse(svp.should_trigger_story_visual_ocr(eid, ename, st, db))
+            adv = lc.evaluate_story_event(eid, ename, st, strat, db)
+            opts = adv.get("scored_options") or []
+            self.assertEqual(len(opts), 3, f"{eid} 应输出 3 个评分选项")
+            self.assertEqual(
+                hb.resolve_story_option_layout(eid, ename, len(opts)),
+                "vertical_three_options",
+            )
+            by_idx = {str(o["b_idx"]): o for o in opts}
+            self.assertIn(f"金币+{expected_b3_coins}", by_idx["3"].get("effects", ""))
+
+        # 3) 状态机登记 6101001/03/05 全部进入 lamp_fired_events，且 1★+ 仍默认走偶数版 6101002
+        esm.apply_load_story_event(st, "6101001", "薪火之灯-50熟练度")
+        st["lamp_trammel"] = 72
+        self.assertEqual(ev.get_blizzard_lamp_info(st)["next_event"], 6101003)
+        esm.apply_load_story_event(st, "6101003", "薪火之灯-70熟练度")
+        st["lamp_trammel"] = 100
+        self.assertEqual(ev.get_blizzard_lamp_info(st)["next_event"], 6101005)
+        esm.apply_load_story_event(st, "6101005", "薪火之灯-100熟练度")
+        self.assertEqual(st["lamp_fired_events"], {"6101001", "6101003", "6101005"})
+        self.assertIsNone(ev.get_blizzard_lamp_info(st)["next_event"])
+
+        st_1s = dict(st, lamp_awake_level=1, lamp_trammel=52, lamp_fired_events=set())
+        self.assertEqual(ev.get_blizzard_lamp_info(st_1s)["next_event"], 6101002)
+
 
 if __name__ == "__main__":
     unittest.main()

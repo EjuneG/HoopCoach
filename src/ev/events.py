@@ -119,7 +119,7 @@ def classify_shared_story_event(ev_id: str, ev_name: str, state: dict = None) ->
     # 6. 器材冒头事件（除口哨/薪火之灯等熟练度三选一外，凡带选项的器材事件均为 1=获得属性 / 2=获得属性上限）
     if (
         "熟练度" not in ename
-        and eid_num not in (70, 71, 6101002, 6101004, 6101006)
+        and eid_num not in (70, 71, 6101001, 6101002, 6101003, 6101004, 6101005, 6101006)
         and (
             (11000000 <= eid_num <= 39999999)
             or bool(re.search(r"[·・][一二三四五1-5]$", ename.strip()))
@@ -493,6 +493,27 @@ def infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict =
                 existing["2"]["random_max_prop"] = 40
             if not existing["2"].get("label"):
                 existing["2"]["label"] = "选项2(获得属性上限)"
+    elif eid_num == 6101001:
+        # 0★ 未觉醒薪火之灯 11010 50熟专属事件（三选一竖排；2026-12-30 Sebastian 实机日志实锤选3=金币+30 [6110003]；
+        # 选1为普通「获得属性」非上限、选2回体低一档暂估+30，若本机已实测则优先保留实测正值）
+        existing.setdefault("1", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
+        if not existing["1"].get("props") and not int(existing["1"].get("random_prop") or 0):
+            existing["1"]["random_prop"] = 20
+        existing["1"].update({"ps": 0, "coins": 0, "max_props": {}})
+        existing["1"].pop("random_max_prop", None)
+        if not existing["1"].get("props"):
+            existing["1"]["label"] = f"选项1(随机属性+{int(existing['1'].get('random_prop') or 20)})"
+        existing.setdefault("2", {"count": 0, "effect_id": 6110001, "ps": 30, "coins": 0, "props": {}, "max_props": {}})
+        if int(existing["2"].get("ps") or 0) <= 0:
+            existing["2"]["ps"] = 30
+        existing["2"].update({"coins": 0, "props": {}, "max_props": {}})
+        existing["2"].pop("random_max_prop", None)
+        existing["2"]["label"] = f"选项2(精力+{int(existing['2']['ps'])})"
+        existing.setdefault("3", {"count": 0, "effect_id": 6110003, "ps": 0, "coins": 30, "props": {}, "max_props": {}})
+        existing["3"]["coins"] = max(30, int(existing["3"].get("coins") or 0))
+        existing["3"].update({"ps": 0, "props": {}, "max_props": {}})
+        existing["3"].pop("random_max_prop", None)
+        existing["3"]["label"] = f"选项3(金币+{int(existing['3']['coins'])})"
     elif eid_num == 6101002:
         # 薪火之灯 11010 50熟专属事件（三选一竖排：选1 随机上限+100 / 选2 精力+40 / 选3 金币+40）
         existing.setdefault("1", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
@@ -509,6 +530,27 @@ def infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict =
         existing["3"].update({"ps": 0, "props": {}, "max_props": {}})
         existing["3"].pop("random_max_prop", None)
         existing["3"]["label"] = f"选项3(金币+{existing['3']['coins']})"
+    elif eid_num == 6101003:
+        # 0★ 未觉醒薪火之灯 11010 70熟专属事件（三选一竖排；2026-12-30 Sebastian 实机日志实锤选3=金币+40 [6110009]；
+        # 选1普通属性暂估+30、选2回体低一档暂估+50，若本机已实测则保留实测正值）
+        existing.setdefault("1", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
+        if not existing["1"].get("props") and not int(existing["1"].get("random_prop") or 0):
+            existing["1"]["random_prop"] = 30
+        existing["1"].update({"ps": 0, "coins": 0, "max_props": {}})
+        existing["1"].pop("random_max_prop", None)
+        if not existing["1"].get("props"):
+            existing["1"]["label"] = f"选项1(随机属性+{int(existing['1'].get('random_prop') or 30)})"
+        existing.setdefault("2", {"count": 0, "effect_id": 6110007, "ps": 50, "coins": 0, "props": {}, "max_props": {}})
+        if int(existing["2"].get("ps") or 0) <= 0:
+            existing["2"]["ps"] = 50
+        existing["2"].update({"coins": 0, "props": {}, "max_props": {}})
+        existing["2"].pop("random_max_prop", None)
+        existing["2"]["label"] = f"选项2(精力+{int(existing['2']['ps'])})"
+        existing.setdefault("3", {"count": 0, "effect_id": 6110009, "ps": 0, "coins": 40, "props": {}, "max_props": {}})
+        existing["3"]["coins"] = max(40, int(existing["3"].get("coins") or 0))
+        existing["3"].update({"ps": 0, "props": {}, "max_props": {}})
+        existing["3"].pop("random_max_prop", None)
+        existing["3"]["label"] = f"选项3(金币+{int(existing['3']['coins'])})"
     elif eid_num == 6101004:
         # 薪火之灯 11010 70熟专属事件（三选一竖排：选1 随机上限+100 / 选2 精力+70[实机62→130触顶+68] / 选3 金币+50[3/3实锤]）
         existing.setdefault("1", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
@@ -525,6 +567,27 @@ def infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict =
         existing["3"].update({"ps": 0, "props": {}, "max_props": {}})
         existing["3"].pop("random_max_prop", None)
         existing["3"]["label"] = f"选项3(金币+{existing['3']['coins']})"
+    elif eid_num == 6101005:
+        # 0★ 未觉醒薪火之灯 11010 100熟专属事件（三选一竖排；2026-12-30 Sebastian 实机日志实锤选2 [6110013] 92→130 触顶回满>=+38，
+        # 按 0★ 低一档保守记+50、选3金币对齐70熟记+40、选1普通属性暂估+30，若后续低体实测更高自动抬升）
+        existing.setdefault("1", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
+        if not existing["1"].get("props") and not int(existing["1"].get("random_prop") or 0):
+            existing["1"]["random_prop"] = 30
+        existing["1"].update({"ps": 0, "coins": 0, "max_props": {}})
+        existing["1"].pop("random_max_prop", None)
+        if not existing["1"].get("props"):
+            existing["1"]["label"] = f"选项1(随机属性+{int(existing['1'].get('random_prop') or 30)})"
+        existing.setdefault("2", {"count": 0, "effect_id": 6110013, "ps": 50, "coins": 0, "props": {}, "max_props": {}})
+        existing["2"]["ps"] = max(50, int(existing["2"].get("ps") or 0))
+        existing["2"].update({"coins": 0, "props": {}, "max_props": {}})
+        existing["2"].pop("random_max_prop", None)
+        existing["2"]["label"] = f"选项2(精力+{int(existing['2']['ps'])})"
+        existing.setdefault("3", {"count": 0, "effect_id": 6110015, "ps": 0, "coins": 40, "props": {}, "max_props": {}})
+        if int(existing["3"].get("coins") or 0) <= 0:
+            existing["3"]["coins"] = 40
+        existing["3"].update({"ps": 0, "props": {}, "max_props": {}})
+        existing["3"].pop("random_max_prop", None)
+        existing["3"]["label"] = f"选项3(金币+{int(existing['3']['coins'])})"
     elif eid_num == 6101006:
         # 薪火之灯 11010 100熟专属事件（三选一竖排：选1 随机上限+100 / 选2 精力+70 / 选3 金币+50）
         existing.setdefault("1", {"count": 0, "effect_id": None, "ps": 0, "coins": 0, "props": {}, "max_props": {}})
@@ -1152,7 +1215,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
     # 防御保护：评估哨子 70/100 熟事件本体或薪火之灯 50/70/100 熟事件本体时，若调用方尚未提前置 fired，
     # 严禁把事件本身即将发放的回体算进 weekday_next_turn_heal 造成自身水位右移误判溢出
     ps_eval_state = state
-    if eid_num in (6101002, 6101004, 6101006):
+    if eid_num in (6101001, 6101002, 6101003, 6101004, 6101005, 6101006):
         fired_l = set(state.get("lamp_fired_events") or set())
         eid_s_guard = str(eid_num)
         if eid_s_guard not in fired_l and eid_num not in fired_l:

@@ -95,11 +95,17 @@ class LiveLogMirror:
         dir_scan_interval: float = 1.5,
         *,
         profile_base_dir: Optional[str] = None,
+        track_profiles: Optional[bool] = None,
     ):
         self.log_dir = log_dir
         self.log_path: Optional[str] = None
         self.fp = None
         self._profile_base_dir: Optional[str] = profile_base_dir
+        # 安全默认：仅当调用方显式开启 track_profiles=True（正式运行态）或传入隔离 profile_base_dir（单测）时，
+        # 才将日志内账号身份持久化写入 profiles.json 并参与自动切号；离线回放玩家日志默认只读不落盘。
+        self._track_profiles: bool = (
+            (profile_base_dir is not None) if track_profiles is None else bool(track_profiles)
+        )
         self._role_tracker = RoleIdentityTracker()
         self.state = lc.make_initial_state()
         self._refresh_active_profile_info()
@@ -266,7 +272,7 @@ class LiveLogMirror:
         *,
         record_events: bool,
     ) -> Optional[dict]:
-        if not ev:
+        if not ev or not self._track_profiles:
             return None
         rid = profile_store.normalize_role_id(ev.get("role_id"))
         if not rid:

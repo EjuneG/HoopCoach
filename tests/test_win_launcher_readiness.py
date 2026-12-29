@@ -1478,6 +1478,57 @@ class TestWinLauncherReadiness(unittest.TestCase):
             import gc
             gc.collect()
 
+    def test_tray_after_close_exits_mainloop_without_recursion_and_strips_custom_refs(self) -> None:
+        """回归 #58：托盘退出经 root.after(0, _on_close) 销毁 Tk 时不得清空 root.tk 引发 RecursionError，同时仍剥离自定义引用防 Tcl_AsyncDelete。"""
+        import tkinter as tk_mod
+        from unittest import mock
+
+        try:
+            probe = tk_mod.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"当前测试环境无可用 Tk 显示器: {exc}")
+
+        with mock.patch.object(win_launcher, "is_christmas_festival_window", return_value=False):
+            ui_app = win_launcher.LQSNCoachDesktopApp(preview_mode=True, theme_override="light")
+        orig_root = ui_app.root
+        child_widget = ui_app._btn_footer_feedback
+        callback_errors: list[tuple[object, object]] = []
+        try:
+            orig_root.withdraw()
+            orig_root._custom_sentinel = object()
+            child_widget._custom_sentinel = object()
+            orig_root.report_callback_exception = lambda exc, val, tb: callback_errors.append((exc, val))
+
+            # 复现 Windows 系统托盘右键退出路径：在主循环中通过 after(0) 触发 _on_close(force_quit=True)
+            ui_app._dispatch_from_tray(lambda app=ui_app: app._on_close(force_quit=True))
+            ui_app.run()
+
+            self.assertEqual(callback_errors, [])
+            self.assertTrue(ui_app._closing)
+            self.assertIsNone(ui_app.root)
+            self.assertIn("tk", orig_root.__dict__)
+            self.assertIn("master", orig_root.__dict__)
+            self.assertNotIn("_custom_sentinel", orig_root.__dict__)
+            self.assertNotIn("_custom_sentinel", child_widget.__dict__)
+            # 确认关闭后访问已释放 root 的未知属性只触发正常 AttributeError 而非 Tk.__getattr__ 无限递归
+            with self.assertRaises(AttributeError):
+                getattr(orig_root, "__nonexistent_attr_after_close__")
+            # 关闭后再从托盘投递回调应安全忽略
+            ui_app._dispatch_from_tray(lambda: None)
+        finally:
+            if getattr(ui_app, "root", None) is not None:
+                try:
+                    ui_app._on_close(force_quit=True)
+                except Exception:
+                    pass
+            del orig_root
+            del child_widget
+            del ui_app
+            import gc
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

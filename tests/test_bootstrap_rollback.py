@@ -354,6 +354,66 @@ class TestBootstrapRollbackAndGuards(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_fatal_error_title_distinguishes_startup_vs_runtime_crash(self):
+        """启动校验通过后在 mainloop/退出阶段抛异常应显示『运行异常』而非误报『启动失败』。"""
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = os.path.join(td, "src")
+            os.makedirs(src_dir, exist_ok=True)
+            win_path = os.path.join(src_dir, "win_launcher.py")
+
+            orig_sys_path = list(sys.path)
+            orig_mod = sys.modules.pop("win_launcher", None)
+            try:
+                sys.path.insert(0, src_dir)
+
+                # 1) 启动后在 run() 内崩溃 -> 标题为『HoopCoach 运行异常』
+                with open(win_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        "class LQSNCoachDesktopApp:\n"
+                        "    def run(self):\n"
+                        "        raise RuntimeError('boom during runtime or shutdown')\n"
+                        "def main(skip_startup_guards=False):\n"
+                        "    LQSNCoachDesktopApp().run()\n"
+                    )
+                fatal_runtime: list[tuple[str, str, str]] = []
+                with mock.patch.object(
+                    bootstrap,
+                    "_show_fatal_error",
+                    side_effect=lambda b, t, d: fatal_runtime.append((b, t, d)),
+                ):
+                    rc = bootstrap.launch_with_boot_guard(td, rollback_restarted=False)
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(fatal_runtime), 1)
+                self.assertEqual(fatal_runtime[0][1], "HoopCoach 运行异常")
+
+                # 2) 启动初始化阶段（未进入 run）崩溃且无热更备份 -> 标题保持『HoopCoach 启动失败』
+                sys.modules.pop("win_launcher", None)
+                with open(win_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        "class LQSNCoachDesktopApp:\n"
+                        "    def __init__(self):\n"
+                        "        raise RuntimeError('boom before run')\n"
+                        "    def run(self):\n"
+                        "        pass\n"
+                        "def main(skip_startup_guards=False):\n"
+                        "    LQSNCoachDesktopApp().run()\n"
+                    )
+                fatal_boot: list[tuple[str, str, str]] = []
+                with mock.patch.object(
+                    bootstrap,
+                    "_show_fatal_error",
+                    side_effect=lambda b, t, d: fatal_boot.append((b, t, d)),
+                ):
+                    rc2 = bootstrap.launch_with_boot_guard(td, rollback_restarted=False)
+                self.assertEqual(rc2, 1)
+                self.assertEqual(len(fatal_boot), 1)
+                self.assertEqual(fatal_boot[0][1], "HoopCoach 启动失败")
+            finally:
+                sys.modules.pop("win_launcher", None)
+                if orig_mod is not None:
+                    sys.modules["win_launcher"] = orig_mod
+                sys.path[:] = orig_sys_path
+
 
 if __name__ == "__main__":
     unittest.main()

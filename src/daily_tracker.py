@@ -134,6 +134,7 @@ def _empty_file_summary() -> Dict[str, Any]:
         "equip_guild": 0,
         "note_friend": 0,
         "note_guild": 0,
+        "note_borrowed_eids": [],
     }
 
 
@@ -188,18 +189,22 @@ def _save_cache(cache_file: str, data: Dict[str, Any]) -> None:
         pass
 
 
-def _extract_borrow_sources(block_text: str) -> Tuple[Optional[int], Optional[int]]:
-    """从开局/预览请求块提取 (note_source_type, supactor_source_type)。未借用返回 None。"""
+def _extract_borrow_details(block_text: str) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """从开局/预览请求块提取 (note_source_type, supactor_source_type, borrow_note_eid)。未借用返回 None。"""
     note_src: Optional[int] = None
     sup_src: Optional[int] = None
+    note_eid: Optional[int] = None
 
     m_note_eid = _BORROW_NOTE_EID_RE.search(block_text)
-    if m_note_eid and int(m_note_eid.group(1)) > 0:
-        m_ns = _NOTE_SOURCE_TYPE_RE.search(block_text)
-        if m_ns:
-            src_val = int(m_ns.group(1))
-            if src_val in (SOURCE_FRIEND, SOURCE_GUILD):
-                note_src = src_val
+    if m_note_eid:
+        eid_val = int(m_note_eid.group(1))
+        if eid_val > 0:
+            note_eid = eid_val
+            m_ns = _NOTE_SOURCE_TYPE_RE.search(block_text)
+            if m_ns:
+                src_val = int(m_ns.group(1))
+                if src_val in (SOURCE_FRIEND, SOURCE_GUILD):
+                    note_src = src_val
 
     m_sup_eid = _BORROW_SUP_EID_RE.search(block_text)
     if m_sup_eid and int(m_sup_eid.group(1)) > 0:
@@ -209,6 +214,12 @@ def _extract_borrow_sources(block_text: str) -> Tuple[Optional[int], Optional[in
             if src_val in (SOURCE_FRIEND, SOURCE_GUILD):
                 sup_src = src_val
 
+    return note_src, sup_src, note_eid
+
+
+def _extract_borrow_sources(block_text: str) -> Tuple[Optional[int], Optional[int]]:
+    """从开局/预览请求块提取 (note_source_type, supactor_source_type)。未借用返回 None。"""
+    note_src, sup_src, _ = _extract_borrow_details(block_text)
     return note_src, sup_src
 
 
@@ -216,11 +227,17 @@ def _apply_borrow_counts(
     summary: Dict[str, Any],
     note_src: Optional[int],
     sup_src: Optional[int],
+    note_eid: Optional[int] = None,
 ) -> None:
     if note_src == SOURCE_FRIEND:
         summary["note_friend"] += 1
     elif note_src == SOURCE_GUILD:
         summary["note_guild"] += 1
+    if note_eid and int(note_eid) > 0:
+        eids = summary.setdefault("note_borrowed_eids", [])
+        eid_int = int(note_eid)
+        if eid_int not in eids:
+            eids.append(eid_int)
     if sup_src == SOURCE_FRIEND:
         summary["equip_friend"] += 1
     elif sup_src == SOURCE_GUILD:
@@ -239,11 +256,14 @@ def _parse_log_file_incremental(
     mtime_ns = st.st_mtime_ns
     ref_dt = datetime.datetime.fromtimestamp(st.st_mtime)
 
+    prev_summary = prev_entry.get("summary") if isinstance(prev_entry, dict) else None
+    has_eid_field = isinstance(prev_summary, dict) and isinstance(prev_summary.get("note_borrowed_eids"), list)
+
     if (
         prev_entry
         and prev_entry.get("size") == file_size
         and prev_entry.get("mtime_ns") == mtime_ns
-        and isinstance(prev_entry.get("summary"), dict)
+        and has_eid_field
     ):
         return prev_entry
 
@@ -254,13 +274,14 @@ def _parse_log_file_incremental(
 
     if (
         prev_entry
-        and isinstance(prev_entry.get("summary"), dict)
+        and has_eid_field
         and isinstance(prev_entry.get("offset"), int)
         and 0 < prev_entry["offset"] <= file_size
     ):
         start_offset = prev_entry["offset"]
         summary = dict(_empty_file_summary())
-        summary.update(prev_entry["summary"])
+        summary.update(prev_summary)
+        summary["note_borrowed_eids"] = list(prev_summary.get("note_borrowed_eids") or [])
         if isinstance(prev_entry.get("pending_manual"), dict):
             pending_manual = dict(prev_entry["pending_manual"])
         if isinstance(prev_entry.get("last_auto_preview"), dict):
@@ -279,18 +300,20 @@ def _parse_log_file_incremental(
 
         if direction == "request_call":
             if proto == "education.cs_start_education":
-                note_src, sup_src = _extract_borrow_sources(text)
+                note_src, sup_src, note_eid = _extract_borrow_details(text)
                 pending_manual = {
                     "ts": ts_epoch,
                     "note_src": note_src,
                     "sup_src": sup_src,
+                    "note_eid": note_eid,
                 }
             elif proto == "education.cs_preview_auto_education":
-                note_src, sup_src = _extract_borrow_sources(text)
+                note_src, sup_src, note_eid = _extract_borrow_details(text)
                 last_auto_preview = {
                     "ts": ts_epoch,
                     "note_src": note_src,
                     "sup_src": sup_src,
+                    "note_eid": note_eid,
                 }
             return
 
@@ -330,6 +353,7 @@ def _parse_log_file_incremental(
                         summary,
                         pending_manual.get("note_src"),
                         pending_manual.get("sup_src"),
+                        pending_manual.get("note_eid"),
                     )
             pending_manual = None
         elif proto == "education.cs_start_auto_education":
@@ -343,6 +367,7 @@ def _parse_log_file_incremental(
                         summary,
                         last_auto_preview.get("note_src"),
                         last_auto_preview.get("sup_src"),
+                        last_auto_preview.get("note_eid"),
                     )
 
     with open(file_path, "rb") as fp:
@@ -467,6 +492,7 @@ def _compose_progress_payload(
     agg: Dict[str, Any],
     overrides: Dict[str, int],
     now_dt: datetime.datetime,
+    day_start_ts: float = 0.0,
 ) -> Dict[str, Any]:
     # 1. 圣山模拟战（3 次）
     hm_log = int(agg["holy_mountain_done"])
@@ -523,8 +549,11 @@ def _compose_progress_payload(
 
     has_manual_override = any(int(overrides.get(k, 0)) != 0 for k in MANUAL_OVERRIDE_KEYS)
 
+    note_borrowed_eids = sorted({int(x) for x in (agg.get("note_borrowed_eids") or []) if int(x) > 0})
+
     return {
         "day_key": day_key,
+        "day_start_ts": float(day_start_ts),
         "reset_hour": DAILY_RESET_HOUR,
         "reset_label": f"{DAILY_RESET_HOUR:02d}:00 重置",
         "logs_found": logs_found,
@@ -598,6 +627,7 @@ def _compose_progress_payload(
                 "target": BORROW_GUILD_TARGET,
                 "remaining": ng_rem,
             },
+            "borrowed_eids": note_borrowed_eids,
             "source": "pc_log",
         },
     }
@@ -607,7 +637,7 @@ def _scan_and_aggregate(
     logs_dir: Optional[str],
     cache_file: str,
     now_dt: Optional[datetime.datetime] = None,
-) -> Tuple[str, bool, int, Dict[str, Any], Dict[str, Any], datetime.datetime]:
+) -> Tuple[str, float, bool, int, Dict[str, Any], Dict[str, Any], datetime.datetime]:
     now = now_dt if now_dt is not None else datetime.datetime.now()
     if now.tzinfo is not None:
         now = now.replace(tzinfo=None)
@@ -650,6 +680,13 @@ def _scan_and_aggregate(
         agg["equip_guild"] += int(s.get("equip_guild", 0))
         agg["note_friend"] += int(s.get("note_friend", 0))
         agg["note_guild"] += int(s.get("note_guild", 0))
+        for raw_eid in (s.get("note_borrowed_eids") or []):
+            try:
+                eid_i = int(raw_eid)
+            except (TypeError, ValueError):
+                continue
+            if eid_i > 0 and eid_i not in agg["note_borrowed_eids"]:
+                agg["note_borrowed_eids"].append(eid_i)
 
     # 清理当日已不存在的旧文件缓存
     stale = [k for k in list(file_cache.keys()) if k not in active_names]
@@ -661,7 +698,7 @@ def _scan_and_aggregate(
     if cache_dirty or (cache_file and not os.path.exists(cache_file)):
         _save_cache(cache_file, cache)
 
-    return day_key, logs_found, len(log_files), agg, cache, now
+    return day_key, day_start.timestamp(), logs_found, len(log_files), agg, cache, now
 
 
 def get_daily_progress(
@@ -671,7 +708,7 @@ def get_daily_progress(
 ) -> Dict[str, Any]:
     """获取当前游戏日（05:00 重置）的 4 项核心日常与借用进度。"""
     with _LOCK:
-        day_key, logs_found, scanned, agg, cache, now = _scan_and_aggregate(
+        day_key, day_start_ts, logs_found, scanned, agg, cache, now = _scan_and_aggregate(
             logs_dir=logs_dir,
             cache_file=cache_file,
             now_dt=now_dt,
@@ -683,6 +720,7 @@ def get_daily_progress(
             agg=agg,
             overrides=cache["manual_overrides"],
             now_dt=now,
+            day_start_ts=day_start_ts,
         )
 
 
@@ -711,7 +749,7 @@ def adjust_daily_progress(
         raise ValueError("key='all' 仅支持 action='reset'")
 
     with _LOCK:
-        day_key, logs_found, scanned, agg, cache, now = _scan_and_aggregate(
+        day_key, day_start_ts, logs_found, scanned, agg, cache, now = _scan_and_aggregate(
             logs_dir=logs_dir,
             cache_file=cache_file,
             now_dt=now_dt,
@@ -761,4 +799,5 @@ def adjust_daily_progress(
             agg=agg,
             overrides=overrides,
             now_dt=now,
+            day_start_ts=day_start_ts,
         )

@@ -716,18 +716,19 @@ def eval_single_card_trammel_gain_ev(
             # 全 8 刀总盘 ~134 EV（仍低于未满核心暴击 SSR 的 20~24 EV）；普通 ch7 保持温和原曲线。
             ev50_base = 4.8 if has_companion else 11.0
             ev70_base = 6.2 if has_companion else 15.0
-            if cur_v < 50 and new_v >= 50 and 6101002 not in fired:
+            if cur_v < 50 and new_v >= 50 and not (fired & {6101001, 6101002}):
                 ev += ev50_base * (0.45 + 0.55 * rem_ratio)
                 tags_l.append("灯➔50")
-            if cur_v < 70 and new_v >= 70 and 6101004 not in fired:
+            if cur_v < 70 and new_v >= 70 and not (fired & {6101003, 6101004}):
                 ev += ev70_base * (0.45 + 0.55 * rem_ratio)
                 tags_l.append("灯➔70")
             if cur_v < 100 and new_v >= 100:
-                # 6101006 (+70体/+50金) + ch6 满熟后小灯同框材料 +10➔+15 质变
+                # 6101005/6101006 (+50/+70体, +40/+50金) + ch6 满熟后小灯同框材料 +10➔+15 质变
+                fired_100 = bool(fired & {6101005, 6101006})
                 ev100_base = (
-                    (20.2 if (6101006 not in fired) else 10.5)
+                    (20.2 if (not fired_100) else 10.5)
                     if has_companion
-                    else (18.0 if (6101006 not in fired) else 0.0)
+                    else (18.0 if (not fired_100) else 0.0)
                 )
                 ev += ev100_base * (0.45 + 0.55 * rem_ratio)
                 tags_l.append("灯➔100")

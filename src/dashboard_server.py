@@ -4005,6 +4005,7 @@ class DashboardEngine:
         plan_mode: str = "",
         target_pos: str = "",
         equip_mode: str = "",
+        borrow_scope: str = "auto",
     ) -> dict:
         if char_id not in self.chars:
             raise ValueError(f"未知角色 ID: {char_id}")
@@ -4041,8 +4042,18 @@ class DashboardEngine:
             eff_equip_mode = "pvp_22"
 
         eff_target_pos = note_advisor.normalize_pos_code(target_pos) if eff_plan_mode == "combat" else ""
+        eff_borrow_scope = str(borrow_scope or "auto").strip().lower()
+        if eff_borrow_scope not in ("auto", "all", "friend", "guild"):
+            eff_borrow_scope = "auto"
 
-        # 1. 真实笔记配对建议（100% 复用 note_advisor 真值引擎）
+        daily_prog = self.get_daily_progress()
+        borrow_quota = (
+            daily_prog
+            if isinstance(daily_prog, dict) and (daily_prog.get("logs_found") or daily_prog.get("has_manual_override"))
+            else None
+        )
+
+        # 1. 真实笔记配对建议（100% 复用 note_advisor 真值引擎，按当日好友/协会剩余额度自动筛选）
         note_adv = note_advisor.recommend_notes_for_character(
             char_id,
             self.chars,
@@ -4051,7 +4062,11 @@ class DashboardEngine:
             note_pool,
             plan_mode=eff_plan_mode,
             target_pos=eff_target_pos,
+            borrow_quota=borrow_quota,
+            borrow_scope=eff_borrow_scope,
         )
+        ba_info = note_adv.get("borrow_availability") or {}
+        ba_allowed = list(ba_info.get("allowed_sources") or [])
 
         def _fmt_skill_primary(sp: Any) -> Any:
             if not isinstance(sp, dict):
@@ -4074,6 +4089,8 @@ class DashboardEngine:
             n2 = c["note2"]
             a1 = int(n1.get("actor_id") or 0)
             a2 = int(n2.get("actor_id") or 0)
+            s1_short, s1_long = note_advisor.get_borrow_source_tag(n1, ba_allowed if ba_allowed else None)
+            s2_short, s2_long = note_advisor.get_borrow_source_tag(n2, ba_allowed if ba_allowed else None)
             return {
                 "total_compat": c["total_compat"],
                 "relation_total": c["relation_total"],
@@ -4124,6 +4141,9 @@ class DashboardEngine:
                     "rank": int(n1.get("rank") or 0),
                     "score": int(n1.get("score") or 0),
                     "friend": n1.get("friend", ""),
+                    "borrow_sources": list(note_advisor.normalize_borrow_sources(n1.get("borrow_sources"))),
+                    "borrow_source_short": s1_short,
+                    "borrow_source_long": s1_long,
                     "highlights": note_advisor.format_note_highlights(n1, rec_ids),
                     "harmony_bonus": int(c.get("b1") or 0),
                     "harmony_stars": list(c.get("stars1") or []),
@@ -4148,6 +4168,9 @@ class DashboardEngine:
                     "rank": int(n2.get("rank") or 0),
                     "score": int(n2.get("score") or 0),
                     "friend": n2.get("friend", ""),
+                    "borrow_sources": list(note_advisor.normalize_borrow_sources(n2.get("borrow_sources"))),
+                    "borrow_source_short": s2_short,
+                    "borrow_source_long": s2_long,
                     "highlights": note_advisor.format_note_highlights(n2, rec_ids),
                     "harmony_bonus": int(c.get("b2") or 0),
                     "harmony_stars": list(c.get("stars2") or []),
@@ -4248,6 +4271,7 @@ class DashboardEngine:
                 "native_pos": note_adv.get("native_pos", self._char_pos_code(char_id)),
                 "target_pos": note_adv.get("target_pos", self._char_pos_code(char_id)),
                 "is_cross_pos": bool(note_adv.get("is_cross_pos", False)),
+                "borrow_availability": ba_info,
                 "borrow_combos": [_fmt_combo(c) for c in (note_adv.get("borrow_combos") or [])[:8]],
                 "pure_own_combos": [_fmt_combo(c) for c in (note_adv.get("pure_own_combos") or [])[:5]],
                 "generic_combos": [_fmt_combo(c) for c in (note_adv.get("generic_combos") or [])[:5]],
@@ -5132,7 +5156,7 @@ class LiveMonitor:
             self.last_error = f"未找到游戏日志目录: {self.log_dir}"
             return []
         if self.tailer is None:
-            self.tailer = LiveLogMirror(self.log_dir)
+            self.tailer = LiveLogMirror(self.log_dir, track_profiles=True)
         if not self.attached:
             self.attached = self.tailer.attach_latest()
             return []
@@ -6084,6 +6108,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     plan_mode = (qs.get("plan_mode") or [""])[0]
                     target_pos = (qs.get("target_pos") or [""])[0]
                     equip_mode = (qs.get("equip_mode") or [""])[0]
+                    borrow_scope = (qs.get("borrow_scope") or ["auto"])[0]
                     self._send_json(
                         engine.get_planner(
                             int(cid_str),
@@ -6092,6 +6117,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                             plan_mode=plan_mode,
                             target_pos=target_pos,
                             equip_mode=equip_mode,
+                            borrow_scope=borrow_scope,
                         )
                     )
                     return

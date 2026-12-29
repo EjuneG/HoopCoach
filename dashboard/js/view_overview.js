@@ -405,14 +405,10 @@ export function renderOverview() {
     const pct = maxPosRank > 0 && hasRank ? Math.min(100, Math.round((p.best_rank / maxPosRank) * 100)) : 0;
     const isBest = maxPosRank > 0 && p.best_rank === maxPosRank;
     const cardCls = !hasRank ? "is-empty" : isBest ? "is-best" : "";
-    const snowChip = p.best_is_blizzard
-      ? '<span class="badge badge-ice ov-snow-chip" title="雪原越冬合训产出">❄️</span>'
-      : "";
     return `
       <div class="pos-card ${cardCls}" data-run-id="${esc(p.best_run_id)}" data-pos="${esc(p.pos)}">
         <div class="pos-top">
           <span class="pos-code">${esc(p.pos)} · ${esc(p.pos_cn)}</span>
-          ${snowChip}
         </div>
         <div class="pos-who">
           ${avatarHtml(p.best_head, p.best_char)}
@@ -602,7 +598,6 @@ function renderOverviewBottom(ov, { animate = false, immediateCollapse = false }
                 <div class="goal-title">
                   <span>${esc(c.name)}</span>
                   ${c.pos ? `<span class="badge badge-blue">${esc(c.pos)}</span>` : ""}
-                  ${isBlizzC ? '<span class="badge badge-ice ov-snow-chip" title="雪原越冬合训产出">❄️</span>' : ""}
                   ${c.has_rainbow_note ? '<span class="badge badge-note-rainbow">彩笔记</span>' : ""}
                 </div>
                 <div class="goal-meta">均分 ${c.avg_rank ? c.avg_rank.toLocaleString() : "—"} · 累计 ${c.run_count} 局</div>
@@ -1709,9 +1704,6 @@ function renderRosterWall(summary, mode, els) {
         const copyHtml = (!isAll && Number(c.copy_count || 1) > 1)
           ? `<span class="badge" title="现存同角色卡数">×${c.copy_count}</span>`
           : "";
-        const snowHtml = isBlizzCard
-          ? '<span class="badge badge-ice ov-snow-chip" title="雪原越冬合训产出">❄️</span>'
-          : "";
         const teamHtml = (!isArchCard && c.in_team) ? '<span class="badge badge-roster-team">编队中</span>' : "";
         const archTagHtml = isArchCard
           ? `<span class="badge">${esc(ROSTER_ARCHIVE_REASON_LABEL[c.archive_reason] || "已归档")}</span>`
@@ -1735,7 +1727,6 @@ function renderRosterWall(summary, mode, els) {
                 <div class="goal-title">
                   <span>${esc(c.actor_name || `#${c.actor_id}`)}</span>
                   <span class="badge ${rosterTierBadgeClass(c.tier)}">${esc(c.tier || "")}</span>
-                  ${snowHtml}
                   ${copyHtml}
                   ${teamHtml}
                   ${archTagHtml}

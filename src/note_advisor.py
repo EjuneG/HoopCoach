@@ -2257,13 +2257,20 @@ def sync_note_and_actor_pool(
                                 borrow_nids_in_log.add(nid_str)
                                 name_m = re.search(r'name\s*=\s*"([^"]+)"', btxt)
                                 friend_name = name_m.group(1) if name_m else "好友助战"
+                                src_type_m = re.search(r"\bsource_type\s*=\s*(\d+)", btxt)
                                 is_fr_m = re.search(r"\bis_friend\s*=\s*(true|false)\b", btxt)
                                 eid_m = re.search(r"\beid\s*=\s*(\d+)", btxt)
-                                log_bucket = (
-                                    "friend"
-                                    if (is_fr_m and is_fr_m.group(1) == "true")
-                                    else ("guild" if (is_fr_m and is_fr_m.group(1) == "false") else "")
-                                )
+                                # 实机铁证：借用渠道真值以 source_type 为准（1=好友/推荐槽，2=协会槽），
+                                # source_type=1 且 is_friend=false 会出现在推荐位路人，绝不能误归为协会桶；
+                                # 仅在历史旧日志缺失 source_type 时回退 is_friend。
+                                if src_type_m and int(src_type_m.group(1)) == 1:
+                                    log_bucket = "friend"
+                                elif src_type_m and int(src_type_m.group(1)) == 2:
+                                    log_bucket = "guild"
+                                elif is_fr_m:
+                                    log_bucket = "friend" if is_fr_m.group(1) == "true" else "guild"
+                                else:
+                                    log_bucket = ""
                                 log_ts = _extract_log_line_timestamp(t, pos, log_mtime)
                                 parsed = _parse_entries(entries_raw, entries_catalog)
                                 aid_int = int(aid)
@@ -2770,6 +2777,9 @@ def _normalize_borrow_sources(val, *, fallback_bucket: Optional[str] = None) -> 
     if fallback_bucket in ("friend", "guild") and fallback_bucket not in out:
         out.append(fallback_bucket)
     return sorted(out)
+
+
+normalize_borrow_sources = _normalize_borrow_sources
 
 
 def _merge_note_three_layer(
@@ -5138,6 +5148,184 @@ def _build_note_eval_shared_cache(rules: dict, notes: Optional[list] = None) -> 
     }
 
 
+_VALID_BORROW_SCOPES = ("auto", "all", "friend", "guild")
+
+
+def _get_current_game_day_start_ts() -> float:
+    """返回当前游戏日（凌晨 05:00 切日）起点时间戳，用于校验视觉扫描 borrowed_today 时效。"""
+    try:
+        try:
+            from src import daily_tracker as _dt
+        except ImportError:
+            import daily_tracker as _dt  # type: ignore
+        _, day_start, _ = _dt.get_game_day_bounds()
+        return float(day_start.timestamp())
+    except Exception:
+        return 0.0
+
+
+def load_live_note_borrow_quota(
+    logs_dir: Optional[str] = None,
+    cache_file: str = "",
+    base_dir: Optional[str] = None,
+) -> Optional[dict]:
+    """
+    轻量读取当前游戏日的笔记借用额度（好友 3 / 协会 3 + 今日已借 lender eid 集合）。
+    走 daily_tracker 字节偏移增量缓存，热路径 < 1ms；任何异常静默返回 None，不阻塞 HUD。
+    """
+    try:
+        try:
+            from src import daily_tracker as _dt
+            from src import profile_store as _ps
+        except ImportError:
+            import daily_tracker as _dt  # type: ignore
+            import profile_store as _ps  # type: ignore
+
+        root = base_dir or BASE_DIR
+        cf = cache_file or _ps.get_daily_status_path(base_dir=root)
+        prog = _dt.get_daily_progress(logs_dir=logs_dir, cache_file=cf)
+        if not isinstance(prog, dict):
+            return None
+        if not prog.get("logs_found") and not prog.get("has_manual_override"):
+            return None
+        return prog
+    except Exception:
+        return None
+
+
+def normalize_borrow_quota(
+    borrow_quota: Optional[dict],
+    borrow_scope: str = "auto",
+) -> Optional[dict]:
+    """
+    将外部传入的借用额度（支持 daily_tracker.get_daily_progress() 完整包、
+    note_borrow 子包、或简写 {friend_remaining, guild_remaining, borrowed_eids}）
+    归一化为统一的内部结构。返回 None 表示不做额度/渠道过滤。
+    """
+    scope = str(borrow_scope or "auto").strip().lower()
+    if scope not in _VALID_BORROW_SCOPES:
+        scope = "auto"
+
+    if borrow_quota is None and scope in ("auto", "all"):
+        return None
+
+    nb: dict = {}
+    day_start_ts = 0.0
+    if isinstance(borrow_quota, dict):
+        if isinstance(borrow_quota.get("note_borrow"), dict):
+            nb = borrow_quota["note_borrow"]
+            day_start_ts = float(borrow_quota.get("day_start_ts") or 0.0)
+        else:
+            nb = borrow_quota
+            day_start_ts = float(borrow_quota.get("day_start_ts") or 0.0)
+
+    def _extract_side(side_key: str, default_target: int = 3) -> tuple[Optional[int], Optional[int], int]:
+        side_obj = nb.get(side_key)
+        rem_val = None
+        done_val = None
+        target_val = default_target
+        if isinstance(side_obj, dict):
+            target_val = int(side_obj.get("target") or default_target)
+            if side_obj.get("remaining") is not None:
+                rem_val = max(0, int(side_obj["remaining"]))
+            if side_obj.get("done") is not None:
+                done_val = max(0, int(side_obj["done"]))
+        else:
+            rk = f"{side_key}_remaining"
+            dk = f"{side_key}_done"
+            tk = f"{side_key}_target"
+            if nb.get(tk) is not None:
+                target_val = int(nb[tk])
+            if nb.get(rk) is not None:
+                rem_val = max(0, int(nb[rk]))
+            if nb.get(dk) is not None:
+                done_val = max(0, int(nb[dk]))
+        if rem_val is None and done_val is not None:
+            rem_val = max(0, target_val - done_val)
+        if done_val is None and rem_val is not None:
+            done_val = max(0, target_val - rem_val)
+        return rem_val, done_val, target_val
+
+    f_rem, f_done, f_target = _extract_side("friend", 3)
+    g_rem, g_done, g_target = _extract_side("guild", 3)
+
+    raw_eids = nb.get("borrowed_eids") or []
+    borrowed_eids: set[int] = set()
+    for x in raw_eids:
+        try:
+            xi = int(x)
+            if xi > 0:
+                borrowed_eids.add(xi)
+        except (TypeError, ValueError):
+            continue
+
+    if day_start_ts <= 0.0:
+        day_start_ts = _get_current_game_day_start_ts()
+
+    has_quota_info = (f_rem is not None) or (g_rem is not None)
+    return {
+        "scope": scope,
+        "has_quota_info": has_quota_info,
+        "friend_remaining": f_rem,
+        "friend_done": f_done,
+        "friend_target": f_target,
+        "guild_remaining": g_rem,
+        "guild_done": g_done,
+        "guild_target": g_target,
+        "borrowed_eids": borrowed_eids,
+        "day_start_ts": day_start_ts,
+    }
+
+
+def is_note_borrowed_today(
+    note: dict,
+    borrowed_eids: Optional[set[int]] = None,
+    day_start_ts: float = 0.0,
+) -> bool:
+    """判断单张借用笔记今日是否已被借过（日志实锤 eid 或 当日 05:00 后视觉扫码置灰）。"""
+    if not isinstance(note, dict):
+        return False
+    if borrowed_eids:
+        feid = note.get("friend_eid")
+        if feid is not None:
+            try:
+                if int(feid) in borrowed_eids:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    if bool(note.get("borrowed_today", False)):
+        v_ts = float(note.get("visual_seen_at") or 0.0)
+        if day_start_ts > 0.0 and v_ts >= day_start_ts:
+            return True
+    return False
+
+
+def get_borrow_source_tag(
+    note: dict,
+    allowed_sources: Optional[list[str]] = None,
+) -> tuple[str, str]:
+    """返回借用笔记的渠道短/长标签，如 ('协', '协会') / ('友', '好友') / ('友·协', '好友·协会') / ('', '')。"""
+    if not isinstance(note, dict):
+        return "", ""
+    srcs = _normalize_borrow_sources(note.get("borrow_sources"))
+    if not srcs:
+        return "", ""
+    eff = srcs
+    if allowed_sources:
+        inter = [s for s in srcs if s in allowed_sources]
+        if inter:
+            eff = inter
+    has_f = "friend" in eff
+    has_g = "guild" in eff
+    if has_f and has_g:
+        return "友·协", "好友·协会"
+    if has_g:
+        return "协", "协会"
+    if has_f:
+        return "友", "好友"
+    return "", ""
+
+
 def recommend_notes_for_character(
     core_id: int,
     chars: dict,
@@ -5147,8 +5335,10 @@ def recommend_notes_for_character(
     plan_mode: str = "score",
     target_pos: str = "",
     _shared_cache: Optional[dict] = None,
+    borrow_quota: Optional[dict] = None,
+    borrow_scope: str = "auto",
 ) -> dict:
-    """为指定球员生成「1自备+1好友借用」、「2纯自备」及「助战列表定向淘金」三大最优方案。"""
+    """为指定球员生成「1自备+1借用（支持按当前可借好友/协会渠道筛选）」、「2纯自备」及「助战列表定向淘金」三大最优方案。"""
     char_obj = chars.get(int(core_id), {"id": core_id, "short_name": f"球员{core_id}", "recommend_base_attr": []})
     rec_stats = get_char_rec_stat_ids(char_obj)
     min_rank = int(pool.get("min_kept_rank", 5))
@@ -5173,7 +5363,103 @@ def recommend_notes_for_character(
     if len(own_list) < 2:
         own_list = list(pool.get("own_notes", {}).values())
 
-    borrow_list = list(pool.get("borrowed_notes", {}).values())
+    raw_borrow_list = list(pool.get("borrowed_notes", {}).values())
+    friend_pool_count = sum(1 for n in raw_borrow_list if "friend" in _normalize_borrow_sources(n.get("borrow_sources")))
+    guild_pool_count = sum(1 for n in raw_borrow_list if "guild" in _normalize_borrow_sources(n.get("borrow_sources")))
+
+    q_norm = normalize_borrow_quota(borrow_quota, borrow_scope=borrow_scope)
+    eff_scope = q_norm["scope"] if q_norm else (str(borrow_scope or "auto").strip().lower() if str(borrow_scope or "").strip().lower() in _VALID_BORROW_SCOPES else "auto")
+    allowed_sources: list[str] = ["friend", "guild"]
+    avail_status = "all"
+    excluded_by_quota = 0
+    excluded_by_today = 0
+    empty_reason = ""
+    filter_active = False
+
+    if q_norm is None or eff_scope == "all":
+        borrow_list = raw_borrow_list
+        avail_status = "all"
+    else:
+        filter_active = True
+        f_rem = q_norm["friend_remaining"]
+        g_rem = q_norm["guild_remaining"]
+        borrowed_eids = q_norm["borrowed_eids"]
+        day_start_ts = q_norm["day_start_ts"]
+
+        if eff_scope == "guild":
+            allowed_sources = ["guild"]
+            avail_status = "manual_guild"
+        elif eff_scope == "friend":
+            allowed_sources = ["friend"]
+            avail_status = "manual_friend"
+        else:
+            # auto 模式：根据今日好友/协会剩余额度自动判定可借渠道
+            f_ok = (f_rem is None) or (f_rem > 0)
+            g_ok = (g_rem is None) or (g_rem > 0)
+            if f_ok and g_ok:
+                allowed_sources = ["friend", "guild"]
+                avail_status = "both"
+            elif (not f_ok) and g_ok:
+                allowed_sources = ["guild"]
+                avail_status = "guild_only"
+            elif f_ok and (not g_ok):
+                allowed_sources = ["friend"]
+                avail_status = "friend_only"
+            else:
+                allowed_sources = []
+                avail_status = "exhausted"
+
+        if not allowed_sources:
+            borrow_list = []
+            excluded_by_quota = len(raw_borrow_list)
+            empty_reason = "exhausted"
+        else:
+            filtered_borrow: list[dict] = []
+            require_strict_source = (len(allowed_sources) == 1)
+            allowed_set = set(allowed_sources)
+            for n in raw_borrow_list:
+                if require_strict_source:
+                    srcs = _normalize_borrow_sources(n.get("borrow_sources"))
+                    if not (set(srcs) & allowed_set):
+                        excluded_by_quota += 1
+                        continue
+                if is_note_borrowed_today(n, borrowed_eids, day_start_ts=day_start_ts):
+                    excluded_by_today += 1
+                    continue
+                filtered_borrow.append(n)
+            borrow_list = filtered_borrow
+            if not borrow_list:
+                if len(raw_borrow_list) == 0:
+                    empty_reason = "empty_pool"
+                elif excluded_by_today > 0 and (len(raw_borrow_list) - excluded_by_quota) > 0:
+                    empty_reason = "all_borrowed_today"
+                elif allowed_sources == ["guild"]:
+                    empty_reason = "no_guild_notes"
+                elif allowed_sources == ["friend"]:
+                    empty_reason = "no_friend_notes"
+                else:
+                    empty_reason = "empty_pool"
+
+    borrow_availability = {
+        "active": filter_active,
+        "scope": eff_scope,
+        "status": avail_status,
+        "allowed_sources": list(allowed_sources),
+        "friend_remaining": q_norm["friend_remaining"] if q_norm else None,
+        "friend_done": q_norm["friend_done"] if q_norm else None,
+        "friend_target": q_norm["friend_target"] if q_norm else 3,
+        "guild_remaining": q_norm["guild_remaining"] if q_norm else None,
+        "guild_done": q_norm["guild_done"] if q_norm else None,
+        "guild_target": q_norm["guild_target"] if q_norm else 3,
+        "borrowed_eids_count": len(q_norm["borrowed_eids"]) if q_norm else 0,
+        "raw_borrow_count": len(raw_borrow_list),
+        "eligible_borrow_count": len(borrow_list),
+        "friend_pool_count": friend_pool_count,
+        "guild_pool_count": guild_pool_count,
+        "excluded_by_quota_count": excluded_by_quota,
+        "excluded_by_today_count": excluded_by_today,
+        "empty_reason": empty_reason,
+    }
 
     # 数学等价无损剪枝：
     # - 评分模式下每张笔记的非线性相性贡献仅取决于 (actor_id, harmony_bonus)；
@@ -5526,7 +5812,7 @@ def recommend_notes_for_character(
     auto_breeders = recommend_auto_train_breeders(core_id, chars, rel_scores, pool, top_k=5)
 
     # 4. 全图鉴通用高相性双搭档参考（严格经 evaluate_compatibility 实算，供空笔记池冷启动优雅降级与规划器参考）
-    is_empty_pool = (len(own_list) == 0 and len(borrow_list) == 0)
+    is_empty_pool = (len(own_list) == 0 and len(raw_borrow_list) == 0)
     released_partners = []
     for cid, cinfo in chars.items():
         if int(cid) == int(core_id):
@@ -5575,6 +5861,8 @@ def recommend_notes_for_character(
         "rec_stats_str": "/".join(STAT_NAMES.get(int(s), str(s)) for s in rec_stats),
         "own_count": len(own_list),
         "borrow_count": len(borrow_list),
+        "raw_borrow_count": len(raw_borrow_list),
+        "borrow_availability": borrow_availability,
         "is_empty_pool": is_empty_pool,
         "plan_mode": norm_mode,
         "native_pos": native_pos,
@@ -5619,8 +5907,25 @@ def format_character_note_advice_terminal(adv: dict) -> str:
             return f" | {p1}+{p2}"
         return f" | ✨超能力 {s1}+{s2}"
 
+    ba = adv.get("borrow_availability") or {}
+    ba_status = str(ba.get("status") or "all")
+    ba_allowed = list(ba.get("allowed_sources") or [])
+
     if adv["borrow_combos"]:
-        lines.append("🔥 一、顶配借用方案（1自备 + 1已记录好友助战，冲高分首选）：")
+        if ba_status == "guild_only":
+            g_rem = ba.get("guild_remaining")
+            g_txt = f"剩{g_rem}次" if g_rem is not None else "可用"
+            lines.append(f"🔥 一、当前可借方案（好友次数已用完 · 已自动切换协会池，协会{g_txt}）：")
+        elif ba_status == "friend_only":
+            f_rem = ba.get("friend_remaining")
+            f_txt = f"剩{f_rem}次" if f_rem is not None else "可用"
+            lines.append(f"🔥 一、当前可借方案（协会次数已用完 · 仅推好友池，好友{f_txt}）：")
+        elif ba_status == "manual_guild":
+            lines.append("🔥 一、协会借用方案（1自备 + 1协会助战）：")
+        elif ba_status == "manual_friend":
+            lines.append("🔥 一、好友借用方案（1自备 + 1好友助战）：")
+        else:
+            lines.append("🔥 一、顶配借用方案（1自备 + 1已记录助战，冲高分首选）：")
         for idx, cb in enumerate(adv["borrow_combos"][:3], 1):
             n1, nb = cb["note1"], cb["note2"]
             h1 = f"专属契合{format_harmony_stars_text(cb.get('stars1') or cb.get('s1'))}(+{cb['b1']})" if cb.get("b1") else "专属契合+0"
@@ -5639,9 +5944,23 @@ def format_character_note_advice_terminal(adv: dict) -> str:
             _term_fr = str(nb.get("friend") or "助战").strip() or "助战"
             if _is_nickname_fp(_term_fr):
                 _term_fr = "待识名"
+            _, _src_long = get_borrow_source_tag(nb, ba_allowed if ba_allowed else None)
+            _src_prefix = _src_long or "助战"
             lines.append(
-                f"     └─ 🤝 借用：{nb['actor_name']} [好友:{_term_fr}] ({QUALITY_NAMES.get(nb['rank'], '')} {nb['score']}分 | 关系+{cb['r2']} {h2}) ➔ {hl2}"
+                f"     └─ 🤝 借用：{nb['actor_name']} [{_src_prefix}:{_term_fr}] ({QUALITY_NAMES.get(nb['rank'], '')} {nb['score']}分 | 关系+{cb['r2']} {h2}) ➔ {hl2}"
             )
+    elif ba.get("active") and ba.get("empty_reason"):
+        er = ba.get("empty_reason")
+        if er == "exhausted":
+            lines.append("ℹ️ 一、今日借用次数已用完（好友 0/3 · 协会 0/3），以下自动优先推荐纯自备方案。")
+        elif er == "no_guild_notes":
+            g_rem = ba.get("guild_remaining")
+            g_txt = f"（剩 {g_rem} 次）" if g_rem is not None else ""
+            lines.append(f"ℹ️ 一、好友次数已用完，协会仍有次数{g_txt}，但当前尚未收录协会笔记（在协会助战列表扫码一次即可自动推荐）。")
+        elif er == "no_friend_notes":
+            lines.append("ℹ️ 一、协会次数已用完，当前尚未收录可用的好友笔记。")
+        elif er == "all_borrowed_today":
+            lines.append("ℹ️ 一、当前可借渠道里已收录的助战笔记今日均已借过，以下优先推荐纯自备方案。")
 
     if adv["pure_own_combos"]:
         lines.append("\n💎 二、纯自备省额度方案（2本自备笔记，不耗每日3次借用额度）：")
@@ -5741,6 +6060,9 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
     lines: list[str] = []
     card_rows: list[dict] = []
     note_hint = ""
+    ba = adv.get("borrow_availability") or {}
+    ba_status = str(ba.get("status") or "all")
+    ba_allowed = list(ba.get("allowed_sources") or [])
 
     if adv.get("borrow_combos"):
         cb = adv["borrow_combos"][0]
@@ -5758,10 +6080,18 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             friend_disp = friend_raw
         sp_tag = _format_combo_superpower_tag(n1, nb)
 
+        src_short, _ = get_borrow_source_tag(nb, ba_allowed if ba_allowed else None)
+        if src_short == "协":
+            badge_prefix = "协借"
+        elif src_short == "友" and ba_status in ("friend_only", "manual_friend"):
+            badge_prefix = "友借"
+        else:
+            badge_prefix = "借"
+
         friend_mk = f"<span foreground='#526585'>（{html.escape(friend_disp)}）</span>" if friend_disp else ""
         sp_mk = f"   <span size='small' foreground='#7C3AED' weight='bold'>{html.escape(sp_tag)}</span>" if sp_tag else ""
         lines.append(
-            f"<span weight='bold' foreground='{badge_color}'>★ 借 {compat}·{html.escape(rank_nm)}</span>  "
+            f"<span weight='bold' foreground='{badge_color}'>★ {badge_prefix} {compat}·{html.escape(rank_nm)}</span>  "
             f"<span foreground='#101B33'><b>{html.escape(str(n1['actor_name']))}</b>"
             f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>"
             f" + <span foreground='#047857' weight='bold'>借</span>"
@@ -5771,16 +6101,25 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         card_rows.append({
             "kind": "borrow",
             "primary": True,
-            "badge_text": f"借 {compat}·{rank_nm}",
+            "badge_text": f"{badge_prefix} {compat}·{rank_nm}",
             "badge_tone": badge_tone,
             "left_name": str(n1.get("actor_name") or ""),
             "left_score": int(n1.get("score") or 0),
             "right_name": str(nb.get("actor_name") or ""),
             "right_score": int(nb.get("score") or 0),
             "right_is_borrow": True,
+            "borrow_source": src_short,
             "friend": friend_disp,
             "superpower": sp_tag,
         })
+        if ba_status == "guild_only":
+            g_rem = ba.get("guild_remaining")
+            g_txt = f"协会剩 {g_rem} 次" if g_rem is not None else "仅协会可借"
+            note_hint = f"好友次数已用完 · 已自动推荐协会笔记（{g_txt}）"
+        elif ba_status == "friend_only":
+            f_rem = ba.get("friend_remaining")
+            f_txt = f"好友剩 {f_rem} 次" if f_rem is not None else "仅好友可借"
+            note_hint = f"协会次数已用完 · 已自动推荐好友笔记（{f_txt}）"
 
     if adv.get("pure_own_combos"):
         cb = adv["pure_own_combos"][0]
@@ -5822,6 +6161,23 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             "friend": "",
             "superpower": sp_tag,
         })
+        if is_primary and ba.get("active") and not note_hint:
+            er = str(ba.get("empty_reason") or "")
+            if er == "exhausted":
+                note_hint = "今日借用次数已用完（友0·协0） · 已优先展示纯自备"
+            elif er == "no_guild_notes":
+                g_rem = ba.get("guild_remaining")
+                g_txt = f"剩 {g_rem} 次" if g_rem is not None else "有次数"
+                note_hint = f"好友已用完 · 协会{g_txt}（扫一次协会笔记即可自动推荐）"
+            elif er == "no_friend_notes":
+                f_rem = ba.get("friend_remaining")
+                f_txt = f"剩 {f_rem} 次" if f_rem is not None else "有次数"
+                note_hint = f"协会已用完 · 好友{f_txt}（暂无收录好友笔记）"
+            elif er == "all_borrowed_today":
+                note_hint = "当前可借池内已录笔记今日均已借过 · 已优先展示纯自备"
+
+    if note_hint and lines:
+        lines.append(f"<span size='small' foreground='#64748B'>▸ {html.escape(note_hint)}</span>")
 
     if not lines:
         gen_combos = adv.get("generic_combos") or []
@@ -7052,6 +7408,13 @@ def resolve_character_id(query: str, chars: dict) -> Optional[int]:
 def main():
     parser = argparse.ArgumentParser(description="LQSNCoach — 开局笔记最优配对参谋 & 种马养成循环规划器")
     parser.add_argument("--char", "-c", type=str, help="查询指定球员（名字或ID）的开局最优笔记组合")
+    parser.add_argument(
+        "--borrow-scope",
+        type=str,
+        choices=["auto", "all", "friend", "guild"],
+        default="auto",
+        help="借用推荐范围：auto=按今日好友/协会剩余次数自动筛选（默认），all=全部，friend=仅好友，guild=仅协会",
+    )
     parser.add_argument("--auto-breeder", "-b", type=str, help="查询指定目标球员最适合每日 3 把自动训练刷彩笔记的「原生同位置+最高契合」种马榜")
     parser.add_argument("--note", "-n", type=str, help="查询指定单本笔记（按分数如511/666、角色名或ID）能激活的所有角色真值表")
     parser.add_argument("--plan", "-p", action="store_true", help="运行「下一位练哪个角色（为了刷笔记）」养成循环战略规划器")
@@ -7107,8 +7470,10 @@ def main():
         for n in sorted(pool["borrowed_notes"].values(), key=lambda x: -int(x["score"])):
             hl = format_note_highlights(n, get_char_rec_stat_ids(chars.get(int(n["actor_id"]), {})))
             ht_str = format_harmony_targets(n, chars)
+            _, src_long = get_borrow_source_tag(n)
+            src_prefix = src_long or "借"
             print(
-                f"  [借:{n.get('friend', '好友')}] {n['actor_name']}({n['actor_id']}) | {QUALITY_NAMES.get(n['rank'], '')} {n['score']}分 | {ht_str} | {hl} (nid:{n['note_id']})"
+                f"  [{src_prefix}:{n.get('friend', '助战')}] {n['actor_name']}({n['actor_id']}) | {QUALITY_NAMES.get(n['rank'], '')} {n['score']}分 | {ht_str} | {hl} (nid:{n['note_id']})"
             )
         print("=" * 92)
         return
@@ -7134,7 +7499,13 @@ def main():
         if not cid:
             print(f"⚠️ 未找到匹配的球员：{args.char}")
             return
-        adv = recommend_notes_for_character(cid, chars, rules, rel_scores, pool)
+        b_scope = getattr(args, "borrow_scope", "auto") or "auto"
+        b_quota = load_live_note_borrow_quota() if b_scope != "all" else None
+        adv = recommend_notes_for_character(
+            cid, chars, rules, rel_scores, pool,
+            borrow_quota=b_quota,
+            borrow_scope=b_scope,
+        )
         print(format_character_note_advice_terminal(adv))
         return
 

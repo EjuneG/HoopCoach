@@ -2622,6 +2622,7 @@ BLIZZARD_LAMP_META = {
     "no_lamp_mat_onsen": 5,
     "building_upgrade_stat_mult": 1.2,
     "trammel_event_ids": {50: 6101002, 70: 6101004, 100: 6101006},
+    "trammel_event_ids_base": {50: 6101001, 70: 6101003, 100: 6101005},
     "awake_1_max_prop_cap": 300,
     "awake_2_desc": "更易与小灯同框",
     "awake_3_gift_levels": (3, 6, 9),
