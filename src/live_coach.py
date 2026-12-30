@@ -15,6 +15,7 @@ HoopCoach / LQSNCoach — 实时育成军师悬浮 HUD 薄门面与 CLI 入口 (
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -290,8 +291,13 @@ from edu_state_machine import (  # noqa: E402
 )
 from equipment_advisor import check_lineup_and_equip_synergy  # noqa: E402
 from ev_engine import (  # noqa: E402
+    build_account_pace_prior,
+    build_account_pace_prior_table,
     build_future_train_harvest_mask,
     calc_1200_marginal_weight,
+    calc_blizzard_cap_ev_single,
+    calc_blizzard_great_cap_ev,
+    calc_cap_gain_ev_single,
     calc_early_flat_stat_scale,
     calc_equip_trammel_option_ev,
     calc_facility_compound_option_ev,
@@ -318,6 +324,7 @@ from ev_engine import (  # noqa: E402
     estimate_blind_sunday_minigame_ev,
     estimate_facility_click_rate,
     estimate_potion_stat_ev,
+    estimate_run_pace_multiplier,
     eval_equip_boost_shop_advice,
     eval_shop_bond_buy_advice,
     eval_shop_facility_buy_advice,
@@ -354,6 +361,9 @@ from ev_engine import (  # noqa: E402
     is_blizzard_chapter,
     is_blizzard_deferred_free_gift,
     pick_blizzard_cash_unlock_gifts,
+    predict_dim_cap_hit_prob,
+    predict_dim_remaining_raw_flow,
+    resolve_player_pace_profile,
     is_note_egg_cfg_id,
     is_note_egg_exhausted,
     is_recommended_free_store_item,
@@ -479,6 +489,45 @@ _collect_current_run_segments = collect_current_run_segments
 coach_catalogs.register_facade_config_bridge(sys.modules[__name__])
 
 _DEFAULT_ROLE_TRACKER = RoleIdentityTracker()
+_ACCOUNT_PACE_PRIOR_CACHE: dict[str, object] = {
+    "key": None,
+    "profiles": {},
+}
+
+
+def load_account_pace_profiles(
+    base_dir: str | None = None,
+    *,
+    my_eid: str = "",
+) -> dict[str, dict]:
+    """
+    从当前激活账号的 `detailed_runs.json` 加载并缓存经验贝叶斯先验表，供实时 HUD 外层纯函数注入
+    `state["player_pace_profiles"]`。文件不存在或解析异常时静默返回 `{}`（公开版新号零报错）。
+    """
+    try:
+        runs_dir = profile_store.get_runs_dir(base_dir=base_dir)
+        runs_path = os.path.join(runs_dir, "detailed_runs.json")
+        if not os.path.isfile(runs_path):
+            return {}
+        st = os.stat(runs_path)
+        eff_eid = str(my_eid or "").strip()
+        if not eff_eid:
+            eff_eid = str(profile_store.get_active_role_id(base_dir=base_dir) or "").strip()
+        cache_key = (os.path.abspath(runs_path), int(st.st_mtime_ns), int(st.st_size), eff_eid)
+        if _ACCOUNT_PACE_PRIOR_CACHE.get("key") == cache_key and isinstance(
+            _ACCOUNT_PACE_PRIOR_CACHE.get("profiles"), dict
+        ):
+            return dict(_ACCOUNT_PACE_PRIOR_CACHE["profiles"])
+        with open(runs_path, "r", encoding="utf-8") as f:
+            raw_runs = json.load(f)
+        if not isinstance(raw_runs, list):
+            return {}
+        table = build_account_pace_prior_table(raw_runs, my_eid=eff_eid)
+        _ACCOUNT_PACE_PRIOR_CACHE["key"] = cache_key
+        _ACCOUNT_PACE_PRIOR_CACHE["profiles"] = dict(table)
+        return dict(table)
+    except Exception:
+        return {}
 
 
 def reset_role_identity_tracker() -> None:
@@ -489,6 +538,8 @@ def reset_role_identity_tracker() -> None:
 
 def clear_profile_caches() -> None:
     """账号切换后清空门面与底层顾问模块的个人池内存缓存。"""
+    _ACCOUNT_PACE_PRIOR_CACHE["key"] = None
+    _ACCOUNT_PACE_PRIOR_CACHE["profiles"] = {}
     cc_mod = sys.modules.get("coach_catalogs")
     cc_inv = getattr(cc_mod, "invalidate_profile_caches", None) if cc_mod is not None else None
     cc_eq = getattr(cc_mod, "EQUIP_POOL_CACHE", None) if cc_mod is not None else None

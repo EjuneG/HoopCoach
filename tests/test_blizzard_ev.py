@@ -685,15 +685,17 @@ class TestBlizzardWeekendShopGashaMinigame(unittest.TestCase):
         self.assertNotIn("温泉", ctx26["weekday_heal_note"])
         self.assertNotIn("Lv5", ctx26["weekday_heal_note"])
 
-        # R36 雪灯祭大成功门槛实锤 ≧5°C：R33 在 0°C 下升温 +5°C 达 5°C 仍获冲刺大成功加权（逼近上限时更高）
+        # R36 雪灯祭大成功门槛实锤 ≧5°C：R33 在 0°C 下升温 +5°C 达 5°C 仍获冲刺大成功加权（不撞顶仅计全材净收益，逼近上限时显著抬升）
         st_r33 = _make_blizzard_state(chapter_cfg_id=6, exp_round=33, round=23, round_type=1, temperature=0)
         res_r33 = ev.calc_blizzard_temperature_ev({"preview_temperature": 5}, st_r33, strat)
         self.assertTrue(res_r33["can_reach_great"])
-        self.assertGreater(res_r33["sprint_ev"], 35.0)
+        self.assertGreater(res_r33["sprint_ev"], 10.0)
+        self.assertLess(res_r33["sprint_ev"], 25.0)
         self.assertIn("达5°C大成功", res_r33["hud_tags"])
         st_r33_hi = dict(st_r33, props={k: 1300 for k in range(101, 107)}, prop_max={k: 1600 for k in range(101, 107)})
         res_r33_hi = ev.calc_blizzard_temperature_ev({"preview_temperature": 5}, st_r33_hi, strat)
         self.assertGreater(res_r33_hi["sprint_ev"], 75.0)
+        self.assertGreater(res_r33_hi["sprint_ev"], res_r33["sprint_ev"] + 80.0)
 
     def test_blizzard_30xxx_mapped_gasha_and_30052_note_egg_and_ppa_bubble_ocr(self):
         import gacha_visual_parser as gvp
@@ -3309,8 +3311,8 @@ class TestBlizzardW5StaminaAndSnowLanternKeepGoldCalibration(unittest.TestCase):
         t_pair = ev.calc_blizzard_temperature_ev(cmd_xd_pair, st_r17, strat_g)
         t_plain = ev.calc_blizzard_temperature_ev(cmd_plain, st_r17, strat_g)
         self.assertTrue(t_pair["can_reach_great"])
-        self.assertGreater(t_pair["reserve_heat_ev"], 15.0)
-        self.assertGreater(t_pair["ev"], t_plain["ev"] + 10.0)
+        self.assertGreater(t_pair["reserve_heat_ev"], 12.0)
+        self.assertGreater(t_pair["ev"], t_plain["ev"] + 8.0)
         self.assertTrue(any("蓄水冲R21大成功" in r for r in t_pair["reasons"]))
         t_r17_far = ev.calc_blizzard_temperature_ev(cmd_xd_pair, dict(st_r17, temperature=-12), strat_g)
         self.assertFalse(t_r17_far["can_reach_great"])
@@ -9705,11 +9707,12 @@ class TestBlizzardStormGuaranteedMaterialsAndFakeGreatReserve(unittest.TestCase)
         self.assertEqual(t_c24["ev"], 0.0)
 
         # 2) 2号·弹跳（球场 Lv.5 + 餐车 19+15=34/38 借 R21 +10 升 Lv.7）：
-        #    补回餐车 Lv.7 周日商店 PPA 与 R21 次日净增 +4°C，稳压白板营舍 5号·运控 40+ EV
+        #    补回餐车 Lv.7 周日商店 PPA 与 R21 次日净增 +4°C（并去重 bld_ev 同一级 future_heat_unit 防双计），稳压白板营舍 5号·运控 40+ EV
         b_jump = ev.calc_blizzard_building_material_ev(cmd_jump, st_fri, strat)
         t_jump = ev.calc_blizzard_temperature_ev(cmd_jump, st_fri, strat)
-        self.assertGreater(b_jump["ev"], 52.0)
+        self.assertGreaterEqual(b_jump["ev"], 50.0)
         self.assertGreaterEqual(t_jump["ev"], 20.0)
+        self.assertGreater(b_jump["ev"] + t_jump["ev"], 72.0)
 
         scored = ev.score_training_turn(st_fri, [cmd_jump, cmd_camp24, cmd_camp17], strat)
         by_idx = {x["idx"]: x for x in scored}
@@ -9736,10 +9739,10 @@ class TestBlizzardStormGuaranteedMaterialsAndFakeGreatReserve(unittest.TestCase)
         self.assertFalse(t_c28["can_reach_great"])
         self.assertEqual(t_c28["reserve_heat_ev"], 0.0)
 
-        # 真实 +4°C 升至 +3°C 的选项仍正常可达大成功并拿冲刺分
+        # 真实 +4°C 升至 +3°C 的选项仍正常可达大成功并拿冲刺分（不撞顶 12k 局挤掉假上限泡沫后回归真实温泉+全材收益）
         t_d25 = ev.calc_blizzard_temperature_ev(cmd_diner25, st_thu, strat)
         self.assertTrue(t_d25["can_reach_great"])
-        self.assertGreater(t_d25["sprint_ev"], 25.0)
+        self.assertGreater(t_d25["sprint_ev"], 20.0)
 
         # 边界 T=0°C（剩 1 训可凭单级 +5°C 碰线 +5°C）：仍正常保留可达判定与蓄水估值
         st_thu_0c = self._make_w3_store_state(
@@ -10058,6 +10061,126 @@ class TestShelfPotionStaminaBufferAndFlipFix(unittest.TestCase):
             [x["score"] for x in ev.score_training_turn(st_paid, cmds, strat)],
             [x["score"] for x in ev.score_training_turn(st_empty, cmds, strat)],
         )
+
+
+class TestBlizzard3xGreatAuditCalibration(unittest.TestCase):
+    """2026-12-30 雪原三次大成功策略审计专项回归：升级后状态防双计、great_cap_ev 区分撞顶/不撞顶与 R5/R19 delta_t==0 暴风雪推射程。"""
+
+    def test_great_reachable_uses_post_upgrade_state_no_double_count(self):
+        strat = ev.load_strategy("store_flow")
+        # 复现 12_29b Run#2 R2（T=-23°C，营2/餐1/球0，stock=2/5/5，enh=181）：
+        # #6 意识拿 球20 令球场 0→Lv2（delta_t=+8°C→-15°C），升级后剩余 [R3,R4,R5] 真实 maxH=12.9°C，
+        # -15 + 12.9 + 4.0 = +1.9 < 5°C，严禁因把已升掉的廉价球场 0→2 双计而误判 can_reach_great=True
+        st_r2 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=2,
+            round=2,
+            round_type=1,
+            temperature=-23,
+            ps=107,
+            building_levels_by_mat={21: 2, 22: 1, 23: 0},
+            building_materials={21: 2, 22: 5, 23: 5},
+            building_consume_tbl={2: {6: 30, 7: 38, 8: 46}, 3: {6: 30, 7: 38, 8: 46}, 4: {6: 30, 7: 38, 8: 46}},
+            season_enhance_total_lv=181,
+            has_lamp=True,
+            lamp_trammel=13,
+        )
+        cmd_6 = _make_cmd(
+            6, gains={106: 20, 104: 6}, ps=4, preview_temperature=8,
+            has_xiaodeng=True, currency_tbl={23: 17}, npc_currency_tbl={23: 3},
+        )
+        t6 = ev.calc_blizzard_temperature_ev(cmd_6, st_r2, strat)
+        self.assertFalse(t6["can_reach_great"])
+        # 直接校验 estimate_blizzard_max_future_heat 传入 override_levels/mats 后确实不再双计球场 0→2
+        h_before = ev._estimate_blizzard_max_future_heat(st_r2, [3, 4, 5], optimistic_for_great=True)
+        h_after = ev._estimate_blizzard_max_future_heat(
+            st_r2, [3, 4, 5], optimistic_for_great=True,
+            override_levels={21: 2, 22: 1, 23: 2},
+            override_mats={21: 2, 22: 5, 23: 0},
+        )
+        self.assertGreater(h_before, h_after)
+
+    def test_great_cap_ev_distinguishes_capped_15k_vs_uncapped_12k_and_preserves_w1(self):
+        strat_store = ev.load_strategy("store_flow")
+        strat_train = ev.load_strategy("training_flow")
+        # 1) R33 12k 不撞顶实盘态（12_29b 口径）：sprint_ev 仅计全材净收益，不塞 +30~57 虚假上限
+        st_12k = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=33,
+            round=23,
+            round_type=1,
+            temperature=0,
+            gold=450,
+            store_ppa={2: 55, 3: 55, 4: 55, 5: 55},
+            main_char_id=1013,
+            teammate_char_ids=[1019, 1045, 1011, 1041],
+            props={101: 1650, 102: 1450, 103: 1150, 104: 1300, 105: 1350, 106: 1450},
+            prop_max={101: 3250, 102: 2750, 103: 2350, 104: 2350, 105: 2750, 106: 2250},
+        )
+        # 2) R33 15k 顶配重撞顶态（3 维以上已逼近上限）：大成功临门补刀分大幅跃升
+        st_15k = dict(
+            st_12k,
+            gold=700,
+            store_ppa={2: 75, 3: 75, 4: 75, 5: 75},
+            props={101: 2100, 102: 1850, 103: 1780, 104: 1820, 105: 1950, 106: 1850},
+            prop_max={101: 2700, 102: 2250, 103: 2250, 104: 2250, 105: 2550, 106: 2150},
+        )
+        cmd_hit = _make_cmd(1, preview_temperature=5)
+        r_12k = ev.calc_blizzard_temperature_ev(cmd_hit, st_12k, strat_store)
+        r_15k = ev.calc_blizzard_temperature_ev(cmd_hit, st_15k, strat_store)
+        r_tr = ev.calc_blizzard_temperature_ev(cmd_hit, st_12k, strat_train)
+        self.assertLess(r_12k["sprint_ev"], 20.0)
+        self.assertLess(r_tr["sprint_ev"], 20.0)
+        self.assertGreater(r_15k["sprint_ev"], 100.0)
+        self.assertGreater(r_15k["sprint_ev"], r_12k["sprint_ev"] + 85.0)
+
+        # 3) W1 R5 萌新低上限号（max=1550）不被反直觉误判为超级撞顶号
+        st_w1_newbie = _make_blizzard_state(
+            chapter_cfg_id=6, exp_round=5, round=5, round_type=1, temperature=0,
+            props={k: 360 for k in range(101, 107)},
+            prop_max={k: 1550 for k in range(101, 107)},
+        )
+        r_w1 = ev.calc_blizzard_temperature_ev(cmd_hit, st_w1_newbie, strat_store)
+        self.assertLess(r_w1["sprint_ev"], 85.0)
+
+    def test_r5_r19_zero_dt_storm_pushed_carry_heat_and_no_double_count(self):
+        strat = ev.load_strategy("store_flow")
+        # 复现 12_29b Run#2 R5（T=-1°C，已锁 R8 保底全材 +10，营3(0/25)/餐3(2/25)/球2(0/20)）：
+        # #3 防守当回合 delta_t==0，但拿 营21+餐10 把营舍推入 R8(+10) 必升 Lv4 (+4°C) 射程，
+        # 应准确计入 tier_ev = 4 * 2.6 = 10.4 EV，且在 24/25 vs 25/25 边界无双计倒挂断崖
+        st_r5 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=5,
+            round=5,
+            round_type=1,
+            temperature=-1,
+            ps=45,
+            building_levels_by_mat={21: 3, 22: 3, 23: 2},
+            building_materials={21: 0, 22: 2, 23: 0},
+            season_enhance_total_lv=181,
+            has_lamp=True,
+            lamp_trammel=88,
+        )
+        cmd_push = _make_cmd(
+            3, gains={103: 30, 101: 12}, ps=-23, fail_rate=7, preview_temperature=0,
+            has_xiaodeng=True, currency_tbl={21: 18}, npc_currency_tbl={21: 3, 22: 10},
+        )
+        t_push = ev.calc_blizzard_temperature_ev(cmd_push, st_r5, strat)
+        self.assertAlmostEqual(t_push["tier_ev"], 10.4, places=1)
+
+        # 连续性护栏：差 1 材没升（24/25，借 R8+10 升 Lv4）vs 刚好当回合升（25/25，delta_t=+4°C），
+        # 合并 (temp_ev + bld_ev) 绝不出现 24 材反而倒挂高于 25 材的双计断崖
+        cmd_24 = _make_cmd(1, currency_tbl={21: 24}, preview_temperature=0)
+        cmd_25 = _make_cmd(1, currency_tbl={21: 25}, preview_temperature=4)
+        tot_24 = (
+            ev.calc_blizzard_temperature_ev(cmd_24, st_r5, strat)["ev"]
+            + ev.calc_blizzard_building_material_ev(cmd_24, st_r5, strat)["ev"]
+        )
+        tot_25 = (
+            ev.calc_blizzard_temperature_ev(cmd_25, st_r5, strat)["ev"]
+            + ev.calc_blizzard_building_material_ev(cmd_25, st_r5, strat)["ev"]
+        )
+        self.assertLessEqual(tot_24, tot_25 + 0.5)
 
 
 if __name__ == "__main__":

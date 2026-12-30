@@ -31,7 +31,6 @@ from .primitives import (
     blizzard_camp_lv3_fri_heal,
     calc_raw_cap_headroom,
     calc_stat_gain_ev,
-    estimate_cap_raw_flow,
     estimate_shop_window_stamina_room,
     eval_bank_extended_stamina_potential,
     get_days_until_shop_refresh,
@@ -51,6 +50,7 @@ from .strategy import (
     resolve_turn_strategy,
 )
 from .facility import calc_shop_facility_item_ev
+from .run_pace import calc_cap_gain_ev_single
 from .stamina import (
     calc_stamina_potential_delta,
     get_stamina_unit_ev,
@@ -1437,26 +1437,16 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             eff_parts.append(f"{int(round(fail_prob * 100))}%失败⚡{fail_ps}(➔{max(0, ps + fail_ps)})")
 
         def _calc_single_cap_ev(kid: int, val: int):
-            base_w = _ev_stat_w(kid)
-            cur_v = int(props.get(kid, 200))
-            max_v = int(prop_max.get(kid, 1600))
-            if val <= 0 or rem_trains <= 0:
-                return 0.0, False
-            # 新增上限可吸收的折半前原始属性容量：max_v>=1200 时精确等于 2.0*val，max_v+val<=1200 时等于 1.0*val
-            raw_cap_gain = float(
-                calc_raw_cap_headroom(cur_v, max_v + val) - calc_raw_cap_headroom(cur_v, max_v)
+            cap_ev, p_hit_cur = calc_cap_gain_ev_single(
+                kid,
+                val,
+                state,
+                strategy,
+                rem_trains,
+                apply_stat_weight=True,
+                include_midgame_blizzard_burst=True,
             )
-            if raw_cap_gain <= 0.0:
-                return 0.0, False
-            raw_headroom = float(calc_raw_cap_headroom(cur_v, max_v))
-            mu_in, sigma_in = estimate_cap_raw_flow(rem_trains)
-            sigma_safe = max(1.0, sigma_in)
-            # 闭式解析积分 E[min(X, H+Δ) - min(X, H)] = ∫_H^{H+Δ} P(X>t) dt，对 val 严格单调递增且满足可加性
-            z_hi = (mu_in - raw_headroom) / sigma_safe
-            z_lo = (mu_in - (raw_headroom + raw_cap_gain)) / sigma_safe
-            exp_fill = max(0.0, sigma_safe * (softplus(z_hi) - softplus(z_lo)))
-            p_hit_cur = 1.0 / (1.0 + math.exp(-max(-12.0, min(12.0, z_hi))))
-            return exp_fill * base_w, (p_hit_cur >= 0.30)
+            return cap_ev, (p_hit_cur >= 0.30)
 
         # 3. 六维属性上限突破 EV (property_max_tbl 确定单项 vs random_max_prop 六维随机1项期望)
         # 凹 9500 分神局视角：若主属性初始上限偏低(<=1650)或中后期已冲高，突破上限是冲 9500 分的关键天花板；反之若上限已高(>1850)且属性尚低则价值极小。

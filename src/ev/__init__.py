@@ -6,7 +6,7 @@ ev — EV 评分引擎内部严格无环子包（单向分层 L0→L8，供 src/
 - L0: constants
 - L1: primitives
 - L2: strategy
-- L3: facility, stamina
+- L3: facility, run_pace, stamina
 - L4: keep_gold, shop_core
 - L5: blizzard, events, gacha
 - L6: shop_advice, training, weekend_candidates

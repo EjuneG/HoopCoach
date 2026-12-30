@@ -31,15 +31,17 @@ from .primitives import (
     blizzard_material_reach_prob,
     blizzard_next_building_cost,
     blizzard_weekday_rounds_for_state,
-    calc_blizzard_cap_ev_single,
+    calc_raw_cap_headroom,
     calc_stat_gain_ev,
     count_maxed_crit_cards,
     get_blizzard_enhance_mat_delta,
     get_blizzard_lamp_info,
+    get_blizzard_store_eff_ppa,
     get_blizzard_temperature,
     get_effective_season_enhance_total_lv,
     get_remaining_trains,
     is_store_item_buyable,
+    softplus,
 )
 from .strategy import (
     build_lineup_talent_readers,
@@ -47,6 +49,7 @@ from .strategy import (
     get_passive_sat_allowance,
 )
 from .facility import eval_single_card_trammel_gain_ev
+from .run_pace import calc_blizzard_cap_ev_single, calc_blizzard_great_cap_ev
 from .stamina import estimate_blizzard_max_future_heat, is_ch6_snow_lantern_reachable
 from .keep_gold import calc_keep_gold_ev
 from .shop_core import (
@@ -110,6 +113,28 @@ def _advance_building_stock(
     return sim_lv, sim_stock, ups
 
 
+def _calc_blizzard_great_cap_ev(
+    state: dict,
+    strategy: dict,
+    *,
+    next_bliz: int,
+    delta_cap_g: int,
+    success_cap_g: int,
+    rem_tr_g: int,
+    cid: int,
+) -> float:
+    """统一委托 `ev.run_pace.calc_blizzard_great_cap_ev` 评估暴风雪大成功额外全上限 EV。"""
+    return calc_blizzard_great_cap_ev(
+        state,
+        strategy,
+        next_bliz=next_bliz,
+        delta_cap_g=delta_cap_g,
+        success_cap_g=success_cap_g,
+        rem_tr_g=rem_tr_g,
+        cid=cid,
+    )
+
+
 def calc_blizzard_temperature_ev(
     cmd: dict,
     state: dict,
@@ -168,8 +193,8 @@ def calc_blizzard_temperature_ev(
     tier_ev = 0.0
     reasons: list[str] = []
     hud_tags: list[str] = []
-    if delta_t > 0:
-        if cur_temp <= -31:
+    if cur_temp <= -31:
+        if delta_t > 0:
             if new_temp >= -30:
                 saved_turns = min(2.3, 0.85 + 0.55 * min(rem_spell_trains, 3))
                 tier_ev += 0.40 * typ_turn_ev * saved_turns
@@ -182,7 +207,8 @@ def calc_blizzard_temperature_ev(
                 tier_ev += delta_t * 5.2
                 reasons.append(f"🌡️极寒升温({cur_temp}➔{new_temp}°C)")
                 hud_tags.append(f"升温+{delta_t}°C")
-        elif cur_temp <= -21:
+    elif cur_temp <= -21:
+        if delta_t > 0:
             if new_temp >= -20:
                 saved_c = min(2.4, 0.75 + 0.55 * min(rem_spell_trains, 4))
                 tier_ev += 0.10 * typ_turn_ev * saved_c
@@ -192,44 +218,44 @@ def calc_blizzard_temperature_ev(
                 tier_ev += delta_t * 1.8
                 reasons.append(f"🌡️升温+{delta_t}°C")
                 hud_tags.append(f"升温+{delta_t}°C")
-        else:
-            # 已达 >= -20°C：暴风雪/赛后均为固定温差降温（21/21 日志实锤），提前堆温 100% 跨轮保值（防下轮落极寒 & 助冲下轮大成功）；R36 后无降温归零
-            if exp_r < 36:
-                eff_carry_dt = delta_t
-                # R8 / R21 暴风雪前夜（exp_r in (5, 19)）且已锁 -20°C 保底送材时：
-                # 仅提前透支了暴风雪必送的同一级升温（如营舍 28/30 + R21 保底+10）不产生净跨轮温差，扣除重复保温分；
-                # 反之把建筑推入暴风雪必升射程（如餐车 19→34/38 借 R21 +10 次日升 Lv7）产生的净增跨轮温差同步计入。
-                if exp_r in (5, 19) and cur_temp >= -20:
-                    bf_m, af_m = _get_locked_blizzard_free_mats(cid, exp_r, cur_temp)
-                    storm_m = bf_m + af_m
-                    if storm_m > 0:
-                        b_lvs_t = state.get("building_levels_by_mat") or {}
-                        b_mats_t = state.get("building_materials") or {}
-                        mat_g_t: dict[int, int] = {}
-                        for src_t in (cmd.get("currency_tbl") or {}, cmd.get("npc_currency_tbl") or {}):
-                            for mk_t, mv_t in src_t.items():
-                                try:
-                                    mki, mvi = int(mk_t), int(mv_t or 0)
-                                except (TypeError, ValueError):
-                                    continue
-                                if mki in (21, 22, 23) and mvi > 0:
-                                    mat_g_t[mki] = mat_g_t.get(mki, 0) + mvi
-                        if mat_g_t:
-                            def _up_deg(lv_i: int) -> int:
-                                return 5 if lv_i in (3, 6, 9) else (3 if lv_i in (8, 10) else 4)
+    elif exp_r < 36:
+        # 已达 >= -20°C：暴风雪/赛后均为固定温差降温（21/21 日志实锤），提前堆温 100% 跨轮保值（防下轮落极寒 & 助冲下轮大成功）；R36 后无降温归零
+        eff_carry_dt = delta_t
+        # R8 / R21 暴风雪前夜（exp_r in (5, 19)）且已锁 -20°C 保底送材时（覆盖 delta_t > 0 与 delta_t == 0 蓄水推射程）：
+        # - 仅提前透支了暴风雪必送的同一级升温（如营舍 28/30 + R21 保底+10）不产生净跨轮温差，扣除重复保温分；
+        # - 反之把建筑推入暴风雪必升射程（如营舍 0→21/25 借 R8 +10 升 Lv4 或餐车 19→34/38 借 R21 +10 升 Lv7）产生的净增跨轮温差同步计入。
+        if exp_r in (5, 19):
+            bf_m, af_m = _get_locked_blizzard_free_mats(cid, exp_r, cur_temp)
+            storm_m = bf_m + af_m
+            if storm_m > 0:
+                b_lvs_t = state.get("building_levels_by_mat") or {}
+                b_mats_t = state.get("building_materials") or {}
+                mat_g_t: dict[int, int] = {}
+                for src_t in (cmd.get("currency_tbl") or {}, cmd.get("npc_currency_tbl") or {}):
+                    for mk_t, mv_t in src_t.items():
+                        try:
+                            mki, mvi = int(mk_t), int(mv_t or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        if mki in (21, 22, 23) and mvi > 0:
+                            mat_g_t[mki] = mat_g_t.get(mki, 0) + mvi
+                if mat_g_t:
+                    def _up_deg(lv_i: int) -> int:
+                        return 5 if lv_i in (3, 6, 9) else (3 if lv_i in (8, 10) else 4)
 
-                            carry_adj = 0
-                            for mki, mvi in mat_g_t.items():
-                                clv = max(0, int(b_lvs_t.get(mki, 0) or 0))
-                                cst = max(0, int(b_mats_t.get(mki, 0) or 0))
-                                _, _, ups_now = _advance_building_stock(cid, clv, cst, mvi, mat_key=mki, state=state)
-                                _, _, ups_storm = _advance_building_stock(cid, clv, cst, storm_m, mat_key=mki, state=state)
-                                _, _, ups_both = _advance_building_stock(cid, clv, cst, mvi + storm_m, mat_key=mki, state=state)
-                                deg_now = sum(_up_deg(u) for u in ups_now)
-                                deg_net = sum(_up_deg(u) for u in ups_both) - sum(_up_deg(u) for u in ups_storm)
-                                carry_adj += deg_net - deg_now
-                            eff_carry_dt = max(0, delta_t + carry_adj)
-                tier_ev += eff_carry_dt * (2.6 if cid == 6 else 1.8)
+                    carry_adj = 0
+                    for mki, mvi in mat_g_t.items():
+                        clv = max(0, int(b_lvs_t.get(mki, 0) or 0))
+                        cst = max(0, int(b_mats_t.get(mki, 0) or 0))
+                        _, _, ups_now = _advance_building_stock(cid, clv, cst, mvi, mat_key=mki, state=state)
+                        _, _, ups_storm = _advance_building_stock(cid, clv, cst, storm_m, mat_key=mki, state=state)
+                        _, _, ups_both = _advance_building_stock(cid, clv, cst, mvi + storm_m, mat_key=mki, state=state)
+                        deg_now = sum(_up_deg(u) for u in ups_now)
+                        deg_net = sum(_up_deg(u) for u in ups_both) - sum(_up_deg(u) for u in ups_storm)
+                        carry_adj += deg_net - deg_now
+                    eff_carry_dt = max(0, delta_t + carry_adj)
+        if eff_carry_dt > 0:
+            tier_ev += eff_carry_dt * (2.6 if cid == 6 else 1.8)
 
     # 2. 暴风雪（R8 / R21 / R36）前瞻窗双门槛 + 低费建筑蓄水估值（严格不含周六/周日）
     next_bliz: Optional[int] = None
@@ -406,18 +432,24 @@ def calc_blizzard_temperature_ev(
             # B. 大成功线（直接升温 delta_t > 0 + 建材蓄水 delta_t == 0 双轨）：按剧本分轨读取（大师 ch6 R8/R21/R36 统一 5°C；普通 ch7 R21 0°C）
             bliz_round_cfg = get_blizzard_target_threshold(cid, next_bliz)
             great_min_temp = int(bliz_round_cfg.get("great_min_temp", 5 if (cid == 6 or next_bliz in (8, 36)) else 0))
-            # 仅把本回合未触发升级的结转建材传给未来升温前瞻（本回合已升级建筑已计入 delta_t，严禁双计）
+            # 按本回合点击后的真实建筑等级与余料（含升级推进与溢出结转）模拟未来升温上限，
+            # 根治将本回合已升掉的廉价建筑在未来重复升一遍的双计假阳性（同时保留升级溢出余料）
             b_lvs_carry = state.get("building_levels_by_mat") or {}
             b_mats_carry = state.get("building_materials") or {}
-            carry_mats_g: dict[int, int] = {}
+            post_lvs_g = {k: max(0, int(b_lvs_carry.get(k, 0) or 0)) for k in (21, 22, 23)}
+            post_mats_g = {k: max(0, int(b_mats_carry.get(k, 0) or 0)) for k in (21, 22, 23)}
             for mk_c, gm_c in mat_gains_r.items():
-                c_lv_c = max(0, int(b_lvs_carry.get(mk_c, 0) or 0))
-                c_st_c = max(0, int(b_mats_carry.get(mk_c, 0) or 0))
-                c_nd_c = blizzard_next_building_cost(cid, c_lv_c, mat_key=mk_c, state=state)
-                if c_nd_c is not None and c_nd_c > 0 and (c_st_c + gm_c) < int(c_nd_c):
-                    carry_mats_g[mk_c] = gm_c
+                nlv_c, nst_c, _ = _advance_building_stock(
+                    cid, post_lvs_g[mk_c], post_mats_g[mk_c], gm_c, mat_key=mk_c, state=state
+                )
+                post_lvs_g[mk_c] = nlv_c
+                post_mats_g[mk_c] = nst_c
             max_great_heat = estimate_blizzard_max_future_heat(
-                state, future_wd_rounds, optimistic_for_great=True, carry_materials=carry_mats_g
+                state,
+                future_wd_rounds,
+                optimistic_for_great=True,
+                override_levels=post_lvs_g,
+                override_mats=post_mats_g,
             )
             max_great_heat_skip = estimate_blizzard_max_future_heat(
                 state, future_wd_rounds, optimistic_for_great=True
@@ -469,14 +501,16 @@ def calc_blizzard_temperature_ev(
                 # - 大师 ch6 R21 实机实锤：大成功净差为 全上限+50×6 + 温泉材+20% + 全材各+5（全属性净差为 0）；
                 # - 普通 ch7 R21：大成功净差为 全属性+15×6 + 温泉材+20% + 全材各+15（无全上限）；
                 # - R8 / R36：大成功净差为 全上限+50×6 + 全材各+5（+ R8 跨轮保温红利）。
-                great_cap_ev = 0.0
-                if delta_cap_g > 0:
-                    cap_scale = delta_cap_g / 50.0
-                    for sk in range(101, 107):
-                        cur_v_g = int(props.get(sk, 600) or 600)
-                        max_v_g = int(prop_max.get(sk, 1600) or 1600)
-                        headroom = max(0, max_v_g - cur_v_g)
-                        great_cap_ev += (14.0 if headroom <= 450 else (9.5 if headroom <= 800 else 5.0)) * cap_scale
+                success_cap_g = int(bliz_round_cfg.get("success_all_prop_cap", 0) or 0)
+                great_cap_ev = _calc_blizzard_great_cap_ev(
+                    state,
+                    strategy,
+                    next_bliz=next_bliz,
+                    delta_cap_g=delta_cap_g,
+                    success_cap_g=success_cap_g,
+                    rem_tr_g=rem_tr_g,
+                    cid=cid,
+                )
 
                 great_stat_ev = 0.0
                 if delta_stat_g > 0:
@@ -1285,7 +1319,15 @@ def calc_blizzard_building_material_ev(
                         )
                         dp_end_res = max(0.0, p_finish_after - p_finish_before)
                         partial_ev = max(partial_ev, dp_end_res * nxt_static_full)
-                    total_bldg_ev += partial_ev + frac * (future_heat_unit * 0.55)
+                    # 若在 R5/R19 已锁 -20°C 保底送材时，rem_gain 已把该建筑推入暴风雪必升射程，
+                    # 其跨轮升温收益已在 calc_blizzard_temperature_ev 的 carry_adj 中精确计价，此处不重复叠 future_heat_unit 防断崖双计
+                    storm_pushed_up = (
+                        exp_r in (5, 19)
+                        and cur_temp >= -20
+                        and storm_tot_mat > 0
+                        and (cur_sim_stock + storm_tot_mat) < nxt_cost_i <= (cur_sim_stock + rem_gain + storm_tot_mat)
+                    )
+                    total_bldg_ev += partial_ev + (0.0 if storm_pushed_up else frac * (future_heat_unit * 0.55))
 
                     # 截止日蓄水窗口（Lv.3 截止日始终走原始存量；商店/周被动窗口在 storm_before_shop_mat==0 时走原始存量）
                     if nxt_bd["deadline_ev"] > 0.0 and nxt_bd["deadline_k"] is not None and int(nxt_bd["deadline_k"]) >= 1:

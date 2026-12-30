@@ -41,6 +41,8 @@ def estimate_blizzard_max_future_heat(
     *,
     optimistic_for_great: bool = False,
     carry_materials: Optional[dict[int, int]] = None,
+    override_levels: Optional[dict[int, int]] = None,
+    override_mats: Optional[dict[int, int]] = None,
 ) -> float:
     """
     基于三栋功能建筑（21 营舍 / 22 餐车 / 23 球场）当前等级与余料，按真实升级消耗表
@@ -49,13 +51,15 @@ def estimate_blizzard_max_future_heat(
       常规平日 14.5 / 温泉周 19.5 / 野上平日出行 20.0（仅在显式观测到强化树 >=60 级时叠加 +1/+3/+5/+6 实锤建材加成）；
     - optimistic_for_great=True（专用于评估 R8/R21/R36 大成功线是否可通过全力追小灯+灯同框摸到）：
       大师 ch6 带薪火之灯时按追灯同框与强化树产出估算真实冲刺上界，避免大成功线被保守均值误判不可达而全程归零；
-    - carry_materials（可选）：本回合点击训练后**结转至下回合的未升级建材增量**（已扣除本回合已触发升级的建筑，严防与 delta_t 双计）。
+    - carry_materials（可选）：本回合点击训练后**结转至下回合的未升级建材增量**（已扣除本回合已触发升级的建筑，严防与 delta_t 双计）；
+    - override_levels / override_mats（可选）：本回合点击训练后推进完升级与余料后的**升级后建筑状态**，
+      消除将本回合已升掉的廉价建筑级数在未来模拟中重复升一遍的双计假阳性，并保留升级溢出余料。
     """
     if not future_wd_rounds:
         return 0.0
     cid = int(state.get("chapter_cfg_id", 7) or 7)
-    b_lvs = state.get("building_levels_by_mat") or {}
-    b_mats = state.get("building_materials") or {}
+    b_lvs = override_levels if override_levels is not None else (state.get("building_levels_by_mat") or {})
+    b_mats = override_mats if override_mats is not None else (state.get("building_materials") or {})
     sim_lvs = {k: max(0, int(b_lvs.get(k, 0) or 0)) for k in (21, 22, 23)}
     sim_mats = {
         k: max(0.0, float(b_mats.get(k, 0) or 0) + float((carry_materials or {}).get(k, 0) or 0))

@@ -70,6 +70,7 @@ from edu_state_machine import (
 )
 from equipment_advisor import check_lineup_and_equip_synergy
 from ev_engine import (
+    build_account_pace_prior_table,
     classify_shared_story_event,
     evaluate_story_event,
     evaluate_weekend_and_shop,
@@ -4261,6 +4262,30 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     print(f"📂 正在监听最新日志：{os.path.basename(latest_log)}（原生贴身角标 + 底部深海蓝槽 HUD 已就绪）...")
 
     state = make_initial_state()
+    _pace_prior_cache: dict[str, object] = {"key": None, "profiles": {}}
+
+    def _load_live_account_pace_profiles() -> dict[str, dict]:
+        try:
+            runs_path = os.path.join(profile_store.get_runs_dir(base_dir=BASE_DIR), "detailed_runs.json")
+            if not os.path.isfile(runs_path):
+                return {}
+            st_runs = os.stat(runs_path)
+            eff_eid = str(profile_store.get_active_role_id(base_dir=BASE_DIR) or "").strip()
+            ckey = (os.path.abspath(runs_path), int(st_runs.st_mtime_ns), int(st_runs.st_size), eff_eid)
+            if _pace_prior_cache.get("key") == ckey and isinstance(_pace_prior_cache.get("profiles"), dict):
+                return dict(_pace_prior_cache["profiles"])
+            with open(runs_path, "r", encoding="utf-8") as fp_runs:
+                raw_runs = json.load(fp_runs)
+            if not isinstance(raw_runs, list):
+                return {}
+            tbl = build_account_pace_prior_table(raw_runs, my_eid=eff_eid)
+            _pace_prior_cache["key"] = ckey
+            _pace_prior_cache["profiles"] = dict(tbl)
+            return dict(tbl)
+        except Exception:
+            return {}
+
+    state["player_pace_profiles"] = _load_live_account_pace_profiles()
 
     hud = None
     if use_gui:
@@ -5084,6 +5109,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 active_profile_id = cur_pid_p
                 info_p = profile_store.get_active_profile_info(base_dir=BASE_DIR)
                 state["active_profile_info"] = dict(info_p)
+                _pace_prior_cache["key"] = None
+                _pace_prior_cache["profiles"] = {}
+                state["player_pace_profiles"] = _load_live_account_pace_profiles()
                 if not pid_changed and notice_payload is None:
                     # 仅 profiles.json 元数据更新（如完局 analyzer 首次绑定主号、刷新 last_seen_at 等），
                     # 激活账号槽位未切换，严禁误弹“已自动切换账号”气泡或中断当前局评分器缓存。
@@ -5451,6 +5479,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     fresh = make_initial_state()
                     fresh["blizzard_gasha_learned_map"] = prev_blz_learned
                     fresh["_gasha_blizzard_learned_diag"] = prev_blz_diag
+                    fresh["player_pace_profiles"] = _load_live_account_pace_profiles()
                     state.clear()
                     state.update(fresh)
                     print("\n🎉 检测到新的一局育成开始！状态已重置。")

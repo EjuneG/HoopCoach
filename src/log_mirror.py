@@ -262,6 +262,12 @@ class LiveLogMirror:
         try:
             info = profile_store.get_active_profile_info(base_dir=self._profile_base_dir)
             self.state["active_profile_info"] = dict(info)
+            if self._track_profiles:
+                eff_eid = str(info.get("role_id") or "").strip()
+                self.state["player_pace_profiles"] = lc.load_account_pace_profiles(
+                    base_dir=self._profile_base_dir,
+                    my_eid=eff_eid,
+                )
             return info
         except Exception:
             return {}
@@ -289,6 +295,14 @@ class LiveLogMirror:
         except Exception:
             return None
         self.state["active_profile_info"] = dict(info)
+        if self._track_profiles:
+            try:
+                self.state["player_pace_profiles"] = lc.load_account_pace_profiles(
+                    base_dir=self._profile_base_dir,
+                    my_eid=rid,
+                )
+            except Exception:
+                pass
         if not res.get("switched"):
             return None
         display_name = str(info.get("display_name") or res.get("role_name") or rname or rid).strip()
@@ -325,6 +339,15 @@ class LiveLogMirror:
         self.state = lc.make_initial_state()
         if isinstance(prev_profile_info, dict):
             self.state["active_profile_info"] = dict(prev_profile_info)
+            if self._track_profiles:
+                try:
+                    eff_eid = str(prev_profile_info.get("role_id") or "").strip()
+                    self.state["player_pace_profiles"] = lc.load_account_pace_profiles(
+                        base_dir=self._profile_base_dir,
+                        my_eid=eff_eid,
+                    )
+                except Exception:
+                    pass
         else:
             self._refresh_active_profile_info()
         if isinstance(prev_profile_notice, dict):
