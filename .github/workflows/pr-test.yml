@@ -3,6 +3,15 @@ name: PR Tests
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "AGENTS.md"
+      - "CONTRIBUTING.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
 
 permissions:
   contents: read
@@ -13,6 +22,8 @@ concurrency:
 
 jobs:
   unit-tests:
+    # 发版推送（release: vX.Y.Z）紧随打 tag，已由 Build Windows Package 完整执行单测，此处跳过重复触发
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release:')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -40,3 +51,41 @@ jobs:
 
       - name: Run public fast unit tests
         run: xvfb-run -a python3 scripts/run_tests.py --fast
+
+  windows-unit-tests:
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release:')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Pillow
+        run: |
+          python -m pip install --upgrade pip
+          pip install pillow
+
+      - name: Verify pure read-only source tree
+        shell: pwsh
+        run: |
+          python -c 'import json, os, py_compile; mf = json.load(open("packaging/release_manifest.json", encoding="utf-8")); bad = [p for p in mf["private_forbidden_paths"] if os.path.exists(p)]; assert not bad, f"Forbidden paths detected: {bad}"; files = list(mf["public_src_files"]) + ["scripts/build_update_bundle.py"]; [py_compile.compile(p, doraise=True) for p in files]; print(f"Verified {len(files)} public Python files cleanly.")'
+
+      - name: Run public fast unit tests (Windows)
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMEXPR_NUM_THREADS: "1"
+        run: |
+          python -u scripts/run_tests.py --fast --jobs 2

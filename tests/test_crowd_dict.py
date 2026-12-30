@@ -1566,6 +1566,17 @@ class TestStoreOcrAndDualFactorConvergence(unittest.TestCase):
             cd._validate_single_store_overlay_entry("39216", dict(ov_entry, gain_min=90, gain_max=30))
         )
 
+        # 雪原商店第 5 桶 ppa_bucket=5 必须在 store_ocr 与 overlay 校验双侧放行，>=6 仍拦截
+        ev_b5 = dict(good_ev, ppa_bucket=5)
+        items_b5 = obs._build_observations_from_event(ev_b5, st)
+        self.assertEqual(len(items_b5), 1)
+        clean_b5, rsn_b5 = cd._sanitize_and_validate_observe_item(items_b5[0])
+        self.assertIsNotNone(clean_b5, rsn_b5)
+        self.assertEqual(clean_b5["payload"]["ppa_bucket"], 5)
+        self.assertEqual(obs._build_observations_from_event(dict(good_ev, ppa_bucket=6), st), [])
+        self.assertIsNotNone(cd._validate_single_store_overlay_entry("39216", dict(ov_entry, ppa_bucket=5)))
+        self.assertIsNone(cd._validate_single_store_overlay_entry("39216", dict(ov_entry, ppa_bucket=6)))
+
     def test_review_dual_factor_convergence_and_side_effect_veto(self) -> None:
         try:
             import scripts.review_crowd_dict as rcd

@@ -31,7 +31,7 @@ for _p in (SRC_DIR, TESTS_DIR):
         sys.path.insert(0, _p)
 
 import dashboard_server as ds  # noqa: E402
-from helpers import isolated_dashboard_server  # noqa: E402
+from helpers import check_js_files_syntax_with_node, isolated_dashboard_server  # noqa: E402
 import note_visual_scanner as nvs  # noqa: E402
 
 
@@ -298,17 +298,16 @@ class TestFrontendAndWorkerHardening(unittest.TestCase):
         node_bin = shutil.which("node")
         for path in js_files:
             with open(path, "r", encoding="utf-8") as f:
-                part = f.read()
-            all_src_parts.append(part)
-            if node_bin:
-                chk = subprocess.run(
-                    [node_bin, "--input-type=module", "--check"],
-                    input=part,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(chk.returncode, 0, f"{os.path.basename(path)} 语法检查失败: {chk.stderr}")
+                all_src_parts.append(f.read())
+        if node_bin:
+            ok, detail = check_js_files_syntax_with_node(
+                js_files,
+                node_bin=node_bin,
+                cwd=ROOT_DIR,
+                timeout=45.0,
+                module_only=True,
+            )
+            self.assertTrue(ok, f"Dashboard JS 语法检查失败:\n{detail}")
 
         src = "\n".join(all_src_parts)
         self.assertNotIn("startLivePoll", src)
@@ -332,7 +331,7 @@ class TestFrontendAndWorkerHardening(unittest.TestCase):
                 + "\nconst out = esc(\"a'b\\\"c<d>&e\");"
                 + "\nif (out !== 'a&#39;b&quot;c&lt;d&gt;&amp;e') { throw new Error('esc mismatch: ' + out); }"
             )
-            res = subprocess.run([node_bin, "-e", js_test], capture_output=True, text=True, timeout=10)
+            res = subprocess.run([node_bin, "-e", js_test], capture_output=True, text=True, timeout=30)
             self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_worker_p0_fixes_with_real_node_esm(self) -> None:
@@ -344,8 +343,14 @@ class TestFrontendAndWorkerHardening(unittest.TestCase):
         if not os.path.isfile(worker_js):
             worker_js = os.path.join(ROOT_DIR, "worker", "index.js")
         self.assertTrue(os.path.isfile(worker_js), f"未找到 worker/index.js: {worker_js}")
-        chk = subprocess.run([node_bin, "--check", worker_js], capture_output=True, text=True, timeout=10)
-        self.assertEqual(chk.returncode, 0, f"worker/index.js 语法检查失败: {chk.stderr}")
+        ok, detail = check_js_files_syntax_with_node(
+            [worker_js],
+            node_bin=node_bin,
+            cwd=ROOT_DIR,
+            timeout=45.0,
+            module_only=True,
+        )
+        self.assertTrue(ok, f"worker/index.js 语法检查失败:\n{detail}")
 
         js_script = r"""
 import assert from "node:assert/strict";
@@ -560,7 +565,7 @@ console.log("WORKER_P0_OK");
             env={**os.environ, "WORKER_JS_PATH": worker_js},
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=45,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Worker P0 测试失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")

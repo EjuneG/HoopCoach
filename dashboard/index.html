@@ -428,12 +428,20 @@
             <div class="panel-sub" id="live-status-meta">—</div>
           </div>
         </div>
-        <button id="btn-live-drawer-close" class="icon-btn" type="button" title="收起抽屉 (Esc)" aria-label="收起抽屉">✕</button>
+        <div class="live-head-actions">
+          <button id="btn-live-popout" class="action-btn action-btn-sm live-popout-btn" type="button" title="一键弹出独立置顶悬浮侧栏（Edge/Chrome 原生置顶，其他浏览器自动降级独立小窗）" aria-label="弹出独立悬浮窗">
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M6.5 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5v-3M9.5 2H14v4.5M8 8l5.8-5.8"/></svg>
+            <span class="live-popout-btn-txt">弹出悬浮窗</span>
+          </button>
+          <button id="btn-live-drawer-close" class="icon-btn" type="button" title="收起抽屉 (Esc)" aria-label="收起抽屉">✕</button>
+        </div>
       </div>
 
       <div class="live-drawer-toolbar">
         <div class="proc-badges" id="live-proc-badges"></div>
         <div class="head-controls">
+          <button id="btn-live-density" class="action-btn action-btn-sm" type="button" title="切换完整/简洁视图">简洁</button>
+          <button id="btn-live-customize" class="action-btn action-btn-sm" type="button" aria-expanded="false" title="自定义显示的卡片模块">显示项</button>
           <div class="seg" id="live-poll-seg">
             <button type="button" class="seg-btn active" data-ms="2500">2.5s</button>
             <button type="button" class="seg-btn" data-ms="5000">5s</button>
@@ -442,6 +450,8 @@
           <button id="btn-live-now" class="action-btn action-btn-sm" type="button">立即刷新</button>
         </div>
       </div>
+
+      <div id="live-drawer-customize" class="live-customize-bar hidden" aria-label="自定义显示模块"></div>
 
       <div id="live-main-body" class="live-drawer-body"></div>
     </aside>

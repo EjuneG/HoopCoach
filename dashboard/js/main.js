@@ -84,6 +84,10 @@ import {
   toggleLiveDrawer,
   updateLivePulseUI,
   renderOverviewLiveBanner,
+  isLivePopoutOpen,
+  toggleLivePopout,
+  toggleLiveDensity,
+  toggleLiveCustomize,
 } from "./view_live.js";
 import {
   getCompatChar,
@@ -712,7 +716,7 @@ function bindEvents() {
         clearRunDetailCache();
         await loadCoreData();
         if (state.online) {
-          if (state.liveDrawerOpen) startLiveLoop();
+          if (state.liveDrawerOpen || isLivePopoutOpen()) startLiveLoop();
           startLiveKeepAlive();
           if (state.view === "box") ensurePlannerReady(true);
           if (state.view === "runs" && state.selectedRunId) selectRun(state.selectedRunId);
@@ -819,7 +823,7 @@ function bindEvents() {
       }
       if (state.view === "battles") hooks.ensureBattlesReady?.(true);
       if (state.view === "card_swap") ensureCardSwapReady({ forceServer: true });
-      if (state.liveDrawerOpen) pollLiveNow();
+      if (state.liveDrawerOpen || isLivePopoutOpen()) pollLiveNow();
 
       if (refreshInfo && refreshInfo.runs_error) {
         setConnBadge(false, "扫描异常：" + refreshInfo.runs_error);
@@ -1262,6 +1266,14 @@ function bindEvents() {
 
   // Live 脉冲抽屉、设置抽屉与轮询控制
   $("live-pulse-btn")?.addEventListener("click", toggleLiveDrawer);
+  $("btn-live-popout")?.addEventListener("click", async () => {
+    const ok = await toggleLivePopout();
+    if (!ok && !isLivePopoutOpen() && !(state.livePopoutFallbackWin && !state.livePopoutFallbackWin.closed)) {
+      showNoteUndoToast("浏览器拦截了独立弹窗，请放行本机弹窗或直接访问 /live.html");
+    }
+  });
+  $("btn-live-density")?.addEventListener("click", () => toggleLiveDensity("drawer"));
+  $("btn-live-customize")?.addEventListener("click", () => toggleLiveCustomize("drawer"));
   $("btn-live-drawer-close")?.addEventListener("click", closeLiveDrawer);
   $("live-drawer-backdrop")?.addEventListener("click", (e) => {
     if (e.target === $("live-drawer-backdrop")) closeLiveDrawer();
@@ -1617,6 +1629,7 @@ Object.assign(hooks, {
   handleAutoSyncMeta,
   openLiveDrawer,
   closeLiveDrawer,
+  isLivePopoutOpen,
   openSettingsDrawer,
   closeSettingsDrawer,
   openFeedbackModal,

@@ -239,7 +239,7 @@ export async function loadCoreData(opts = {}) {
       if (d && d.sync_meta) {
         hooks.handleAutoSyncMeta?.(d.sync_meta);
       }
-      if (state.liveDrawerOpen) {
+      if (state.liveDrawerOpen || hooks.isLivePopoutOpen?.()) {
         hooks.renderLive?.(d);
       }
     }).catch(() => {});

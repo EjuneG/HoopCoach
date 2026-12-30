@@ -1083,3 +1083,578 @@
   font-weight: 700;
 }
 
+/* ---------- 实时抽屉顶栏扩展 / 一键悬浮窗 / 精简侧栏 ---------- */
+.live-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.live-popout-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.live-popout-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  font-weight: 700;
+}
+
+.live-customize-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 18px;
+  background: color-mix(in srgb, var(--surface) 88%, var(--surface-2));
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.live-customize-bar.hidden {
+  display: none;
+}
+
+.live-mod-chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.live-mod-chip:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+
+.live-mod-chip.is-on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  font-weight: 700;
+}
+
+/* 原生 <details> 折叠信息卡（遵守现代手风琴无障碍与渐进式动画） */
+.live-fold-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.live-fold-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 14px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.live-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.live-fold-summary-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.live-fold-summary-main::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-left: 5px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transform: rotate(0deg);
+  transition: transform 0.18s ease;
+}
+
+.live-fold-card[open] > .live-fold-summary .live-fold-summary-main::before {
+  transform: rotate(90deg);
+  color: var(--accent);
+}
+
+.live-fold-title {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--text);
+}
+
+.live-fold-summary-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.live-fold-content {
+  padding: 0 14px 12px;
+}
+
+.live-fold-card::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.live-fold-card:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .live-fold-card::details-content {
+    transition: block-size 0.2s ease, content-visibility 0.2s ease;
+    transition-behavior: allow-discrete;
+  }
+}
+
+/* 当前生效状态列表（Buff / Debuff / 病症 / 实效提醒） */
+.live-state-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.live-state-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+}
+
+.live-state-item.is-illness,
+.live-state-item.is-debuff {
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 42%, transparent);
+}
+
+.live-state-item.is-special {
+  background: var(--purple-soft);
+  border-color: color-mix(in srgb, var(--purple) 36%, transparent);
+}
+
+.live-state-item.is-buff {
+  background: color-mix(in srgb, var(--green-soft) 58%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--green) 26%, var(--border));
+}
+
+.live-state-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.live-state-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.live-state-name {
+  font-size: 12.5px;
+  font-weight: 750;
+  color: var(--text);
+}
+
+.live-state-item.is-illness .live-state-name,
+.live-state-item.is-debuff .live-state-name {
+  color: var(--red);
+}
+
+.live-state-desc {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.42;
+  color: var(--text-muted);
+}
+
+.live-state-conflict {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.38;
+  color: var(--gold-text);
+  font-weight: 600;
+}
+
+.live-state-round {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* 已获得技能品质流 */
+.live-skill-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-mini-toggle {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 650;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.live-mini-toggle:hover,
+.live-mini-toggle.is-on {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 46%, transparent);
+  background: var(--accent-soft);
+}
+
+.live-skill-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.live-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  max-width: 100%;
+}
+
+.live-skill-chip.rarity-rainbow {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--purple) 22%, var(--surface)) 0%,
+    color-mix(in srgb, var(--gold) 22%, var(--surface)) 55%,
+    color-mix(in srgb, var(--sky) 22%, var(--surface)) 100%
+  );
+  border-color: color-mix(in srgb, var(--purple) 52%, var(--gold));
+}
+
+.live-skill-chip.rarity-gold {
+  background: var(--gold-soft);
+  border-color: var(--gold-border);
+  color: var(--gold-text);
+}
+
+.live-skill-chip.rarity-blue {
+  background: var(--ice-soft);
+  border-color: var(--ice-border);
+  color: var(--ice-deep);
+}
+
+[data-theme="dark"] .live-skill-chip.rarity-blue {
+  color: var(--sky);
+}
+
+.live-skill-rarity {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.live-skill-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.live-skill-row {
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+}
+
+.live-skill-row.rarity-rainbow {
+  border-color: color-mix(in srgb, var(--purple) 48%, var(--gold));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--purple) 14%, var(--surface)), color-mix(in srgb, var(--gold) 14%, var(--surface)));
+}
+
+.live-skill-row.rarity-gold {
+  border-color: var(--gold-border);
+  background: color-mix(in srgb, var(--gold-soft) 65%, var(--surface));
+}
+
+.live-skill-row.rarity-blue {
+  border-color: var(--ice-border);
+  background: color-mix(in srgb, var(--ice-soft) 65%, var(--surface));
+}
+
+.live-skill-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.live-skill-row-desc {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+/* 商店 / 扭蛋速览 */
+.live-shop-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.live-shop-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 750;
+  color: var(--text-muted);
+}
+
+.live-shop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.live-shop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  font-size: 12px;
+}
+
+.live-shop-row.is-soldout {
+  opacity: 0.5;
+}
+
+.live-shop-name {
+  font-weight: 700;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-shop-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.live-shop-orig {
+  font-size: 11px;
+  color: var(--text-dim);
+  text-decoration: line-through;
+}
+
+.live-shop-price {
+  font-weight: 800;
+  color: var(--gold-text);
+}
+
+/* 紧凑视图模式（悬浮窗默认启用，抽屉可一键切换） */
+.live-surface-compact .live-drawer-stack {
+  gap: 9px;
+}
+
+.live-surface-compact .panel:not(.live-fold-card) {
+  padding: 10px 12px;
+}
+
+.live-surface-compact .live-fold-summary {
+  padding: 8px 11px;
+}
+
+.live-surface-compact .live-fold-content {
+  padding: 0 11px 9px;
+}
+
+.live-surface-compact .run-hero {
+  gap: 8px;
+}
+
+.live-surface-compact .avatar-lg {
+  width: 38px;
+  height: 38px;
+}
+
+.live-surface-compact .metric-strip {
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.live-surface-compact .metric-box {
+  padding: 6px 8px;
+}
+
+.live-surface-compact .metric-box-label {
+  font-size: 10.5px;
+}
+
+.live-surface-compact .metric-box-val {
+  font-size: 15px;
+}
+
+.live-surface-compact .stats-grid {
+  gap: 6px 10px;
+}
+
+.live-surface-compact .stat-row-top {
+  font-size: 11.5px;
+}
+
+.live-surface-compact .advice-callout {
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.48;
+}
+
+.live-surface-compact .equip-chip {
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+
+/* 独立悬浮窗（Document PiP / live.html）专属外壳 */
+html[data-live-popout="1"],
+html[data-live-popout="1"] body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+
+.live-popout-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.live-popout-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  background: var(--surface);
+  border-bottom: 1.5px solid var(--border);
+  flex-shrink: 0;
+}
+
+.live-popout-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.live-popout-title-wrap {
+  min-width: 0;
+  flex: 1;
+}
+
+.live-popout-title {
+  font-size: 13px;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-popout-sub {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.live-popout-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.live-popout-actions .action-btn-sm {
+  padding: 4px 7px;
+  font-size: 11px;
+}
+
+.live-popout-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 10px 16px;
+}
+
+.live-popout-shell .live-customize-bar {
+  padding: 7px 10px;
+}
+
+/* 窄悬浮窗自适应（<= 430px 时指标格自动 2 列、六维自动 2 列防挤压） */
+@media (max-width: 440px) {
+  html[data-live-popout="1"] .metric-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  html[data-live-popout="1"] .stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+

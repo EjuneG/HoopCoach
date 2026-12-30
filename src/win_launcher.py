@@ -23,7 +23,11 @@ import io
 import json
 import math
 import os
+import re
+import socket
+import subprocess
 import sys
+import urllib.parse
 import threading
 import time
 import traceback
@@ -451,6 +455,8 @@ class LQSNCoachDesktopApp:
         self._blizzard_gasha_learned_cache: dict[int, dict] = {}
         self._blizzard_gasha_learned_diag_cache: dict[int, dict] = {}
         self._blizzard_store_learned_cache: dict[int, dict] = {}
+        self._blizzard_store_local_cache_loaded: bool = False
+        self._seed_local_store_ocr_cache()
         self._cloud_sync_lock = threading.Lock()
         self._cloud_push_last_ts: float = 0.0
         self._latest_update_res = None
@@ -2936,10 +2942,16 @@ class LQSNCoachDesktopApp:
             txt = str(self.var_scan_status.get() or "").strip()
             if txt:
                 lbl = getattr(self, "_lbl_scan_status", None)
-                if lbl is not None and self._scroll_canvas is not None:
-                    c_w = int(self._scroll_canvas.winfo_width() or 0)
-                    if c_w > 40:
-                        lbl.configure(wraplength=max(self._s(220), c_w - self._s(82)))
+                if lbl is not None:
+                    if self._scroll_canvas is not None:
+                        c_w = int(self._scroll_canvas.winfo_width() or 0)
+                        if c_w > 40:
+                            lbl.configure(wraplength=max(self._s(220), c_w - self._s(82)))
+                    has_url = ("http://127.0.0.1:" in txt) or ("http://localhost:" in txt)
+                    try:
+                        lbl.configure(cursor="hand2" if has_url else "")
+                    except Exception:
+                        pass
                 if bar.winfo_manager() != "pack":
                     bar.pack(fill="x", pady=(self._s(8), 0))
             else:
@@ -3727,6 +3739,7 @@ class LQSNCoachDesktopApp:
         self._wrap_labels.append((lbl_scan_status, self._s(82)))
         self._scan_status_bar = scan_bar
         self._lbl_scan_status = lbl_scan_status
+        lbl_scan_status.bind("<Button-1>", self._on_click_scan_status)
         try:
             self.var_scan_status.trace_add("write", self._sync_scan_status_visibility)
         except Exception:
@@ -6032,10 +6045,105 @@ class LQSNCoachDesktopApp:
             self.var_scan_status.set("预览态 4/4 · 更新说明弹窗")
             self._on_open_changelog(is_post_update=False)
 
+    @staticmethod
+    def _probe_local_http_url(url: str, timeout: float = 0.35) -> bool:
+        """极速检测本地作战室 HTTP 端口是否仍在正常监听（零业务开销）。"""
+        if not url:
+            return False
+        try:
+            parsed = urllib.parse.urlparse(url)
+            host = parsed.hostname or "127.0.0.1"
+            port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _open_url_in_browser(url: str) -> tuple[bool, str]:
+        """可靠拉起系统浏览器：校验 webbrowser 返回值，Windows 下自动回退 os.startfile 与 cmd start。"""
+        last_err = ""
+        try:
+            if webbrowser.open(url):
+                return True, "webbrowser"
+            last_err = "webbrowser.open returned False"
+        except Exception as e:
+            last_err = str(e)
+
+        if sys.platform == "win32":
+            startfile_fn = getattr(os, "startfile", None)
+            if callable(startfile_fn):
+                try:
+                    startfile_fn(url)
+                    return True, "startfile"
+                except Exception as e:
+                    last_err = str(e)
+            try:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.Popen(["cmd", "/c", "start", "", url], creationflags=creationflags)
+                return True, "cmd_start"
+            except Exception as e:
+                last_err = str(e)
+
+        return False, last_err or "unknown error"
+
+    def _copy_text_to_clipboard(self, text: str) -> bool:
+        root = getattr(self, "root", None)
+        if root is None or not text:
+            return False
+        try:
+            root.clipboard_clear()
+            root.clipboard_append(text)
+            root.update_idletasks()
+            return True
+        except Exception:
+            return False
+
+    def _on_click_scan_status(self, _event=None) -> None:
+        txt = str(self.var_scan_status.get() or "")
+        url = ""
+        if getattr(self, "_dashboard_url", "") and self._dashboard_url in txt:
+            url = self._dashboard_url
+        else:
+            m = re.search(r"https?://(?:127\.0\.0\.1|localhost):\d+[^\s）)]*", txt)
+            if m:
+                url = m.group(0)
+        if not url:
+            return
+        if self._copy_text_to_clipboard(url):
+            self.var_scan_status.set(f"已复制作战室地址（粘贴到浏览器打开）：{url}")
+
+    def _is_dashboard_server_alive(self) -> bool:
+        srv = getattr(self, "_dashboard_srv", None)
+        url = str(getattr(self, "_dashboard_url", "") or "")
+        if srv is None or not url:
+            return False
+        serve_thread = getattr(srv, "_serve_thread", None)
+        if serve_thread is not None and not serve_thread.is_alive():
+            return False
+        return self._probe_local_http_url(url, timeout=0.35)
+
     def _ensure_dashboard_server(self) -> str:
         with self._dashboard_lock:
             if self._dashboard_srv is not None:
-                return self._dashboard_url
+                if self._is_dashboard_server_alive():
+                    return self._dashboard_url
+                # 服务线程异常退出或端口已失联，清理旧句柄后自动重建
+                old_srv = self._dashboard_srv
+                old_mon = getattr(self, "_dashboard_monitor", None)
+                self._dashboard_srv = None
+                self._dashboard_url = ""
+                self._dashboard_monitor = None
+                if old_mon is not None:
+                    try:
+                        old_mon.stop()
+                    except Exception:
+                        pass
+                try:
+                    old_srv.shutdown()
+                    old_srv.server_close()
+                except Exception:
+                    pass
             srv, url, engine, monitor = dashboard_server.start_background_server(
                 host="127.0.0.1",
                 port=8765,
@@ -6070,8 +6178,12 @@ class LQSNCoachDesktopApp:
             import urllib.request
             try:
                 with urllib.request.urlopen("http://127.0.0.1:8765/api/overview", timeout=0.4):
-                    webbrowser.open("http://127.0.0.1:8765")
-                    self.var_scan_status.set("已复用本地作战室 (127.0.0.1:8765)")
+                    opened, _ = self._open_url_in_browser("http://127.0.0.1:8765")
+                    if opened:
+                        self.var_scan_status.set("已复用本地作战室（点此复制地址）：http://127.0.0.1:8765")
+                    else:
+                        self._copy_text_to_clipboard("http://127.0.0.1:8765")
+                        self.var_scan_status.set("未能自动拉起浏览器，已复制地址：http://127.0.0.1:8765")
                     return
             except Exception:
                 pass
@@ -6082,8 +6194,35 @@ class LQSNCoachDesktopApp:
         except Exception as e:
             messagebox.showerror("启动作战室失败", str(e), parent=self.root)
             return
-        webbrowser.open(url)
-        self.var_scan_status.set("作战室已在浏览器打开")
+
+        if not self._probe_local_http_url(url, timeout=0.45):
+            copied = self._copy_text_to_clipboard(url)
+            hint = f"本地作战室端口暂不可达（可能被本机防火墙或安全软件拦截）：{url}"
+            self.var_scan_status.set(hint)
+            messagebox.showwarning(
+                "作战室本地端口未响应",
+                f"{hint}\n\n{'已将该地址复制到剪贴板，' if copied else ''}请检查防火墙/安全软件放行后，手动粘贴到浏览器打开。",
+                parent=self.root,
+            )
+            return
+
+        opened, err = self._open_url_in_browser(url)
+        if opened:
+            self.var_scan_status.set(f"作战室已在浏览器打开（点此复制地址）：{url}")
+            return
+
+        copied = self._copy_text_to_clipboard(url)
+        self._record_runtime_error("拉起浏览器打开作战室", RuntimeError(err))
+        if copied:
+            self.var_scan_status.set(f"未能自动拉起浏览器，已复制地址：{url}（粘贴到浏览器打开）")
+        else:
+            self.var_scan_status.set(f"未能自动拉起浏览器，请手动打开：{url}")
+        messagebox.showwarning(
+            "未能自动打开浏览器",
+            f"系统默认浏览器未能自动拉起（{err}）。\n\n"
+            f"作战室本地服务已正常运行，{'地址已自动复制到剪贴板，' if copied else ''}请手动在浏览器地址栏打开：\n{url}",
+            parent=self.root,
+        )
 
     def _on_scan_runs(self, auto_triggered: bool = False) -> None:
         if getattr(self, "_preview_mode", False):
@@ -8073,6 +8212,27 @@ class LQSNCoachDesktopApp:
         self._store_visual_parser_mod = mod
         return mod
 
+    def _seed_local_store_ocr_cache(self) -> None:
+        """若存在本机实验商店 OCR 模块，启动时静默预热高置信本机缓存（发包无该目录时零开销）。"""
+        if getattr(self, "_blizzard_store_local_cache_loaded", False):
+            return
+        self._blizzard_store_local_cache_loaded = True
+        store_visual_parser = self._load_optional_store_visual_parser()
+        if store_visual_parser is None or not hasattr(store_visual_parser, "load_local_store_ocr_cache"):
+            return
+        try:
+            loaded = store_visual_parser.load_local_store_ocr_cache()
+            if isinstance(loaded, dict) and loaded:
+                cache = getattr(self, "_blizzard_store_learned_cache", None)
+                if not isinstance(cache, dict):
+                    cache = {}
+                    self._blizzard_store_learned_cache = cache
+                for k_c, v_c in loaded.items():
+                    if k_c not in cache and isinstance(v_c, dict):
+                        cache[k_c] = dict(v_c)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.seed_local_store_ocr_cache", exc)
+
     def _get_store_detail_auto_capture(self):
         ctrl = getattr(self, "_store_detail_auto_capture", None)
         if ctrl is None:
@@ -8175,6 +8335,7 @@ class LQSNCoachDesktopApp:
                 st,
                 learned_entry,
                 expected_shelf_sig=shelf_sig,
+                persist_local_cache=True,
             )
             if res.get("applied"):
                 cache = getattr(self, "_blizzard_store_learned_cache", None)

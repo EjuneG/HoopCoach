@@ -2327,15 +2327,28 @@ def sync_note_and_actor_pool(
                                 src_type_m = re.search(r"\bsource_type\s*=\s*(\d+)", btxt)
                                 is_fr_m = re.search(r"\bis_friend\s*=\s*(true|false)\b", btxt)
                                 eid_m = re.search(r"\beid\s*=\s*(\d+)", btxt)
-                                # 实机铁证：借用渠道真值以 source_type 为准（1=好友/推荐槽，2=协会槽），
-                                # source_type=1 且 is_friend=false 会出现在推荐位路人，绝不能误归为协会桶；
-                                # 仅在历史旧日志缺失 source_type 时回退 is_friend。
-                                if src_type_m and int(src_type_m.group(1)) == 1:
+                                src_type_val = int(src_type_m.group(1)) if src_type_m else None
+                                is_friend_val = (is_fr_m.group(1) == "true") if is_fr_m else None
+                                # 实机铁证：借用渠道真值以 source_type 为准（1=好友/推荐槽，2=协会槽）；
+                                # 其中 source_type=1 且 is_friend=false 为好友栏末尾的随机路人助战（换局即刷新），
+                                # 既不能误归为协会桶，也绝不能写入持久好友借用池（否则列表里永远找不到）；
+                                # 同时保留 borrow_nids_in_log 防止下方自备笔记提取误认。
+                                if src_type_val == 1 and is_friend_val is False:
+                                    prev_bor = borrowed_notes.get(nid_str)
+                                    if isinstance(prev_bor, dict) and not prev_bor.get("visual_seen_at"):
+                                        prev_srcs = _normalize_borrow_sources(prev_bor.get("borrow_sources"))
+                                        kept_srcs = [s for s in prev_srcs if s != "friend"]
+                                        if kept_srcs:
+                                            prev_bor["borrow_sources"] = kept_srcs
+                                        else:
+                                            borrowed_notes.pop(nid_str, None)
+                                    continue
+                                if src_type_val == 1:
                                     log_bucket = "friend"
-                                elif src_type_m and int(src_type_m.group(1)) == 2:
+                                elif src_type_val == 2:
                                     log_bucket = "guild"
-                                elif is_fr_m:
-                                    log_bucket = "friend" if is_fr_m.group(1) == "true" else "guild"
+                                elif is_friend_val is not None:
+                                    log_bucket = "friend" if is_friend_val else "guild"
                                 else:
                                     log_bucket = ""
                                 log_ts = _extract_log_line_timestamp(t, pos, log_mtime)

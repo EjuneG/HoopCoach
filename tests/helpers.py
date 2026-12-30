@@ -16,6 +16,7 @@ import contextlib
 from dataclasses import dataclass
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 from unittest import mock
 
 _OFFSCREEN_XVFB_LOCK = threading.Lock()
@@ -597,3 +598,122 @@ def isolated_dashboard_server(
             srv.shutdown()
             srv.server_close()
             thread.join(timeout=3.0)
+
+
+_NODE_BATCH_SYNTAX_SCRIPT = r"""
+import fs from "node:fs";
+import vm from "node:vm";
+
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+const files = Array.isArray(payload.files) ? payload.files : [];
+const moduleOnly = Boolean(payload.moduleOnly);
+if (typeof vm.SourceTextModule !== "function") {
+  process.exit(2);
+}
+const errors = [];
+for (const fp of files) {
+  let src = "";
+  try {
+    src = fs.readFileSync(fp, "utf8");
+  } catch (err) {
+    errors.push(`${fp}: ${err && err.message ? err.message : String(err)}`);
+    continue;
+  }
+  try {
+    new vm.SourceTextModule(src, { identifier: fp });
+  } catch (esmErr) {
+    if (!moduleOnly) {
+      try {
+        new vm.Script(src, { filename: fp });
+        continue;
+      } catch (_scriptErr) {
+        // 两者均失败时保留主语法报错
+      }
+    }
+    errors.push(`${fp}: ${esmErr && esmErr.stack ? esmErr.stack : String(esmErr)}`);
+  }
+}
+if (errors.length > 0) {
+  process.stderr.write(errors.join("\n\n") + "\n");
+  process.exit(1);
+}
+"""
+
+_ESM_HINT_RE = re.compile(r"(?:^|\n)\s*(?:import|export)\b")
+
+
+def check_js_files_syntax_with_node(
+    file_paths: Sequence[str],
+    *,
+    node_bin: str | None = None,
+    cwd: str | None = None,
+    timeout: float = 45.0,
+    module_only: bool = False,
+) -> tuple[bool, str]:
+    """用单次 Node.js 进程批量校验多份 JS 文件语法，避免 Windows CI 连续冷启 node.exe 触发超时。
+
+    优先使用 `vm.SourceTextModule`（+ 非 moduleOnly 时的 `vm.Script` 兜底）在单个进程内完成解析；
+    若当前 Node 版本不支持 `vm.SourceTextModule`（退出码 2），安全降级为逐文件 `node --check`。
+    """
+    paths = [str(p) for p in file_paths]
+    if not paths:
+        return True, ""
+    exe = node_bin or shutil.which("node")
+    if not exe:
+        return False, "node 可执行文件不存在"
+
+    payload = json.dumps({"files": paths, "moduleOnly": bool(module_only)}, ensure_ascii=False)
+    try:
+        proc = subprocess.run(
+            [exe, "--no-warnings", "--experimental-vm-modules", "--input-type=module", "-e", _NODE_BATCH_SYNTAX_SCRIPT],
+            input=payload,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"单进程批量 JS 语法校验超时（>{timeout:g}s，文件数={len(paths)}）"
+
+    if proc.returncode == 0:
+        return True, ""
+    if proc.returncode != 2:
+        detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        return False, detail or f"node 退出码异常: {proc.returncode}"
+
+    # 极旧/精简 Node 不支持 SourceTextModule 时降级逐文件校验（先判 ESM，避免失败后再冷启第二次）
+    per_timeout = max(float(timeout), 30.0)
+    for fp in paths:
+        with open(fp, "r", encoding="utf-8") as f:
+            src = f.read()
+        use_esm = bool(module_only or _ESM_HINT_RE.search(src))
+        try:
+            if use_esm:
+                chk = subprocess.run(
+                    [exe, "--input-type=module", "--check"],
+                    input=src,
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=per_timeout,
+                    check=False,
+                )
+            else:
+                chk = subprocess.run(
+                    [exe, "--check", fp],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=per_timeout,
+                    check=False,
+                )
+        except subprocess.TimeoutExpired:
+            return False, f"JS 语法校验超时 ({fp}, >{per_timeout:g}s)"
+        if chk.returncode != 0:
+            detail = ((chk.stderr or "") + "\n" + (chk.stdout or "")).strip()
+            return False, f"{fp}:\n{detail}"
+    return True, ""

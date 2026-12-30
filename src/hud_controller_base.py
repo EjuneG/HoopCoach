@@ -1843,7 +1843,14 @@ class HUDControllerBase:
         if top_b:
             b_row0 = (pregame_card.get("rows") or [{}])[0] if isinstance(pregame_card, dict) else {}
             b_src = str(b_row0.get("borrow_source") or "") if isinstance(b_row0, dict) else ""
-            b_lbl = "协借" if b_src == "协" else "借"
+            if b_src == "协":
+                b_lbl = "协借"
+            elif b_src == "友":
+                b_lbl = "友借"
+            elif b_src == "友·协":
+                b_lbl = "友协借"
+            else:
+                b_lbl = "借"
             mini = (
                 f"<span foreground='#1B5BFF' weight='bold'>★{cname}</span>  "
                 f"<span foreground='#E03A12' weight='bold'>{b_lbl}:{html.escape(top_b['note1']['actor_name'])}+{html.escape(top_b['note2']['actor_name'])}({top_b['total_compat']}·{html.escape(top_b['rank_name'])})</span>"

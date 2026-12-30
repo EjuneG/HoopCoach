@@ -45,6 +45,7 @@ import analyzer
 import battle_analyzer
 import cap_supply_demand
 import cloud_sync
+import coach_catalogs
 import crowd_dict
 import daily_tracker
 import equipment_advisor
@@ -54,6 +55,7 @@ import platform_compat
 import profile_store
 import skill_advisor
 import storage_io
+from ev import primitives as ev_primitives
 from ev.run_pace import build_account_pace_prior_table
 from log_mirror import LiveLogMirror
 
@@ -67,6 +69,7 @@ ARCHIVE_DIR = os.path.join(RUNS_DIR, "archive")
 BATTLES_DIR = os.path.join(DATA_DIR, "battles")
 HEADS_DIR = os.path.join(DATA_DIR, "hoopgirls", "heads")
 EQUIP_ICONS_DIR = os.path.join(DATA_DIR, "hoopgirls", "equipment_icons")
+STATES_CATALOG_FILE = os.path.join(DATA_DIR, "hoopgirls", "states.json")
 DASHBOARD_DIR = os.path.join(BASE_DIR, "dashboard")
 DASHBOARD_DATA_DIR = os.path.join(DASHBOARD_DIR, "data")
 PLANS_DIR = os.path.join(DATA_DIR, "plans")
@@ -358,6 +361,227 @@ def _head_url(char_id: Optional[int], head_map: dict[int, str]) -> str:
 def _equip_icon_url(cfg_id: Optional[int], icon_map: dict[int, str], icon_file: str = "") -> str:
     fn = icon_file or (icon_map.get(int(cfg_id), "") if cfg_id else "")
     return f"/assets/equips/{urllib.parse.quote(fn)}" if fn else ""
+
+
+# 效率提升 I/II/III（训练体力消耗 -2%/-3%/-5%）在原始表中因负数值被标为 debuff，实际为正面增益
+_STATE_POLARITY_BUFF_OVERRIDES = frozenset({201, 202, 203})
+_STATES_CATALOG_CACHE_LOCK = threading.Lock()
+_STATES_CATALOG_CACHE: dict[str, Any] = {"fp": None, "by_id": {}}
+
+
+def _get_states_catalog() -> dict[int, dict[str, Any]]:
+    """带文件指纹缓存读取 data/hoopgirls/states.json，返回 state_id -> 元数据映射。"""
+    fp = _file_fingerprint(STATES_CATALOG_FILE)
+    with _STATES_CATALOG_CACHE_LOCK:
+        if _STATES_CATALOG_CACHE["fp"] == fp:
+            return _STATES_CATALOG_CACHE["by_id"]
+    by_id: dict[int, dict[str, Any]] = {}
+    if os.path.exists(STATES_CATALOG_FILE):
+        try:
+            with open(STATES_CATALOG_FILE, encoding="utf-8-sig") as f:
+                raw = json.load(f)
+            rows = raw.get("states") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            for row in rows or ():
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    sid = int(row.get("state_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if sid > 0:
+                    by_id[sid] = row
+        except Exception:
+            by_id = {}
+    with _STATES_CATALOG_CACHE_LOCK:
+        _STATES_CATALOG_CACHE["fp"] = fp
+        _STATES_CATALOG_CACHE["by_id"] = by_id
+    return by_id
+
+
+def _build_live_states(st: dict[str, Any]) -> list[dict[str, Any]]:
+    """将实时状态机中的 active_states + state_rounds 整理为玩家可读的 Buff/Debuff 列表。"""
+    raw_states = st.get("active_states") or ()
+    raw_rounds = st.get("state_rounds") or {}
+    catalog = _get_states_catalog()
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for raw_sid in raw_states:
+        try:
+            sid = int(raw_sid)
+        except (TypeError, ValueError):
+            continue
+        # 过滤非法 ID 与 9900000+ 内部/建筑/雪灯祭/温度系统状态（面板已有专属展示）
+        if sid <= 0 or sid >= 9900000 or sid in seen:
+            continue
+        seen.add(sid)
+        rounds_val = raw_rounds.get(sid, raw_rounds.get(str(sid)))
+        if rounds_val is not None:
+            try:
+                rounds_val = int(rounds_val)
+            except (TypeError, ValueError):
+                rounds_val = None
+
+        meta = catalog.get(sid)
+        if meta is not None:
+            show_in_ui = bool(meta.get("show_in_ui", True))
+            is_illness = bool(meta.get("is_illness", False))
+            desc = str(meta.get("description") or "").strip()
+            effects = meta.get("effects") or []
+            # 过滤纯内部触发/占位状态（如 305 系统解锁、385 早濑开始等既不展示也无说明的状态）
+            if not show_in_ui and not is_illness and not desc:
+                continue
+            if not show_in_ui and not is_illness and not effects and not desc:
+                continue
+            polarity = (
+                "buff"
+                if sid in _STATE_POLARITY_BUFF_OVERRIDES
+                else str(meta.get("polarity") or "buff")
+            )
+            name = str(meta.get("show_name") or meta.get("name") or f"状态#{sid}").strip()
+            conflict_note = (
+                str(meta.get("ui_vs_server_conflict_note") or "").strip()
+                if meta.get("ui_vs_server_conflict")
+                else ""
+            )
+        else:
+            # 未知但非系统号段的状态仍保留保底，避免新剧本/新活动 Buff 被静默吞掉
+            is_illness = False
+            polarity = "special"
+            name = f"状态#{sid}"
+            desc = ""
+            conflict_note = ""
+
+        out.append({
+            "state_id": sid,
+            "name": name,
+            "polarity": polarity,
+            "is_illness": is_illness,
+            "rounds": rounds_val,
+            "desc": desc,
+            "conflict_note": conflict_note,
+        })
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, int, int]:
+        pol = item["polarity"]
+        group = 0 if item["is_illness"] else (1 if pol == "debuff" else (2 if pol == "special" else 3))
+        r = item["rounds"]
+        has_finite = 0 if (isinstance(r, int) and r > 0) else 1
+        r_order = r if (isinstance(r, int) and r > 0) else 9999
+        return (group, has_finite, r_order, item["state_id"])
+
+    out.sort(key=_sort_key)
+    return out
+
+
+def _build_live_skills(st: dict[str, Any]) -> list[dict[str, Any]]:
+    """将实时状态机中的 learned_skills 经 skill_advisor 图鉴翻译为品质有序列表。"""
+    raw_skills = st.get("learned_skills") or ()
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for raw_sid in raw_skills:
+        try:
+            sid = int(raw_sid)
+        except (TypeError, ValueError):
+            continue
+        if sid <= 0 or sid in seen:
+            continue
+        seen.add(sid)
+        entry = skill_advisor.get_skill_entry(sid) or {}
+        name = str(entry.get("name") or f"技能#{sid}").strip()
+        rarity = str(entry.get("rarity") or "白").strip() or "白"
+        try:
+            quality = int(entry.get("quality") or 1)
+        except (TypeError, ValueError):
+            quality = 1
+        role_tag = str(entry.get("role_tag") or "").strip()
+        desc = str(entry.get("short_desc") or entry.get("desc") or "").strip()
+        out.append({
+            "skill_id": sid,
+            "name": name,
+            "rarity": rarity,
+            "quality": quality,
+            "role_tag": role_tag,
+            "desc": desc,
+            "is_action": bool(entry.get("is_action_card", False)),
+        })
+    out.sort(key=lambda x: (-x["quality"], x["skill_id"]))
+    return out
+
+
+def _build_live_shop_and_gasha(st: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """汇总实时商店货架与扭蛋池速览（含雪原有效词条翻译）。"""
+    store_out: list[dict[str, Any]] = []
+    for raw_it in st.get("store_items") or ():
+        if not isinstance(raw_it, dict):
+            continue
+        iid = _safe_int(raw_it.get("id"), 0)
+        if iid <= 0:
+            continue
+        meta = ev_primitives.get_store_item_meta(iid, st) or {}
+        raw_name = str(meta.get("name") or f"商品#{iid}")
+        disp_name = ev_primitives.clean_store_item_display_name(raw_name) or raw_name
+        orig_p = raw_it.get("orig_price")
+        store_out.append({
+            "id": iid,
+            "name": disp_name,
+            "num": _safe_int(raw_it.get("num"), 0),
+            "price": _safe_int(raw_it.get("price"), 0),
+            "orig_price": _opt_int(orig_p),
+            "frozen": bool(raw_it.get("frozen", False)),
+            "restock_pct": _safe_int(raw_it.get("restock_effect_pct"), 0),
+        })
+
+    gasha_items: list[dict[str, Any]] = []
+    for raw_g in st.get("gashapon_list") or ():
+        if not isinstance(raw_g, dict):
+            continue
+        cid = _safe_int(raw_g.get("cfg_id"), 0)
+        idx = _safe_int(raw_g.get("idx"), 0)
+        trans_ids = raw_g.get("trans_id_list") or []
+        label = ""
+        detail = ""
+        score = 0
+        try:
+            _eff_id, eff_entry, _is_blz = ev_primitives.resolve_blizzard_gasha_effective_entry(
+                cid,
+                state=st,
+                trans_id_list=trans_ids,
+            )
+            if isinstance(eff_entry, dict):
+                label = str(eff_entry.get("short") or eff_entry.get("tag") or "").strip()
+                detail = str(eff_entry.get("tag") or "").strip()
+                score = _safe_int(eff_entry.get("score"), 0)
+        except Exception:
+            pass
+        if not label:
+            base_id, _tier = ev_primitives.normalize_gashapon_cfg_id(cid)
+            note = coach_catalogs.GASHAPON_CFG_NOTES.get(cid) or coach_catalogs.GASHAPON_CFG_NOTES.get(base_id)
+            if isinstance(note, dict):
+                label = str(note.get("short") or note.get("tag") or "").strip()
+                detail = str(note.get("tag") or "").strip()
+                score = _safe_int(note.get("score"), 0)
+        if not label:
+            label = f"扭蛋#{cid}" if cid > 0 else f"货架#{idx}"
+        gasha_items.append({
+            "idx": idx,
+            "cfg_id": cid,
+            "name": label,
+            "detail": detail if detail != label else "",
+            "score": score,
+            "price": _safe_int(raw_g.get("price"), 0),
+            "mates": _safe_int(raw_g.get("mates"), 0),
+        })
+
+    gasha_out = {
+        "items": gasha_items,
+        "is_continue": bool(st.get("gasha_is_continue", False)),
+        "is_special": bool(st.get("gasha_is_special", False)),
+        "select_cnt": _safe_int(st.get("gasha_select_cnt"), 0),
+        "refresh_cnt": _safe_int(st.get("gasha_refresh_cnt"), 0),
+        "refresh_price": _safe_int(st.get("gasha_refresh_price"), 0),
+        "group_refresh_cnt": _opt_int(st.get("gasha_group_refresh_cnt")),
+    }
+    return store_out, gasha_out
 
 
 def _parse_account_diamonds() -> dict[str, str]:
@@ -5393,6 +5617,18 @@ class LiveMonitor:
                         "active_views": active_views[-6:],
                         "stats": [],
                         "equips": [],
+                        "active_states": [],
+                        "learned_skills": [],
+                        "store_items": [],
+                        "gashapon": {
+                            "items": [],
+                            "is_continue": False,
+                            "is_special": False,
+                            "select_cnt": 0,
+                            "refresh_cnt": 0,
+                            "refresh_price": 0,
+                            "group_refresh_cnt": None,
+                        },
                         "train_top": [],
                         "strategy": self._strategy_payload(),
                         "next_action": (
@@ -5537,6 +5773,9 @@ class LiveMonitor:
                 for m in (21, 22, 23)
             }
             temp_val = st.get("temperature")
+            live_states = _build_live_states(st)
+            live_skills = _build_live_skills(st)
+            live_store_items, live_gashapon = _build_live_shop_and_gasha(st)
 
             return {
                 "ok": True,
@@ -5596,6 +5835,10 @@ class LiveMonitor:
                     "active_views": active_views[-6:],
                     "stats": stats_list,
                     "equips": equips_progress,
+                    "active_states": live_states,
+                    "learned_skills": live_skills,
+                    "store_items": live_store_items,
+                    "gashapon": live_gashapon,
                     "train_top": train_top,
                     "strategy": self._strategy_payload(),
                     "next_action": next_action_summary,
@@ -5721,9 +5964,14 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             super().setup()
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            # 保持终端安静，只在出错时打印
+            # 保持终端安静，只在出错时打印（PyInstaller console=False 下 sys.stderr 可能为 None）
             if args and len(args) >= 2 and str(args[1]).startswith(("4", "5")):
-                sys.stderr.write(f"[Dashboard] {self.address_string()} - {fmt % args}\n")
+                err_stream = sys.stderr
+                if err_stream is not None:
+                    try:
+                        err_stream.write(f"[Dashboard] {self.address_string()} - {fmt % args}\n")
+                    except Exception:
+                        pass
 
         def _get_server_port(self) -> Optional[int]:
             srv = getattr(self, "server", None)
@@ -6689,7 +6937,8 @@ class DashboardHTTPServer(ThreadingHTTPServer):
 
     request_queue_size = 64
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows 下 SO_REUSEADDR 允许重复绑定已被监听的端口，会导致 8765..8784 避让失效；仅非 Windows 开启
+    allow_reuse_address = (sys.platform != "win32")
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._bg_timer_lock = threading.Lock()
@@ -6761,7 +7010,16 @@ def start_background_server(
         server = DashboardHTTPServer((host, 0), make_handler(engine, live_monitor))
         actual_port = int(server.server_address[1])
 
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    def _serve_loop() -> None:
+        try:
+            server.serve_forever()
+        except Exception as e:
+            server._serve_error = e
+
+    server._serve_error = None
+    serve_thread = threading.Thread(target=_serve_loop, daemon=True, name="dashboard-http")
+    server._serve_thread = serve_thread
+    serve_thread.start()
     live_monitor.start_auto_sync_watcher()
 
     # 错峰预热与后台同步：把首秒 GIL 完整让给浏览器静态资源与首屏 API，停服时自动取消尚未触发的定时器

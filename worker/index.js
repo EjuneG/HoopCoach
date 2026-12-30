@@ -823,7 +823,12 @@ function formatFeedbackSource(rawSource) {
   return safe ? `客户端一键直投 · ${safe}` : "客户端一键直投";
 }
 
-function buildIssueBody(payload, catMeta, { imageUrl = "" } = {}) {
+function extractClientVersionFromUserAgent(userAgent) {
+  const m = String(userAgent || "").match(/\bHoopCoach\/v?(\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.]+)?)/i);
+  return m ? `v${m[1]}` : "";
+}
+
+function buildIssueBody(payload, catMeta, { imageUrl = "", userAgent = "" } = {}) {
   const desc = clipText(payload.description, 4000) || "（未填写详细描述）";
   const envMd = clipText(payload.env_markdown, 4000);
   const stateSnap = clipText(payload.state_snapshot, 10000);
@@ -831,6 +836,7 @@ function buildIssueBody(payload, catMeta, { imageUrl = "" } = {}) {
   const runtimeErr = clipText(payload.runtime_error, 6000);
   const contact = clipText(payload.reporter_note, 120);
   const sourceLabel = formatFeedbackSource(payload.source);
+  const uaVersion = extractClientVersionFromUserAgent(userAgent);
 
   const sections = [
     `### 反馈类型\n${catMeta.label}（${sourceLabel}）`,
@@ -845,6 +851,8 @@ function buildIssueBody(payload, catMeta, { imageUrl = "" } = {}) {
   }
   if (envMd) {
     sections.push(`### 自动采集的脱敏环境信息\n${envMd}`);
+  } else if (uaVersion) {
+    sections.push(`### 客户端版本（请求头兜底）\n- 客户端版本：\`${uaVersion}\`（玩家未勾选附带完整诊断信息）`);
   }
   if (stateSnap) {
     sections.push(
@@ -1971,7 +1979,7 @@ function validateStoreItemEntry(entry) {
         clean[k] = v;
         break;
       case "ppa_bucket":
-        if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 4) {
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 5) {
           return { ok: false, error: "invalid_store_item_ppa_bucket" };
         }
         clean[k] = v;
@@ -3056,7 +3064,10 @@ export default {
 
     try {
       const imageRes = await storeFeedbackImageIfPresent(request, env, payload);
-      const body = buildIssueBody(payload, catMeta, { imageUrl: imageRes.imageUrl });
+      const body = buildIssueBody(payload, catMeta, {
+        imageUrl: imageRes.imageUrl,
+        userAgent: request.headers.get("User-Agent") || "",
+      });
       const res = await createGitHubIssue(env, {
         title: cleanTitle,
         body,

@@ -725,7 +725,7 @@ def _validate_single_store_overlay_entry(raw_id: Any, raw_entry: Any) -> Optiona
         "gain_min": (0, 1000),
         "gain_max": (0, 1000),
         "per_stat": (0, 500),
-        "ppa_bucket": (0, 4),
+        "ppa_bucket": (0, 5),
     }
     for k, (lo_b, hi_b) in int_bounds.items():
         if k in raw_entry and raw_entry[k] is not None:
@@ -1378,6 +1378,41 @@ def lookup_overlay_store_item(iid: int, chapter_family: str) -> Optional[dict]:
         return out
     except Exception:
         return None
+
+
+def get_overlay_store_items_map(chapter_family: str) -> dict[int, dict]:
+    """
+    返回当前内存 overlay 中该剧本族所有「静态表未收录」商店商品副本 `{int(iid): meta}`：
+    - 严守硬锁「只补未知、绝不覆写已知」：任何已在静态目录中的 `iid` 必被剔除；
+    - 供 `hud_badges` 通过单向注册回调查询（零反向 import）；任何异常安全返回空字典。
+    """
+    try:
+        fam = str(chapter_family or "").strip().lower()
+        if fam == "blizzard":
+            static_cat = cc.BLIZZARD_STORE_ITEM_CATALOG
+        elif fam == "ch5":
+            static_cat = cc.STORE_ITEM_CATALOG
+        else:
+            return {}
+
+        snap = _get_overlay_snapshot_fast()
+        bucket = (snap.get("store_items") or {}).get(fam)
+        if not isinstance(bucket, dict) or not bucket:
+            return {}
+        out: dict[int, dict] = {}
+        for k, entry in bucket.items():
+            try:
+                iid_i = int(k)
+            except (TypeError, ValueError):
+                continue
+            if iid_i <= 0 or iid_i in static_cat or not isinstance(entry, dict):
+                continue
+            cp = copy.deepcopy(entry)
+            cp["_from_crowd_overlay"] = True
+            out[iid_i] = cp
+        return out
+    except Exception:
+        return {}
 
 
 def lookup_overlay_blizzard_gasha(
@@ -3561,7 +3596,7 @@ class CrowdDictObserver:
             ("max_ps", -50, 200),
             ("gold_gain", 0, 2000),
             ("orig_price", 0, 2000),
-            ("ppa_bucket", 0, 4),
+            ("ppa_bucket", 0, 5),
         )
         for fk, lo_b, hi_b in int_fields:
             v = event.get(fk)

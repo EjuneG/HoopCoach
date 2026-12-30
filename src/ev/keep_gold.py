@@ -142,6 +142,7 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     store_extra_effect_pct: int = 0,
     diner_lv: int = 0,
     lamp_3star: bool = False,
+    use_w3_store_slope_for_w12: bool = False,
 ) -> Optional[float]:
     """
     雪原大师 ch6 雪灯祭跨周留金四段凹折线（全部经 _eval_keep_gold_pw4 与两位小数斜率构造，确保全局单调且整数网格严格凹）：
@@ -368,15 +369,16 @@ def calc_ch6_snow_lantern_keep_gold_ev(
         r1_mg_base = min(0.67 if is_w3 else 0.66, max(0.55 if is_w3 else 0.54, round(r1_w4_legacy - (0.01 if is_w3 else 0.02), 2)))
         c0_pad = need_120 if has_note_floor else 0.0
         if arch_key == "store":
+            use_w3_st = is_w3 or (use_w3_store_slope_for_w12 and has_nayuki_st)
             c0 = max(c0_pad, 80.0) if has_note_floor else 80.0
-            c1_base = float(round(((960.0 if is_w3 else 800.0) if has_arashiyama else (560.0 if is_w3 else 480.0)) * st_pay_scale))
-            c2_base = float(round(((1440.0 if is_w3 else 1240.0) if has_arashiyama else (860.0 if is_w3 else 760.0)) * st_pay_scale))
+            c1_base = float(round(((960.0 if use_w3_st else 800.0) if has_arashiyama else (560.0 if use_w3_st else 480.0)) * st_pay_scale))
+            c2_base = float(round(((1440.0 if use_w3_st else 1240.0) if has_arashiyama else (860.0 if use_w3_st else 760.0)) * st_pay_scale))
             c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
             c2 = max(c1 + 220.0, c2_base + c0_pad - sat_deduct_st)
-            r1 = r1_w3_st if is_w3 else r1_w12_st
-            r2 = r2_w3_st if is_w3 else r2_w12_st
-            r3 = r3_w3_st if is_w3 else r3_w12_st
-            r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else (r0_w3_st_no_note if is_w3 else r0_w12_st_no_note)
+            r1 = r1_w3_st if use_w3_st else r1_w12_st
+            r2 = r2_w3_st if use_w3_st else r2_w12_st
+            r3 = r3_w3_st if use_w3_st else r3_w12_st
+            r0 = max(1.20, round(r1 + 0.54, 2)) if has_note_floor else (r0_w3_st_no_note if use_w3_st else r0_w12_st_no_note)
             return eval_keep_gold_pw4(g, c0, c1, c2, r0, r1, r2, r3, pot_reserve=pr_eff_st)
         if arch_key == "gacha":
             # 仅 W3 无野上扭蛋流接入，消除 W2(359) -> W3(188) -> W4(387) 的 V 型凹陷（W1~W2 保留 is_bliz_gacha 专属曲线）
@@ -531,6 +533,7 @@ def calc_keep_gold_ev(
     safe_ps_floor: Optional[int] = None,
     strategy: Optional[dict] = None,
     _precomp: Optional[dict] = None,
+    _ch6_w12_store_stat_fwd: bool = False,
 ) -> float:
     """
     计算周末结束带入下周的留存金币真实期望价值（围绕「下周六保120金抽T0彩蛋笔记#82」、跨周时间价值一致性、
@@ -778,6 +781,9 @@ def calc_keep_gold_ev(
                     store_disc_mult=st_disc_ch6,
                     has_arashiyama=has_ar_ch6,
                     store_extra_effect_pct=ext_pct_ch6,
+                    use_w3_store_slope_for_w12=bool(
+                        _ch6_w12_store_stat_fwd and week_no in (1, 2) and ch6_sppa_b2 < 40
+                    ),
                 )
                 if ch6_st_ev is not None:
                     return ch6_st_ev
@@ -1273,6 +1279,32 @@ def calc_keep_gold_ev(
     r2 = round(0.28 * arch_gold_mult, 2)
     r3 = round(0.15 * arch_gold_mult, 2)
     return eval_keep_gold_pw4(g, need_120, buf_cap, mid_cap, r0, r1, r2, r3, pot_reserve=pot_reserve)
+
+
+def calc_weekday_store_stat_keep_gold_ev(
+    rem_gold: float,
+    state: dict,
+    *,
+    strategy: Optional[dict] = None,
+    _precomp: Optional[dict] = None,
+) -> float:
+    """
+    雪原大师 ch6 名雪商店流 W1~W2 低 PPA 窗口（如 R09 刷店前夜，餐车 Lv.3~4 仅 +10%~+15% PPA）
+    无复利吃 PPA 纯属性书专用前瞻留金曲线：
+    - 保持周末 DP 主曲线 calc_keep_gold_ev 的 W1/W2 封顶 (0.80) 零扰动，严守 T0 笔记彩蛋 #82 与 PROP-02；
+    - 仅对含名雪固定减价 (has_nayuki_st) 且可无损跨期平移至 W6/W7 高 PPA (+73%~+103%) 商店兑换的纯属性书，
+      采用同源 W3 顺阶商店斜率与仓位（2★名雪+岚山 0.98/0.88/0.21，0★名雪 0.82，保留当周真实 need_120 底仓且全局严格凹），
+      精准拦截低 PPA 下的 70~100 金低效大件（~0.88~0.98 EV/g）同时放行 15~30 金高 ROI 书与溢仓泄洪；
+    - 无名雪原价商店流（45/60 金蓝书本身仅 ~0.815 EV/g）、非 ch6、非商店流、W3+、高 PPA (sppa_b2 >= 40) 或 650 金任务期
+      与 calc_keep_gold_ev 100% 比特一致。
+    """
+    return calc_keep_gold_ev(
+        rem_gold,
+        state,
+        strategy=strategy,
+        _precomp=_precomp,
+        _ch6_w12_store_stat_fwd=True,
+    )
 
 
 def detect_lineup_archetype(state: dict, strategy: Optional[dict] = None) -> dict:

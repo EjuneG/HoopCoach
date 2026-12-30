@@ -1529,6 +1529,116 @@ class TestWinLauncherReadiness(unittest.TestCase):
             import gc
             gc.collect()
 
+    def test_open_dashboard_browser_fallback_probe_and_clipboard(self) -> None:
+        """回归 #62：作战室打开须校验浏览器拉起结果、支持 Windows startfile 回退、探活重建并在失败时自动复制 URL 而非假报已打开。"""
+        import threading
+        from unittest import mock
+
+        cls = win_launcher.LQSNCoachDesktopApp
+
+        # 1) _open_url_in_browser：webbrowser 返回 False 时，Windows 下回退 os.startfile
+        with (
+            mock.patch.object(win_launcher.webbrowser, "open", return_value=False),
+            mock.patch.object(win_launcher.sys, "platform", "win32"),
+            mock.patch.object(win_launcher.os, "startfile", create=True) as m_startfile,
+        ):
+            ok, method = cls._open_url_in_browser("http://127.0.0.1:8765")
+            self.assertTrue(ok)
+            self.assertEqual(method, "startfile")
+            m_startfile.assert_called_once_with("http://127.0.0.1:8765")
+
+        # 2) _open_url_in_browser：非 Windows 且 webbrowser 返回 False 时诚实返回失败
+        with (
+            mock.patch.object(win_launcher.webbrowser, "open", return_value=False),
+            mock.patch.object(win_launcher.sys, "platform", "linux"),
+        ):
+            ok, err = cls._open_url_in_browser("http://127.0.0.1:8765")
+            self.assertFalse(ok)
+            self.assertIn("False", err)
+
+        # 3) _on_open_dashboard：拉起失败时不假报“已在浏览器打开”，而是复制地址并弹窗提示
+        app = object.__new__(cls)
+        app._preview_mode = False
+        app._dashboard_lock = threading.Lock()
+        app._dashboard_srv = object()
+        app._dashboard_url = "http://127.0.0.1:8769"
+        app.var_scan_status = _DummyVar("")
+        app.root = mock.MagicMock()
+        app._logged_runtime_errors = set()
+        recorded_errs: list[tuple[str, Exception]] = []
+        app._record_runtime_error = lambda ctx, exc: recorded_errs.append((ctx, exc))
+
+        with (
+            mock.patch.object(cls, "_probe_local_http_url", return_value=True),
+            mock.patch.object(cls, "_open_url_in_browser", return_value=(False, "no browser")),
+            mock.patch.object(win_launcher.messagebox, "showwarning") as m_warn,
+        ):
+            app._on_open_dashboard()
+            status_txt = app.var_scan_status.get()
+            self.assertNotIn("已在浏览器打开", status_txt)
+            self.assertIn("http://127.0.0.1:8769", status_txt)
+            app.root.clipboard_append.assert_called_once_with("http://127.0.0.1:8769")
+            m_warn.assert_called_once()
+            self.assertEqual(len(recorded_errs), 1)
+
+        # 4) _on_open_dashboard：成功时也在状态栏展示可点击复制的实际地址，且点击即可复制
+        app.root.reset_mock()
+        with (
+            mock.patch.object(cls, "_probe_local_http_url", return_value=True),
+            mock.patch.object(cls, "_open_url_in_browser", return_value=(True, "webbrowser")),
+        ):
+            app._on_open_dashboard()
+            self.assertIn("http://127.0.0.1:8769", app.var_scan_status.get())
+            app._on_click_scan_status()
+            app.root.clipboard_append.assert_called_once_with("http://127.0.0.1:8769")
+            self.assertIn("已复制作战室地址", app.var_scan_status.get())
+            # 未缓存 _dashboard_url 时也能经正则从状态栏文案提取 URL 并复制
+            app.root.reset_mock()
+            app._dashboard_url = ""
+            app.var_scan_status.set("已复用本地作战室（点此复制地址）：http://127.0.0.1:8765")
+            app._on_click_scan_status()
+            app.root.clipboard_append.assert_called_once_with("http://127.0.0.1:8765")
+            app._dashboard_url = "http://127.0.0.1:8769"
+
+        # 5) _ensure_dashboard_server：旧服务线程已死时自动销毁重建
+        dead_srv = mock.MagicMock()
+        dead_thread = mock.MagicMock()
+        dead_thread.is_alive.return_value = False
+        dead_srv._serve_thread = dead_thread
+        new_srv = mock.MagicMock()
+        new_eng = mock.MagicMock()
+        new_mon = mock.MagicMock()
+        app._dashboard_srv = dead_srv
+        app._dashboard_monitor = mock.MagicMock()
+        app.log_dir = ""
+        app.docs_dir = ""
+        app.strategy_name = "default"
+        with mock.patch.object(
+            win_launcher.dashboard_server,
+            "start_background_server",
+            return_value=(new_srv, "http://127.0.0.1:8770", new_eng, new_mon),
+        ) as m_start:
+            got_url = app._ensure_dashboard_server()
+            self.assertEqual(got_url, "http://127.0.0.1:8770")
+            m_start.assert_called_once()
+            dead_srv.shutdown.assert_called_once()
+            dead_srv.server_close.assert_called_once()
+
+    def test_dashboard_server_stderr_none_and_win_reuse_guard(self) -> None:
+        """回归 #62：PyInstaller console=False 下 sys.stderr 为 None 时 4xx/5xx 日志不抛 AttributeError，且 Windows 禁用 SO_REUSEADDR。"""
+        from unittest import mock
+        import dashboard_server
+
+        self.assertEqual(
+            dashboard_server.DashboardHTTPServer.allow_reuse_address,
+            (sys.platform != "win32"),
+        )
+        handler_cls = dashboard_server.make_handler(mock.MagicMock(), mock.MagicMock())
+        h = object.__new__(handler_cls)
+        h.address_string = lambda: "127.0.0.1"
+        with mock.patch.object(dashboard_server.sys, "stderr", None):
+            h.log_message('"%s" %s %s', "GET /missing HTTP/1.1", "404", "-")
+
 
 if __name__ == "__main__":
     unittest.main()

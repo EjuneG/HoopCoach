@@ -303,14 +303,51 @@ def _is_legacy_shira_item_id(iid: int, state: Optional[dict] = None) -> bool:
 
 def _get_effective_store_catalog(catalog: Optional[dict], state: Optional[dict]) -> dict:
     """
-    雪原剧本下合并内联回退表 BLIZZARD_STORE_ITEM_FALLBACK（严守 DAG 零反向导入 coach_catalogs），
-    并保留调用方显式传入目录中的覆盖项；老剧本 ch5 原样透传，严保零漂移。
+    按剧本合并商店道具目录（严守「静态表 > 公共众包 overlay > 本机视觉学习表」优先级，只补未知、绝不覆写已知）：
+    - 雪原剧本下合并内联回退表 `BLIZZARD_STORE_ITEM_FALLBACK`（严守 DAG 零反向导入 `coach_catalogs`）及外部显式目录；
+    - 仅当某 `iid` 未命中静态表时，依次补入单向注入的 `crowd_dict` overlay 与 `state["blizzard_store_learned_map"]`。
     """
     base = catalog if isinstance(catalog, dict) else {}
-    if not is_blizzard_chapter(state):
-        return base
-    merged = dict(BLIZZARD_STORE_ITEM_FALLBACK)
-    merged.update(base)
+    is_blz = is_blizzard_chapter(state)
+    if is_blz:
+        merged = dict(BLIZZARD_STORE_ITEM_FALLBACK)
+        merged.update(base)
+        fam = "blizzard"
+    else:
+        merged = dict(base)
+        fam = "ch5" if (state is None or int((state or {}).get("chapter_cfg_id", 5) or 5) == 5) else ""
+
+    if fam:
+        ov_fn = get_registered_hud_callback("get_overlay_store_items_fn")
+        if callable(ov_fn):
+            try:
+                ov_map = ov_fn(fam)
+                if isinstance(ov_map, dict):
+                    for k_ov, v_ov in ov_map.items():
+                        try:
+                            iid_ov = int(k_ov)
+                        except (TypeError, ValueError):
+                            continue
+                        if iid_ov > 0 and iid_ov not in merged and isinstance(v_ov, dict):
+                            merged[iid_ov] = dict(v_ov)
+            except Exception:
+                pass
+
+    if isinstance(state, dict):
+        learned = state.get("blizzard_store_learned_map")
+        if isinstance(learned, dict) and learned:
+            for k_l, v_l in learned.items():
+                try:
+                    iid_l = int(k_l)
+                except (TypeError, ValueError):
+                    continue
+                if iid_l <= 0 or iid_l in merged or not isinstance(v_l, dict):
+                    continue
+                ent_fam = str(v_l.get("chapter_family") or "").strip().lower()
+                if ent_fam and fam and ent_fam != fam:
+                    continue
+                merged[iid_l] = dict(v_l)
+
     return merged
 
 
@@ -425,8 +462,9 @@ def resolve_store_item_orig_price(
         return None
     if iid <= 0:
         return None
-    if isinstance(catalog, dict):
-        meta = catalog.get(iid) or {}
+    eff_cat = _get_effective_store_catalog(catalog, state)
+    if isinstance(eff_cat, dict):
+        meta = eff_cat.get(iid) or {}
         cat_orig = meta.get("orig_price")
         if cat_orig is not None:
             try:
@@ -537,7 +575,7 @@ def build_blizzard_shop_status_summary(
             nm_dg = _resolve_store_item_label(iid, iprice, catalog or {}, st)
             if nm_dg not in deferred_gift_names:
                 deferred_gift_names.append(nm_dg)
-            meta_dg = (catalog or {}).get(iid) or BLIZZARD_STORE_ITEM_FALLBACK.get(iid)
+            meta_dg = _get_effective_store_catalog(catalog, st).get(iid)
             if (
                 meta_dg
                 or (iid in BLIZZARD_STORE_FREE_GIFT_IDS)
@@ -2473,21 +2511,127 @@ def _has_actionable_shop_spec(specs: list[dict]) -> bool:
     return any(sp.get("style") == "shop" for sp in (specs or ()))
 
 
+def _is_weekday_shop_refresh_eve(state: Optional[dict]) -> bool:
+    """
+    判定当前平日是否为次日商店刷新的最后清仓窗口：
+    - 第 2 周周二 (exp_round == 9)：W1 store_id=8 贯穿 R01~R09，R10 周三首刷；
+    - 第 7 周周二 (exp_round == 44)：49R 剧本 (ch5/ch6) store_id=14 贯穿 R43~R44，R45 周三刷新终店。
+    """
+    if not isinstance(state, dict):
+        return False
+    if int(state.get("round_type", 1) or 1) != 1:
+        return False
+    exp_r = int(state.get("exp_round", 0) or 0)
+    return exp_r in (9, 44)
+
+
+def _build_ycjm02_return_to_shop_spec(
+    tr_a: dict,
+    *,
+    right_text: str = "明日刷店 · 先去商店",
+) -> dict:
+    """
+    刷店前夜未清仓却点进训练界面 (ycjm02) 时的折返引导胶囊：
+    紧贴右上角「返回」按钮左侧，用警示莓红提示先退回清仓，避免顺手点训练错过刷店窗口。
+    """
+    back_btn = (tr_a or {}).get("back_btn") or {"rx": 0.950, "ry": 0.045}
+    brx = float(back_btn.get("rx", 0.950))
+    bry = float(back_btn.get("ry", 0.045))
+    return {
+        "left": "↩ 退回清仓",
+        "right": right_text,
+        "rx": round(max(0.55, brx - 0.058), 4),
+        "ry": round(bry, 4),
+        "anchor": "right",
+        "style": "warn",
+        "tail": False,
+    }
+
+
+def _has_weekday_refresh_must_buy(
+    shop_badge: str,
+    shop_items: Optional[list],
+    pot_rescue: Optional[dict] = None,
+    shield_rescue: Optional[dict] = None,
+) -> bool:
+    """
+    判定刷店前夜（R09 / R44）是否存在「错过必亏」的强刚需未清仓项，用于分级软化主界面/训练页门控：
+    - 强刚需（返回 True，隐藏训练 EV 并提示退回清仓）：
+      0 金免费/速领、折 0 金、买药/赌药/囤药/保体线、庇佑救训、复利与特供项（bond/facility/buff/special/gold_arb）；
+    - 仅剩普通付费纯属性书（全部为 kind == 'stat' 且 price > 0、非折0金）：
+      返回 False（不隐藏训练 EV，仅在右上角保留商店胶囊提示，避免低 PPA 属性书锁死训练节奏）。
+    """
+    if pot_rescue is not None or shield_rescue is not None:
+        return True
+    if shop_items is not None:
+        for x in shop_items:
+            if not isinstance(x, dict):
+                continue
+            k = str(x.get("kind") or "")
+            price = int(x.get("price", 0) or 0)
+            if k != "stat" or price <= 0 or bool(x.get("is_discounted_zero")):
+                return True
+        return False
+    raw = str(shop_badge or "")
+    clean = strip_markup_to_clean_text(raw)
+    if not clean:
+        return False
+    if any(tok in raw for tok in ("🎁", "🏷️", "🛒", "🎰", "⚡")):
+        return True
+    if bool(re.search(r"(?<!\d)0金", clean)) or any(
+        kw in clean for kw in ("折0金", "免费", "原30折0", "买药", "囤药", "庇佑", "刷店前")
+    ):
+        return True
+    if bool(re.search(r"保\d+体", clean)) or any(
+        p.strip().startswith("赌 ") for p in re.split(r"\s+·\s+", clean)
+    ):
+        return True
+    return "🛍️" not in raw
+
+
+def _has_weekend_refresh_must_buy(wk: Optional[dict], wk_side_specs: list[dict]) -> bool:
+    """判定周末刷店前夜（W2~W6 周日）是否存在强刚需未清仓项（排除仅剩普通付费纯属性书）。"""
+    if not _has_actionable_shop_spec(wk_side_specs):
+        return False
+    if not isinstance(wk, dict):
+        return True
+    if any(sp.get("left") in ("0金", "0金·速领", "免费", "买药") for sp in (wk_side_specs or ())):
+        return True
+    rec_buys = wk.get("recommended_shop_buys")
+    if isinstance(rec_buys, list) and rec_buys:
+        for b in rec_buys:
+            if not isinstance(b, dict):
+                continue
+            cat = str(b.get("cat") or "")
+            price = int(b.get("price", 0) or 0)
+            if cat != "stat" or price <= 0 or bool(b.get("is_discounted_zero")):
+                return True
+        return False
+    return True
+
+
 def _is_strict_weekday_shop_first(
     shop_badge: str,
     pot_rescue: Optional[dict],
     shield_rescue: Optional[dict],
+    *,
+    state: Optional[dict] = None,
+    has_refresh_must_buy: Optional[bool] = None,
 ) -> bool:
     """
     判定平日主界面是否存在严格「先 A(商店) → 再 B(训练/休息)」前置动作：
     - 买药/赌药救训 (pot_rescue) 或 买/领神之庇佑救训 (shield_rescue)；
     - 望月/克拉丽丝保体线买药 (`保XX体`)；
-    - 刷店前急领/急买 (`0金·速领` / `刷店前`)。
-    常规可选投资好货（如非刷店前的器材手册/普通属性书）返回 False，不阻断训练气泡。
+    - 刷店前急领/急买 (`0金·速领` / `刷店前`)；
+    - 周二刷店前夜 (R09 / R44) 存在强刚需未清仓项（0金/折0金/囤药/复利/特供；仅剩普通付费属性书时不阻断）。
+    常规非刷店日的可选投资好货（如器材手册/普通属性书）返回 False，不阻断训练气泡。
     """
     if pot_rescue is not None or shield_rescue is not None:
         return True
     clean = strip_markup_to_clean_text(shop_badge or "")
+    if _is_weekday_shop_refresh_eve(state):
+        if has_refresh_must_buy if has_refresh_must_buy is not None else _has_weekday_refresh_must_buy(shop_badge, None):
+            return True
     if not clean:
         return False
     return bool(
@@ -2502,8 +2646,10 @@ def _format_ycjm01_shop_first_trough(
     pot_rescue: Optional[dict],
     shield_rescue: Optional[dict],
     scored: list,
+    *,
+    is_refresh_eve: bool = False,
 ) -> str:
-    """平日主界面启用先逛店门控压掉 B 气泡时，把关键救训/后继说明补在顶栏中防止丢信息。"""
+    """平日主界面启用先逛店门控压掉 B 气泡时，把关键救训/刷店清仓说明补在顶栏中防止丢信息。"""
     prefix = ""
     best = scored[0] if scored else None
     is_rest_top = bool(best and int(best.get("idx", 0) or 0) == 0)
@@ -2520,6 +2666,8 @@ def _format_ycjm01_shop_first_trough(
             zf_ev = float(tgt.get("raw_zero_fail_score", tgt.get("score", 0.0)) or 0.0)
             base_s = f"{base_s}(庇佑→EV {zf_ev:.0f})"
         prefix = f"<span foreground='#D97706' weight='bold'>{base_s}</span>"
+    elif is_refresh_eve:
+        prefix = "<span foreground='#F03E5A' weight='bold'>明日刷店 · 先清商店</span>"
     if not prefix:
         return base_trough
     return f"{prefix}｜{base_trough}" if base_trough else prefix
@@ -2558,16 +2706,41 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
         if (show_shop and extract_shop_fn)
         else ""
     ) or ""
+    shop_specs_01: list[dict] = []
+    wd_shop_items_01: Optional[list] = None
+    if show_shop:
+        wd_shop_items_01 = _resolve_weekday_shop_items_for_hud(ctx, state, official_scored)
+        shop_specs_01 = _build_stacked_shop_specs(
+            shop_badge,
+            rx=float(sh_btn.get("badge_rx", sh_btn["rx"] - 0.058)),
+            ry=float(sh_btn.get("badge_ry", sh_btn["ry"] + 0.045)),
+            font_scale_active=1.0,
+            font_scale_muted=0.90,
+            step_ry=0.044,
+            shop_items=wd_shop_items_01,
+        )
+    has_actionable_shop_01 = _has_actionable_shop_spec(shop_specs_01)
+    is_refresh_eve_01 = _is_weekday_shop_refresh_eve(state)
     pot_rescue_01 = _extract_weekday_potion_rescue_info(shop_badge) if shop_badge else None
     shield_rescue_01 = (
         None
         if pot_rescue_01 is not None
         else (_extract_weekday_shield_rescue_info(shop_badge, official_scored) if shop_badge else None)
     )
+    has_refresh_must_buy_01 = bool(
+        has_actionable_shop_01
+        and _has_weekday_refresh_must_buy(shop_badge, wd_shop_items_01, pot_rescue_01, shield_rescue_01)
+    )
     strict_shop_first_01 = bool(
         show_shop
-        and shop_badge
-        and _is_strict_weekday_shop_first(shop_badge, pot_rescue_01, shield_rescue_01)
+        and has_actionable_shop_01
+        and _is_strict_weekday_shop_first(
+            shop_badge,
+            pot_rescue_01,
+            shield_rescue_01,
+            state=state,
+            has_refresh_must_buy=has_refresh_must_buy_01,
+        )
     )
 
     if show_train and scored and is_ext_mode and not wd_out_best and not strict_shop_first_01:
@@ -2746,18 +2919,7 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                 })
 
     if show_shop:
-        wd_shop_items_01 = _resolve_weekday_shop_items_for_hud(ctx, state, official_scored)
-        specs.extend(
-            _build_stacked_shop_specs(
-                shop_badge,
-                rx=float(sh_btn.get("badge_rx", sh_btn["rx"] - 0.058)),
-                ry=float(sh_btn.get("badge_ry", sh_btn["ry"] + 0.045)),
-                font_scale_active=1.0,
-                font_scale_muted=0.90,
-                step_ry=0.044,
-                shop_items=wd_shop_items_01,
-            )
-        )
+        specs.extend(shop_specs_01)
     if show_train:
         if wd_out_wk and wd_out_best:
             out_ev_d = _wk_display_ev(wd_out_wk, float(wd_out_wk.get("best_ev", 0.0)), wd_out_wk.get("net_best_ev"))
@@ -2766,6 +2928,8 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                 f"<span foreground='#7C3AED' weight='bold'>🌴野上外出更优</span>｜"
                 f"EV {out_ev_d:.0f} {html.escape(out_comp_d)}"
             )
+            if strict_shop_first_01 and is_refresh_eve_01:
+                trough_line = f"<span foreground='#F03E5A' weight='bold'>明日刷店 · 先清商店</span>｜{trough_line}"
         else:
             trough_line = build_weekday_trough_line(
                 state,
@@ -2786,7 +2950,11 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
                 )
             if strict_shop_first_01:
                 trough_line = _format_ycjm01_shop_first_trough(
-                    trough_line, pot_rescue_01, shield_rescue_01, official_scored
+                    trough_line,
+                    pot_rescue_01,
+                    shield_rescue_01,
+                    official_scored,
+                    is_refresh_eve=is_refresh_eve_01,
                 )
     elif shop_badge:
         trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
@@ -2834,7 +3002,29 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         out_lbl_tr = _WEEKEND_ACT_SHORT_LABELS.get(
             int(best_act_tr[0]) if best_act_tr else -1, "外出"
         )
-        if show_train:
+        wk_shop_txt = _extract_weekend_shop_badge_text(wk) if show_shop else ""
+        wk_side_specs: list[dict] = []
+        if show_shop or wk.get("note_egg_alert"):
+            wk_side_specs = _build_weekend_stacked_side_specs(
+                wk,
+                rx=float(tr_shop_a.get("rx", 0.972)),
+                ry=float(tr_shop_a.get("ry", 0.118)),
+                show_shop=show_shop,
+                include_note_egg=True,
+                font_scale_active=0.92,
+                font_scale_muted=0.88,
+                step_ry=0.042,
+                catalog=ctx["catalog"],
+                state=state,
+            )
+        gate_by_shop_wk_02 = bool(
+            show_shop
+            and _is_shop_before_action_weekend(state=state, wk=wk)
+            and _has_weekend_refresh_must_buy(wk, wk_side_specs)
+        )
+        if show_train and gate_by_shop_wk_02:
+            specs.append(_build_ycjm02_return_to_shop_spec(tr_a, right_text="明日刷店 · 先去商店"))
+        elif show_train:
             max_n = 3 if show_sec else 1
             for rank_i, t_item in enumerate(sat_trains[:max_n]):
                 b_coord = btns.get(str(t_item["idx"]))
@@ -2895,22 +3085,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                             "anchor": "right",
                             "style": "second",
                         })
-        wk_shop_txt = _extract_weekend_shop_badge_text(wk) if show_shop else ""
-        if show_shop or wk.get("note_egg_alert"):
-            specs.extend(
-                _build_weekend_stacked_side_specs(
-                    wk,
-                    rx=float(tr_shop_a.get("rx", 0.972)),
-                    ry=float(tr_shop_a.get("ry", 0.118)),
-                    show_shop=show_shop,
-                    include_note_egg=True,
-                    font_scale_active=0.92,
-                    font_scale_muted=0.88,
-                    step_ry=0.042,
-                    catalog=ctx["catalog"],
-                    state=state,
-                )
-            )
+        specs.extend(wk_side_specs)
         note_egg_tr = wk.get("note_egg_alert")
         ne_tr_prefix = ""
         if note_egg_tr:
@@ -2926,7 +3101,10 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 wk=wk,
                 strip_emoji=True,
             )
-            trough_line = f"{ne_tr_prefix}{wk.get('day_tag', '周六')}｜{sat_bc}"
+            if gate_by_shop_wk_02:
+                trough_line = f"{ne_tr_prefix}<span foreground='#F03E5A' weight='bold'>明日刷店 · 退回清仓</span>｜{wk.get('day_tag', '周日')}｜{sat_bc}"
+            else:
+                trough_line = f"{ne_tr_prefix}{wk.get('day_tag', '周六')}｜{sat_bc}"
         elif wk_shop_txt:
             trough_line = f"{ne_tr_prefix}商店｜<span foreground='#E03A12'>{html.escape(wk_shop_txt)}</span>"
         elif ne_tr_prefix:
@@ -2953,12 +3131,58 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         if (show_shop and extract_shop_fn)
         else ""
     ) or ""
+    shop_specs_02: list[dict] = []
+    wd_shop_items_02: Optional[list] = None
+    if show_shop:
+        wd_shop_items_02 = _resolve_weekday_shop_items_for_hud(ctx, state, official_scored_02)
+        shop_specs_02 = _build_stacked_shop_specs(
+            shop_badge,
+            rx=float(tr_shop_a.get("rx", 0.972)),
+            ry=float(tr_shop_a.get("ry", 0.118)),
+            font_scale_active=0.92,
+            font_scale_muted=0.88,
+            step_ry=0.042,
+            shop_items=wd_shop_items_02,
+        )
     pot_rescue_02 = _extract_weekday_potion_rescue_info(shop_badge) if shop_badge else None
     shield_rescue_02 = (
         None
         if pot_rescue_02 is not None
         else (_extract_weekday_shield_rescue_info(shop_badge, official_scored_02) if shop_badge else None)
     )
+    clear_before_train_02 = bool(
+        show_shop
+        and _is_weekday_shop_refresh_eve(state)
+        and _has_actionable_shop_spec(shop_specs_02)
+        and _has_weekday_refresh_must_buy(shop_badge, wd_shop_items_02, pot_rescue_02, shield_rescue_02)
+    )
+    if clear_before_train_02:
+        if show_train:
+            if pot_rescue_02 is not None:
+                ret_right = "明日刷店 · 先赌药清仓" if pot_rescue_02.get("is_gamble") else "明日刷店 · 先买药清仓"
+            elif shield_rescue_02 is not None:
+                ret_right = "明日刷店 · 先领庇佑清仓" if shield_rescue_02.get("is_free") else "明日刷店 · 先买庇佑清仓"
+            else:
+                ret_right = "明日刷店 · 先去商店"
+            specs.append(_build_ycjm02_return_to_shop_spec(tr_a, right_text=ret_right))
+        specs.extend(shop_specs_02)
+        if not show_train:
+            if shop_badge:
+                trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
+        else:
+            base_trough_02 = build_weekday_trough_line(
+                state,
+                official_scored_02,
+                include_shop=False,
+                format_weekday_hud_tips_fn=ctx["format_weekday_hud_tips_fn"],
+                get_whistle_step_fn=ctx["get_whistle_step_fn"],
+                check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
+                strategy=ctx.get("strategy"),
+            )
+            ret_prefix = "<span foreground='#F03E5A' weight='bold'>明日刷店 · 退回清仓</span>"
+            trough_line = f"{ret_prefix}｜{base_trough_02}" if base_trough_02 else ret_prefix
+        return specs, trough_line
+
     zf_target_02 = (
         shield_rescue_02.get("target")
         if (rest_top and not wd_out_best_02 and shield_rescue_02 is not None)
@@ -3017,18 +3241,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                         "style": "second",
                     })
         if show_shop:
-            wd_shop_items_02e = _resolve_weekday_shop_items_for_hud(ctx, state, official_scored_02)
-            specs.extend(
-                _build_stacked_shop_specs(
-                    shop_badge,
-                    rx=float(tr_shop_a.get("rx", 0.972)),
-                    ry=float(tr_shop_a.get("ry", 0.118)),
-                    font_scale_active=0.92,
-                    font_scale_muted=0.88,
-                    step_ry=0.042,
-                    shop_items=wd_shop_items_02e,
-                )
-            )
+            specs.extend(shop_specs_02)
         if not show_train:
             if shop_badge:
                 trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
@@ -3153,18 +3366,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                     "style": "warn",
                 })
     if show_shop:
-        wd_shop_items_02 = _resolve_weekday_shop_items_for_hud(ctx, state, official_scored_02)
-        specs.extend(
-            _build_stacked_shop_specs(
-                shop_badge,
-                rx=float(tr_shop_a.get("rx", 0.972)),
-                ry=float(tr_shop_a.get("ry", 0.118)),
-                font_scale_active=0.92,
-                font_scale_muted=0.88,
-                step_ry=0.042,
-                shop_items=wd_shop_items_02,
-            )
-        )
+        specs.extend(shop_specs_02)
     if not show_train:
         if shop_badge:
             trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
@@ -4430,7 +4632,7 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
     if int(it.get("price", 0) or 0) != 0:
         return False
     iid = int(it.get("id", 0) or 0)
-    meta = (catalog or {}).get(iid) or BLIZZARD_STORE_ITEM_FALLBACK.get(iid) or {}
+    meta = _get_effective_store_catalog(catalog, state).get(iid) or {}
     is_shira_sp = _is_legacy_shira_item_id(iid, state)
     is_shira_gold_gift = bool(is_shira_sp and (30015 <= iid <= 30021))
     is_boss_gold_gift = iid in (31056, 31057)
@@ -4596,18 +4798,19 @@ def _fallback_final_match_shop_clearance(
     seen_ids: set[int] = set()
     free_gold_bonus = 0
 
+    eff_cat = _get_effective_store_catalog(catalog, state)
     for it in s_items:
         iid = int(it.get("id", 0) or 0)
         inum = int(it.get("num", 0) or 0)
         iprice = int(it.get("price", 0) or 0)
         if iid <= 0 or inum <= 0 or bool(it.get("frozen", False)) or iid in seen_ids:
             continue
-        meta_i = (catalog or {}).get(iid, {})
+        meta_i = eff_cat.get(iid, {})
         is_shira_sp = _is_legacy_shira_item_id(iid, state) and iprice <= 40 and iid not in _SHIRAKAMI_SUPER_DRINK_PS
-        is_free_ok = iprice == 0 and _is_recommended_free_item_for_hud(it, state, catalog)
+        is_free_ok = iprice == 0 and _is_recommended_free_item_for_hud(it, state, eff_cat)
         if is_free_ok:
             seen_ids.add(iid)
-            nm = _resolve_store_item_label(iid, iprice, catalog, state)
+            nm = _resolve_store_item_label(iid, iprice, eff_cat, state)
             gg = int(meta_i.get("gold_gain", 0) or 0)
             entry_f = {
                 "id": iid,

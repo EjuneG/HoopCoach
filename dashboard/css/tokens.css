@@ -56,6 +56,7 @@
   --gold: #dfa018;
   --gold-text: #9c5800;
   --gold-soft: rgba(223, 160, 24, 0.14);
+  --gold-border: rgba(223, 160, 24, 0.42);
   --gold-grad: linear-gradient(135deg, #df7f16 0%, #eab222 100%);
   --champ-bg: #fdfaf1;
 
@@ -153,6 +154,7 @@
   --gold: #ffb703;
   --gold-text: #ffc83d;
   --gold-soft: rgba(255, 183, 3, 0.18);
+  --gold-border: rgba(255, 183, 3, 0.42);
   --gold-grad: linear-gradient(135deg, #ff8a00 0%, #ffb703 100%);
   --champ-bg: rgba(255, 183, 3, 0.08);
 

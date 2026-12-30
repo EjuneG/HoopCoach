@@ -1647,6 +1647,110 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             finally:
                 mon.close()
 
+    def test_live_api_states_skills_and_shop_gasha_payload(self):
+        """回归测试：/api/live 实时透出过滤后的生效状态、按品质排序的已获技能与商店/扭蛋速览。"""
+        # 1) 状态过滤、极性纠偏与排序
+        fake_st = {
+            "active_states": {2, 201, 207, 280, 290, 305, 385, 9910205, 9903300},
+            "state_rounds": {2: 2, 201: -1, 207: 5, 280: 3, 290: 1},
+            "learned_skills": {200101, 1001001, 210432},
+            "store_items": [
+                {"id": 1001, "num": 2, "price": 60, "orig_price": 80, "frozen": True, "restock_effect_pct": 0},
+            ],
+            "gashapon_list": [
+                {"idx": 0, "cfg_id": 82, "price": 120, "mates": 2, "trans_id_list": []},
+            ],
+            "gasha_refresh_cnt": 1,
+            "gasha_refresh_price": 50,
+            "gasha_group_refresh_cnt": 1,
+        }
+        states_out = ds._build_live_states(fake_st)
+        state_ids = [s["state_id"] for s in states_out]
+        # 内部系统态（9910205 建筑 / 9903300 灯祭 / 305 系统解锁 / 385 早濑开始）应被过滤
+        for hidden_id in (305, 385, 9910205, 9903300):
+            self.assertNotIn(hidden_id, state_ids)
+        # 病症 2（发烧）应排在最前面
+        self.assertEqual(state_ids[0], 2)
+        by_sid = {s["state_id"]: s for s in states_out}
+        self.assertTrue(by_sid[2]["is_illness"])
+        self.assertEqual(by_sid[201]["polarity"], "buff")
+        self.assertTrue(bool(by_sid[280]["conflict_note"]))
+
+        # 2) 已获技能按品质（彩 > 金 > 白）排序且正确翻译中文名
+        skills_out = ds._build_live_skills(fake_st)
+        self.assertEqual([sk["skill_id"] for sk in skills_out], [210432, 1001001, 200101])
+        self.assertEqual(skills_out[0]["rarity"], "彩")
+        self.assertEqual(skills_out[1]["rarity"], "金")
+        self.assertEqual(skills_out[2]["rarity"], "白")
+
+        # 3) 商店与扭蛋速览
+        store_out, gasha_out = ds._build_live_shop_and_gasha(fake_st)
+        self.assertEqual(len(store_out), 1)
+        self.assertTrue(store_out[0]["frozen"])
+        self.assertEqual(store_out[0]["orig_price"], 80)
+        self.assertEqual(len(gasha_out["items"]), 1)
+        self.assertIn("笔记", gasha_out["items"][0]["name"])
+        self.assertEqual(gasha_out["refresh_price"], 50)
+
+        # 4) 端到端 HTTP：/live.html 与 /index.html 悬浮窗入口均可访问，且 /api/live 含新字段
+        log_path = os.path.join(self.logs_dir, "12_31___02_20_00___log.txt")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(
+                "[12-31 02:20:01]:[INFO]    [NETWORK]    request_call:    education.cs_start_education    {initactor_cfg_id = 1007}\n"
+                "[12-31 02:20:02]:[INFO][EDU_MODEL] 更新育成数据    {\n"
+                "  chapter_cfg_id = 6,\n"
+                "  experience_round = 10,\n"
+                "  left_round = 4,\n"
+                "  round_type = 1,\n"
+                "  ps = 95,\n"
+                "  initactor = {\n"
+                "    cfg_id = 1007,\n"
+                "    rank = 7500,\n"
+                "    available_skills = { 210432, 200101 }\n"
+                "  },\n"
+                "  states = {\n"
+                "    [1] = { operating_status = 1, round_num = 3, state_id = 280 },\n"
+                "    [2] = { operating_status = 1, round_num = 2, state_id = 2 },\n"
+                "    [3] = { operating_status = 1, round_num = -1, state_id = 9910205 }\n"
+                "  }\n"
+                "}\n"
+            )
+
+        with isolated_dashboard_server(
+            prefix="hc_live_popout_",
+            monitor_factory=lambda eng, _env: ds.LiveMonitor(eng),
+            server_class=http.server.ThreadingHTTPServer,
+        ) as live_srv:
+            mon = live_srv.monitor
+            mon.set_log_dir(self.logs_dir)
+            try:
+                st_html, _, raw_live_html = _raw_http_request(live_srv.port, "GET", "/live.html")
+                self.assertEqual(st_html, 200)
+                live_html_text = raw_live_html.decode("utf-8")
+                self.assertIn('data-live-popout="1"', live_html_text)
+                self.assertIn("js/live_standalone.js", live_html_text)
+
+                st_idx, _, raw_idx = _raw_http_request(live_srv.port, "GET", "/index.html")
+                self.assertEqual(st_idx, 200)
+                idx_text = raw_idx.decode("utf-8")
+                self.assertIn('id="btn-live-popout"', idx_text)
+                self.assertIn('id="live-drawer-customize"', idx_text)
+
+                fake_procs = {"game_running": True, "driver_running": False, "hud_running": True}
+                with mock.patch.object(mon, "_detect_processes", return_value=fake_procs):
+                    st_api, _, raw_api = _raw_http_request(live_srv.port, "GET", "/api/live")
+                    self.assertEqual(st_api, 200)
+                    snap = json.loads(raw_api.decode("utf-8"))
+                    self.assertTrue(snap["ok"])
+                    for key in ("active_states", "learned_skills", "store_items", "gashapon"):
+                        self.assertIn(key, snap["edu"])
+                    got_sids = [s["state_id"] for s in snap["edu"]["active_states"]]
+                    self.assertEqual(got_sids, [2, 280])
+                    got_skills = [sk["skill_id"] for sk in snap["edu"]["learned_skills"]]
+                    self.assertEqual(got_skills, [210432, 200101])
+            finally:
+                mon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

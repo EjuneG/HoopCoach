@@ -23,17 +23,22 @@ from .constants import (
     SHIRAKAMI_SUPER_DRINK_PS,
 )
 from .primitives import (
+    blizzard_camp_lv3_fri_heal,
+    blizzard_is_final_train,
     blizzard_sat_rounds_for_state,
     blizzard_weekday_rounds_for_state,
     calc_1200_marginal_weight,
     calc_blizzard_cycle_expected_dppa,
+    calc_blizzard_heavy_work_upgrade_ev,
     clean_store_item_display_name,
     cmd_has_companion_npc,
     count_maxed_crit_cards,
     count_training_days_in_window,
+    get_active_nightly_ps_regen,
     get_blizzard_shop_cycle_refresh_round,
     get_blizzard_store_eff_ppa,
     get_crit_ready_equipment_count,
+    get_days_until_shop_refresh,
     get_remaining_trains,
     get_store_item_meta,
     get_store_potion_effective_ps,
@@ -57,7 +62,7 @@ from .stamina import (
     calc_weekday_shop_potion_reserve,
     get_upcoming_schedule_context,
 )
-from .keep_gold import calc_keep_gold_ev
+from .keep_gold import calc_keep_gold_ev, calc_weekday_store_stat_keep_gold_ev
 from .shop_core import (
     advance_bond_trammel_dist,
     arashiyama_restock_bonus_pct,
@@ -77,6 +82,7 @@ from .shop_core import (
     get_hinata_rebate_cap,
     get_shelf_item_restock_effect_pct,
     get_shop_bond_gain_branches,
+    get_stamina_potion_meta,
     gold_after_store_buy_with_hinata,
     is_recommended_free_store_item,
     is_shirakami_special_store_item,
@@ -2264,12 +2270,25 @@ def eval_weekday_store_stat_buy_advice(
         and (has_pending_blizzard_shop_ppa_growth(state) or is_blz_ch6_r43_defer)
     )
     base_kg = calc_keep_gold_ev(gold, state, strategy=strategy)
+    base_kg_fwd = (
+        calc_weekday_store_stat_keep_gold_ev(gold, state, strategy=strategy)
+        if (arch_key == "store" and not force_arashi_drain)
+        else base_kg
+    )
     arashi_prof_wd = get_arashiyama_restock_profile(state)
     arashi_wd_active = bool(arashi_prof_wd["active"] and arashi_prof_wd["rem_total"] > 0)
     wd_gold_unit_opp = (
         max(0.0, (base_kg - calc_keep_gold_ev(max(0, gold - 100), state, strategy=strategy)) / 100.0)
         if gold > 0
         else 0.35
+    )
+    wd_gold_unit_opp_fwd = (
+        max(0.0, (base_kg_fwd - calc_weekday_store_stat_keep_gold_ev(max(0, gold - 100), state, strategy=strategy)) / 100.0)
+        if (gold > 0 and arch_key == "store" and not force_arashi_drain)
+        else wd_gold_unit_opp
+    )
+    has_fwd_stat_kg_diff = (
+        abs(base_kg_fwd - base_kg) > 1e-6 or abs(wd_gold_unit_opp_fwd - wd_gold_unit_opp) > 1e-6
     )
 
     drain_id_filter = {int(x) for x in (arashi_drain_ids or set()) if int(x) > 0}
@@ -2332,10 +2351,16 @@ def eval_weekday_store_stat_buy_advice(
             tag = str(s_res.get("tag") or "商店属性")
             cat = "stat"
 
-        base_gold_opp = round(base_kg - calc_keep_gold_ev(max(0, gold - price), state, strategy=strategy), 2)
+        use_item_fwd_kg = bool(
+            has_fwd_stat_kg_diff and arch_key == "store" and cat == "stat" and uses_ppa_stat and not can_drain_slot
+        )
+        kg_fn_item = calc_weekday_store_stat_keep_gold_ev if use_item_fwd_kg else calc_keep_gold_ev
+        base_kg_item = base_kg_fwd if use_item_fwd_kg else base_kg
+        unit_opp_item = wd_gold_unit_opp_fwd if use_item_fwd_kg else wd_gold_unit_opp
+        base_gold_opp = round(base_kg_item - kg_fn_item(max(0, gold - price), state, strategy=strategy), 2)
         base_net_ev = round(raw_gross_ev - base_gold_opp, 1)
         gold_after_h = gold_after_store_buy_with_hinata(gold, price, state, step_buys=1)
-        gold_opp = round(base_kg - calc_keep_gold_ev(gold_after_h, state, strategy=strategy), 2)
+        gold_opp = round(base_kg_item - kg_fn_item(gold_after_h, state, strategy=strategy), 2)
         net_ev = round(gross_ev - gold_opp, 1)
         # 方案 B 清槽件与 eval_arashiyama_midweek_early_drain 口径严格对齐（单件净赚 > 0 即放行，防判了方案 B 却被 6.0 门槛踢空）
         eff_min_net = (
@@ -2353,7 +2378,7 @@ def eval_weekday_store_stat_buy_advice(
                 price,
                 gross_ev,
                 gold if cat == "special" else spendable,
-                wd_gold_unit_opp,
+                unit_opp_item,
                 state,
                 profile=arashi_prof_wd,
                 is_restockable=is_restockable,
@@ -2385,6 +2410,7 @@ def eval_weekday_store_stat_buy_advice(
             "arashi_slot_net": float(arashi_m["per_slot_net_ev"]),
             "arashi_chain_net": float(arashi_m["expected_extra_net_ev"]),
             "arashi_early_drain": bool(can_drain_slot),
+            "uses_fwd_stat_kg": use_item_fwd_kg,
         })
 
     if not cands:
@@ -3520,3 +3546,680 @@ def plan_final_match_shop_clearance(
         "gift_triggered": best_gifts,
         "items": all_items,
     }
+
+
+def collect_weekday_shelf_potion_buffer(
+    state: dict,
+    strategy: Optional[dict] = None,
+) -> tuple[list[tuple[int, float]], int]:
+    """
+    扫描平日商店货架上可随时兑现、且扣完金币机会成本与岚山补货槽损后仍具高性价比的稳定补体药缓冲：
+    - 仅在平日训练（round_type==1、非周六加训）、非刷店最后日（rem_shop >= 2）、非决赛收官训生效；
+    - 仅纳入 0 金免费稳药（白神特制饮料 / 名雪折 0 金稳药 / 剩余 >=2 回合的买单期 0 金药）与雪原大额折后极廉价稳药 (<=15 金且不破底仓)；
+    - 严扣金币机会成本与 1041 岚山占槽成本（按直接吞槽与清满槽再喝的较小真实槽损折算），高 ΔPPA 占槽药绝不虚压体力估值；
+    - 返回 `(shelf_potions, effective_rem_rounds)`，其中每项为 `(total_ps, unit_cost_ev_per_ps)`。
+    """
+    if int(state.get("round_type", 1) or 1) != 1 or bool(state.get("weekend_train")):
+        return [], 1
+    store_items = state.get("store_items") or []
+    if not store_items:
+        return [], 1
+    rem_shop = get_days_until_shop_refresh(state)
+    if rem_shop < 2:
+        return [], 1
+    exp_r = infer_exp_round(state)
+    is_bliz = is_blizzard_chapter(state)
+    if is_bliz:
+        if blizzard_is_final_train(state, exp_r, int(state.get("round", 1) or 1)):
+            return [], 1
+        if int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 40:
+            return [], 1
+    if exp_r >= 45:
+        return [], 1
+
+    gold = int(state.get("gold", 0) or 0)
+    gold_reserve, _ = get_weekday_gold_reserve(state, strategy=strategy)
+    spendable_gold = max(0, gold - int(gold_reserve or 0))
+    active_states = state.get("active_states") or set()
+    state_rounds = state.get("state_rounds") or {}
+    has_free_spree = 377 in active_states
+    free_spree_rem = max(1, int(state_rounds.get(377, 1) or 1)) if has_free_spree else rem_shop
+
+    arashi_prof = get_arashiyama_restock_profile(state)
+    arashi_active = bool(arashi_prof.get("active") and int(arashi_prof.get("rem_total", 0)) > 0)
+    arashi_dppa = None
+
+    entries: list[tuple[int, float]] = []
+    total_ps_w = 0
+    weighted_rem = 0
+    for it in store_items:
+        if not isinstance(it, dict) or not is_store_item_buyable(it):
+            continue
+        iid = int(it.get("id", 0) or 0)
+        price = int(it.get("price", 0) or 0)
+        num = max(0, int(it.get("num", 0) or 0))
+        if iid <= 0 or num <= 0:
+            continue
+        if price > 0 and not (is_bliz and price <= 15 and spendable_gold >= price):
+            continue
+        meta = get_stamina_potion_meta(iid, price, state=state)
+        if not meta or meta.get("cat") != "stamina":
+            continue
+        if bool(meta.get("is_gamble", False)) or float(meta.get("stat_delta", 0) or 0) < 0.0:
+            continue
+        if price > 0 and bool(meta.get("uses_store_ppa", False)):
+            continue
+        eff_ps, _ = get_store_potion_effective_ps(meta, state)
+        if eff_ps <= 0:
+            continue
+        is_shira_free = bool(meta.get("is_shirakami_free", False))
+        orig_p = int(it.get("orig_price", meta.get("orig_price", 0)) or 0)
+        item_rem = (
+            min(rem_shop, free_spree_rem)
+            if (price == 0 and has_free_spree and not is_shira_free and orig_p > 0)
+            else rem_shop
+        )
+        if item_rem < 2:
+            continue
+
+        cnt = min(num, 4) if price == 0 else min(num, 2, spendable_gold // max(1, price))
+        if cnt <= 0:
+            continue
+        tot_ps = eff_ps * cnt
+
+        if price > 0:
+            gold_opp_1 = max(
+                0.0,
+                calc_keep_gold_ev(gold, state, strategy=strategy)
+                - calc_keep_gold_ev(
+                    gold_after_store_buy_with_hinata(gold, price, state, step_buys=1),
+                    state,
+                    strategy=strategy,
+                ),
+            )
+            stat_ev_1 = float(estimate_potion_stat_ev(meta, state, strategy=strategy) or 0.0)
+            base_unit_cost = max(0.0, (gold_opp_1 - stat_ev_1) / float(eff_ps))
+        else:
+            base_unit_cost = 0.0
+
+        slot_unit_cost = 0.0
+        if arashi_active and can_item_consume_arashiyama_slot(it, state, profile=arashi_prof):
+            if arashi_dppa is None:
+                arashi_dppa = calc_blizzard_cycle_expected_dppa(state)
+            slot_opp_1 = float(
+                calc_arashiyama_slot_opp_cost(
+                    state,
+                    store_items,
+                    [{"id": iid, "qty": 1, "price": price}],
+                    strategy=strategy,
+                    expected_dppa=arashi_dppa,
+                )
+                or 0.0
+            )
+            if slot_opp_1 > 0.0:
+                slot_unit_cost = slot_opp_1 / float(eff_ps)
+                drain_res = eval_arashiyama_midweek_early_drain(
+                    state,
+                    store_items,
+                    price,
+                    strategy=strategy,
+                    expected_dppa=arashi_dppa,
+                    exclude_item_ids={iid},
+                )
+                if drain_res.get("feasible"):
+                    clear_cost = max(0.0, float(drain_res.get("early_clear_cost", 0.0) or 0.0))
+                    slot_unit_cost = min(slot_unit_cost, clear_cost / float(tot_ps))
+
+        unit_cost = round(base_unit_cost + slot_unit_cost, 4)
+        entries.append((tot_ps, unit_cost))
+        total_ps_w += tot_ps
+        weighted_rem += tot_ps * item_rem
+
+    if not entries or total_ps_w <= 0:
+        return [], 1
+    eff_rem = max(2, int(round(weighted_rem / float(total_ps_w))))
+    return entries, eff_rem
+
+
+def _collect_safe_potion_specs(
+    state: dict,
+    budget_gold: int,
+    strategy: Optional[dict] = None,
+    *,
+    include_arashi_slot: bool = False,
+    d_after: int = 0,
+) -> list[tuple[int, int, float, int]]:
+    """
+    预提取当前货架全部可买稳药规格 `(ps_gain, price, unit_pen, stock_num)`：
+    - 覆盖 31xxx 稳药 + 白神特制饮料（30043..30049 / 30063），排除 is_gamble=True；
+    - 当 `include_arashi_slot=True` 时，为占槽稳药单瓶叠加 1041 岚山槽位机会成本（与方案 B 清槽成本取较小值），
+      感知买单期 377 到期还原原价，并为 0 金不占槽的免费饮料叠加 6.0 EV 血库留存折抵，防止被视作零成本无限空气。
+    """
+    budget = max(0, int(budget_gold or 0))
+    store_items = state.get("store_items") or []
+    if not store_items:
+        return []
+    active_states = state.get("active_states") or set()
+    state_rounds = state.get("state_rounds") or {}
+    has_free_spree = 377 in active_states
+    free_spree_rem = max(1, int(state_rounds.get(377, 1) or 1)) if has_free_spree else 99
+    arashi_prof = get_arashiyama_restock_profile(state) if include_arashi_slot else None
+    arashi_active = bool(
+        include_arashi_slot
+        and arashi_prof
+        and arashi_prof.get("active")
+        and int(arashi_prof.get("rem_total", 0) or 0) > 0
+    )
+    dppa = calc_blizzard_cycle_expected_dppa(state) if arashi_active else None
+
+    specs: list[tuple[int, int, float, int]] = []
+    for it in store_items:
+        if not is_store_item_buyable(it):
+            continue
+        iid = int(it.get("id", 0) or 0)
+        raw_price = max(0, int(it.get("price", 0) or 0))
+        num = max(0, int(it.get("num", 1) or 0))
+        if num <= 0:
+            continue
+        meta = get_stamina_potion_meta(iid, raw_price, state)
+        if not meta or meta.get("cat") != "stamina" or meta.get("is_gamble", False):
+            continue
+        is_shira_free = bool(meta.get("is_shirakami_free", False))
+        orig_p = max(0, int(it.get("orig_price", meta.get("orig_price", 0)) or 0))
+        # 买单期 377 若在到达周末前即到期，周末买药需按原价付费，不可按 0 金假免费压平周末台阶
+        if (
+            include_arashi_slot
+            and raw_price == 0
+            and has_free_spree
+            and not is_shira_free
+            and orig_p > 0
+            and free_spree_rem <= max(0, int(d_after)) + 1
+        ):
+            price = orig_p
+        else:
+            price = raw_price
+        if price > budget:
+            continue
+        ps_gain, _ = get_store_potion_effective_ps(meta, state)
+        ps_gain = int(ps_gain or 0)
+        if ps_gain <= 0:
+            continue
+        stat_pen = max(0.0, -float(meta.get("stat_delta", 0) or 0))
+        slot_pen = 0.0
+        free_bank_pen = 0.0
+        if include_arashi_slot:
+            if arashi_active and can_item_consume_arashiyama_slot(it, state, profile=arashi_prof):
+                slot_pen = float(
+                    calc_arashiyama_slot_opp_cost(
+                        state,
+                        store_items,
+                        [{"id": iid, "qty": 1, "price": price}],
+                        strategy=strategy,
+                        expected_dppa=dppa,
+                    )
+                    or 0.0
+                )
+                if slot_pen > 0.0:
+                    drain_res = eval_arashiyama_midweek_early_drain(
+                        state,
+                        store_items,
+                        price,
+                        strategy=strategy,
+                        expected_dppa=dppa,
+                        exclude_item_ids={iid},
+                    )
+                    if drain_res.get("feasible"):
+                        clear_cost = max(0.0, float(drain_res.get("early_clear_cost", 0.0) or 0.0))
+                        slot_pen = min(slot_pen, clear_cost / float(max(1, num)))
+            if price == 0 and slot_pen <= 0.0:
+                free_bank_pen = 6.0
+        specs.append((ps_gain, price, stat_pen + slot_pen + free_bank_pen, num))
+    return specs
+
+
+def _solve_safe_potion_knapsack(
+    specs: list[tuple[int, int, float, int]],
+    need_ps: int,
+    budget: int,
+    g_now: float,
+    keep_now: float,
+    state: dict,
+    strategy: Optional[dict] = None,
+    *,
+    min_opp: float = 6.0,
+) -> Optional[float]:
+    if need_ps <= 0:
+        return 0.0
+    if not specs:
+        return None
+    units: list[tuple[int, int, float]] = []
+    for ps_gain, price, unit_pen, num in specs:
+        if price > budget:
+            continue
+        take_cap = min(num, (need_ps + ps_gain - 1) // ps_gain)
+        for _ in range(take_cap):
+            units.append((ps_gain, price, unit_pen))
+    if not units:
+        return None
+
+    dp: dict[tuple[int, int], float] = {(0, 0): 0.0}
+    best_reach: dict[int, float] = {}
+    for ps_gain, price, unit_pen in units:
+        nxt = dict(dp)
+        for (g_acc, s_acc), p_acc in dp.items():
+            ns = s_acc + price
+            if ns > budget:
+                continue
+            ng = min(need_ps, g_acc + ps_gain)
+            np = p_acc + unit_pen
+            if ng >= need_ps:
+                prev_r = best_reach.get(ns)
+                if prev_r is None or np < prev_r:
+                    best_reach[ns] = np
+            key = (ng, ns)
+            prev = nxt.get(key)
+            if prev is None or np < prev:
+                nxt[key] = np
+        dp = nxt
+    if not best_reach:
+        return None
+
+    best_opp: Optional[float] = None
+    for spent, pen in best_reach.items():
+        if spent > 0:
+            gold_opp = max(
+                min_opp,
+                keep_now - calc_keep_gold_ev(max(0.0, g_now - spent), state, strategy=strategy),
+            )
+        else:
+            gold_opp = 0.0
+        tot = gold_opp + pen
+        if best_opp is None or tot < best_opp:
+            best_opp = tot
+    return best_opp
+
+
+def calc_safe_potion_reach_min_opp(
+    state: dict,
+    base_ps: int,
+    target_ps: int,
+    budget_gold: int,
+    strategy: Optional[dict] = None,
+    *,
+    min_opp: float = 6.0,
+    include_arashi_slot: bool = False,
+) -> Optional[float]:
+    """
+    雪原专属真实抬线药极小背包校验（公开底座）：
+    - 覆盖 31xxx 稳药 + 白神特制饮料（30043..30049 / 30063），排除 is_gamble=True；
+    - 计入雪原 eff66 实际单瓶回体量（get_store_potion_effective_ps）与库存 num 约束；
+    - 0 金白神药在 budget_gold=0 时照常放行；付费药严格受 budget_gold 约束；
+    - `include_arashi_slot=True` 时，额外计入 1041 岚山槽位机会成本与 0 金非占槽饮料 6.0 EV 血库留存折抵；
+    - 可达时返回最小真实总成本（金币机会成本 + 苦味扣属性 + 槽损/留存折抵），不可达返 None。
+    """
+    need_ps = int(target_ps) - int(base_ps)
+    if need_ps <= 0:
+        return 0.0
+    budget = max(0, int(budget_gold or 0))
+    specs = _collect_safe_potion_specs(
+        state,
+        budget,
+        strategy=strategy,
+        include_arashi_slot=include_arashi_slot,
+    )
+    if not specs:
+        return None
+    g_now = float(state.get("gold", 0) or 0)
+    keep_now = calc_keep_gold_ev(g_now, state, strategy=strategy)
+    return _solve_safe_potion_knapsack(
+        specs,
+        need_ps,
+        budget,
+        g_now,
+        keep_now,
+        state,
+        strategy=strategy,
+        min_opp=min_opp,
+    )
+
+
+def calc_blizzard_heavy_work_weekend_step_profile(
+    state: dict,
+    strategy: Optional[dict] = None,
+    *,
+    shelf_potions: Optional[list[tuple[int, float]]] = None,
+) -> dict:
+    """
+    雪原商店流平时体力 → 周末 30/40/95 重打工台阶统一势能画像（供 training/weekday_shop/events 单向复用）：
+    - 严格门禁：仅雪原剧本 (ch6/ch7) + store_flow + 常规平日 (ch6: R1~40 / ch7: R1~33 且 day_in_wk <= 4) 生效；
+      老剧本 ch5、训练/扭蛋/小游戏流、决赛周与周末恒返 {"active": False} 严保零漂移；
+    - 实时重打工 vs 轻打工净差 (G1, G2) 严格同源 weekend_candidates（去急招 2× 污染、含保底小费+暴击差+升级递延-25体周末成本）；
+    - 三大物理门槛 30(鹿道) / 40(周六单重) / 95(周六+周日双重=25+25+45) 自动适配 600007 持续回体与百目鬼阵容；
+    - 用含 1041 岚山槽损的稳药背包上包络封顶（W2 R8/R9 即将刷店自动隔离），数学保证 sat_phi(p) 全域单调不减。
+    """
+    if not isinstance(state, dict) or not is_blizzard_chapter(state):
+        return {"active": False}
+    if int(state.get("round_type", 1) or 1) != 1 or bool(state.get("weekend_train")):
+        return {"active": False}
+    arch_key, _, _ = fast_strategy_archetype(strategy)
+    if arch_key != "store":
+        return {"active": False}
+    exp_r = infer_exp_round(state)
+    bliz_cid = int(state.get("chapter_cfg_id", 7) or 7)
+    max_wd_r = 40 if bliz_cid == 6 else 33
+    if exp_r < 1 or exp_r > max_wd_r:
+        return {"active": False}
+    day_in_wk = (exp_r - 1) % 7
+    if day_in_wk > 4:
+        return {"active": False}
+
+    cap = get_ps_max(state)
+    week_no = (exp_r - 1) // 7 + 1
+    d_after = 4 - day_in_wk
+    fri_r = (week_no - 1) * 7 + 5
+    camp_fri = blizzard_camp_lv3_fri_heal(state, exp_r=fri_r)
+
+    wsal = state.get("work_base_salaries") or {}
+    _wh_raw = wsal.get(105) if 105 in wsal else wsal.get("105")
+    _wl_raw = wsal.get(104) if 104 in wsal else wsal.get("104")
+    wh_ent = (
+        _wh_raw
+        if isinstance(_wh_raw, dict)
+        else ({"base_gold": int(_wh_raw)} if isinstance(_wh_raw, (int, float)) else {})
+    )
+    wl_ent = (
+        _wl_raw
+        if isinstance(_wl_raw, dict)
+        else ({"base_gold": int(_wl_raw)} if isinstance(_wl_raw, (int, float)) else {})
+    )
+
+    wh_tips = int(wh_ent.get("tips_gold", 30) or 30)
+    raw_wh_bg = wh_ent.get("base_gold")
+    if raw_wh_bg is not None:
+        raw_wh_i = max(0, int(raw_wh_bg))
+        wh_base = (raw_wh_i // 2) if raw_wh_i >= 220 else raw_wh_i
+    elif wh_ent.get("total_gold") is not None:
+        raw_wh_i = max(0, int(wh_ent["total_gold"]) - wh_tips)
+        wh_base = (raw_wh_i // 2) if raw_wh_i >= 220 else raw_wh_i
+    else:
+        wh_base = 130
+
+    wl_tips = int(wl_ent.get("tips_gold", 20) or 20)
+    raw_wl_bg = wl_ent.get("base_gold")
+    if raw_wl_bg is not None:
+        raw_wl_i = max(0, int(raw_wl_bg))
+        wl_base = (raw_wl_i // 2) if raw_wl_i >= 150 else raw_wl_i
+    elif wl_ent.get("total_gold") is not None:
+        raw_wl_i = max(0, int(wl_ent["total_gold"]) - wl_tips)
+        wl_base = (raw_wl_i // 2) if raw_wl_i >= 150 else raw_wl_i
+    else:
+        wl_base = 80
+
+    wh_g = float(wh_base + wh_tips)
+    wl_g = float(wl_base + wl_tips)
+
+    if wh_ent.get("work_cnt") is not None:
+        wcnt = max(0, int(wh_ent["work_cnt"]))
+    elif wh_ent.get("work_level") is not None:
+        _wlvl = int(wh_ent["work_level"])
+        wcnt = 5 if _wlvl >= 3 else (3 if _wlvl == 2 else 0)
+    elif state.get("blizzard_heavy_work_cnt") is not None or state.get("work_heavy_cnt") is not None:
+        wcnt = max(0, int(state.get("blizzard_heavy_work_cnt", state.get("work_heavy_cnt", 0)) or 0))
+    else:
+        if wh_tips >= 50 or wh_base >= 180:
+            wcnt = 5
+        elif wh_tips >= 40 or wh_base >= 155:
+            wcnt = 3
+        else:
+            wcnt = 0
+
+    rem_wk_slots_sat = 1 + max(0, 6 - week_no) * 2 + (1 if (bliz_cid == 6 and week_no <= 6) else 0)
+    g_now = float(state.get("gold", 0) or 0)
+    unit_g = max(
+        0.0,
+        (
+            calc_keep_gold_ev(280.0, state, strategy=strategy)
+            - calc_keep_gold_ev(120.0, state, strategy=strategy)
+        )
+        / 160.0,
+    )
+    tip_unit = min(1.10, unit_g)
+    upg_unit = max(0.45, min(0.85, unit_g))
+    tip_diff = max(0.0, (wh_tips * (0.50 if wh_tips >= 40 else 0.35) - wl_tips * 0.35) * tip_unit)
+    c_ps = max(
+        0.0,
+        -calc_stamina_potential_delta(
+            min(cap, 80),
+            min(cap, 55),
+            state,
+            is_weekend=True,
+            strategy=strategy,
+        ),
+    )
+
+    cash_diff_1 = max(
+        0.0,
+        calc_keep_gold_ev(g_now + wh_g, state, strategy=strategy)
+        - calc_keep_gold_ev(g_now + wl_g, state, strategy=strategy),
+    )
+    upg_1 = calc_blizzard_heavy_work_upgrade_ev(wcnt, rem_wk_slots_sat, upg_unit, arch_key="store")
+    g1 = max(0.0, cash_diff_1 + tip_diff + upg_1 - c_ps)
+
+    g_sat_end = g_now + wh_g
+    cash_diff_2 = max(
+        0.0,
+        calc_keep_gold_ev(g_sat_end + wh_g, state, strategy=strategy)
+        - calc_keep_gold_ev(g_sat_end + wl_g, state, strategy=strategy),
+    )
+    upg_2 = calc_blizzard_heavy_work_upgrade_ev(
+        wcnt + 1,
+        max(0, rem_wk_slots_sat - 1),
+        upg_unit,
+        arch_key="store",
+    )
+    g2 = max(0.0, cash_diff_2 + tip_diff + upg_2 - c_ps)
+
+    # 600007 等每晚持续回体：覆及周五晚(d_after+1)折抵周六起点，覆及周六晚(d_after+2)再折抵周日起点
+    daily_regen, rem_regen = get_active_nightly_ps_regen(state)
+    sat_regen = daily_regen if (daily_regen > 0 and rem_regen >= d_after + 1) else 0
+    sun_regen = daily_regen if (daily_regen > 0 and rem_regen >= d_after + 2) else 0
+    t_deer = max(0, 30 - sat_regen)
+    t_sat = max(t_deer, max(0, 40 - sat_regen))
+    t_dual = max(t_sat, max(0, 95 - sat_regen - sun_regen))
+
+    has_dm = has_doumeki_in_lineup(state)
+    v_deer = 0.25 * g1
+    v_sat = (0.65 if has_dm else 0.90) * g1
+    v_dual = v_sat + (0.65 if has_dm else 0.78) * g2
+
+    def _raw_phi(p_val: int) -> float:
+        if p_val >= t_dual:
+            return v_dual
+        if p_val >= t_sat:
+            return v_sat
+        if p_val >= t_deer:
+            return v_deer
+        return 0.0
+
+    # W2 周一/周二 (R8/R9) 在 R10 刷店，当前 W1 旧货架不延续至 W2 周末
+    shelf_persists = exp_r not in (8, 9)
+    budget_g = max(0, int(g_now))
+    pot_specs = (
+        _collect_safe_potion_specs(
+            state,
+            budget_g,
+            strategy=strategy,
+            include_arashi_slot=True,
+            d_after=d_after,
+        )
+        if shelf_persists
+        else []
+    )
+    keep_now = calc_keep_gold_ev(g_now, state, strategy=strategy) if pot_specs else 0.0
+    thresholds = (t_deer, t_sat, t_dual)
+    phi_cache: dict[int, float] = {}
+
+    def sat_phi(p_in: int) -> float:
+        p_clamped = max(0, min(cap, int(p_in)))
+        cached = phi_cache.get(p_clamped)
+        if cached is not None:
+            return cached
+        best_v = _raw_phi(p_clamped)
+        if pot_specs:
+            for tgt in thresholds:
+                if tgt <= p_clamped:
+                    continue
+                tgt_raw = _raw_phi(tgt)
+                if tgt_raw <= best_v + 1e-9:
+                    continue
+                c_pot = _solve_safe_potion_knapsack(
+                    pot_specs,
+                    tgt - p_clamped,
+                    budget_g,
+                    g_now,
+                    keep_now,
+                    state,
+                    strategy=strategy,
+                    min_opp=6.0,
+                )
+                if c_pot is not None:
+                    cand_v = tgt_raw - c_pot
+                    if cand_v > best_v:
+                        best_v = cand_v
+        phi_cache[p_clamped] = best_v
+        return best_v
+
+    phi_max = sat_phi(cap)
+    phi_gap = max(0.0, phi_max - sat_phi(20))
+    if not shelf_persists:
+        wd_shelf_potions: list[tuple[int, float]] = []
+    else:
+        if shelf_potions is not None:
+            wd_shelf_potions = list(shelf_potions)
+        else:
+            wd_shelf_potions, _ = collect_weekday_shelf_potion_buffer(state, strategy=strategy)
+        # 补齐货架上 price > 15 但真实单价（金币机会成本 + 岚山槽损/扣属性）仍低于平日边际斜率的高性价比稳药
+        # （如 20 金 +40 体精力饮料+），平滑衔接周四→周五药水封顶，同时确保常规 30/70 金药与高槽损占槽药零漂移
+        for ps_gain_s, price_s, unit_pen_s, num_s in pot_specs:
+            if price_s <= 15 or ps_gain_s <= 0 or num_s <= 0:
+                continue
+            max_cnt_s = min(num_s, budget_g // max(1, price_s))
+            if max_cnt_s <= 0:
+                continue
+            gold_opp_s = max(
+                0.0,
+                keep_now
+                - calc_keep_gold_ev(
+                    gold_after_store_buy_with_hinata(int(g_now), price_s, state, step_buys=1),
+                    state,
+                    strategy=strategy,
+                ),
+            )
+            u_cost_s = round(max(0.0, (gold_opp_s + unit_pen_s) / float(ps_gain_s)), 4)
+            wd_shelf_potions.append((ps_gain_s * max_cnt_s, u_cost_s))
+
+    return {
+        "active": True,
+        "exp_r": exp_r,
+        "day_in_wk": day_in_wk,
+        "d_after": d_after,
+        "cap": cap,
+        "camp_fri": camp_fri,
+        "shelf_persists": shelf_persists,
+        "g1": round(g1, 2),
+        "g2": round(g2, 2),
+        "t_deer": t_deer,
+        "t_sat": t_sat,
+        "t_dual": t_dual,
+        "v_deer": round(v_deer, 2),
+        "v_sat": round(v_sat, 2),
+        "v_dual": round(v_dual, 2),
+        "raw_phi_gap": v_dual,
+        "wd_shelf_potions": wd_shelf_potions,
+        "phi_max": phi_max,
+        "phi_gap": phi_gap,
+        "sat_phi": sat_phi,
+    }
+
+
+def calc_blizzard_weekday_work_ps_potential_delta(
+    p_from: int,
+    p_to: int,
+    state: dict,
+    *,
+    strategy: Optional[dict] = None,
+    profile: Optional[dict] = None,
+    is_story: bool = False,
+) -> float:
+    """
+    雪原商店流平时体力变化 (p_from -> p_to) 对周末重打工 30/40/95 势能的边际贡献：
+    - 周五训后 (d_eff == 0)：精确周六台阶差 sat_phi(min(cap, p_to + camp_fri)) - sat_phi(min(cap, p_from + camp_fri))；
+      （注意：周五训练/休息在 training.py 中直接用统一缺口 sat_phi - phi_max <= 0，严禁双算）
+    - 周一~周四 (d_eff >= 1，含训前剧情 d_eff = d_after + 1)：平滑凹积分，设满体静默上限 target_hi <= cap - 22
+      （130 上限时 <=108 体）杜绝 R1/R24 满体误翻 6 号意识；并与平日货架稳药血库同源做严格凹上包络，
+      确保常规高价药与高槽损占槽药 (unit_cost >= base_rate) 严格零漂移，同时免费/低价稳药平滑衔接周四→周五；
+    - 周一~周四若已生效多日神之庇佑 (state_id=205, round_num>=2)，明日全训锁 0% 失败，严禁在无敌期内虚抬提前休息反超 0% 失败彩圈。
+    """
+    prof = (
+        profile
+        if isinstance(profile, dict)
+        else calc_blizzard_heavy_work_weekend_step_profile(state, strategy=strategy)
+    )
+    if not prof or not prof.get("active"):
+        return 0.0
+    cap = int(prof.get("cap", get_ps_max(state)) or 130)
+    p0 = max(0, min(cap, int(p_from)))
+    p1 = max(0, min(cap, int(p_to)))
+    if p0 == p1:
+        return 0.0
+
+    d_after = int(prof.get("d_after", 0) or 0)
+    d_eff = (d_after + 1) if is_story else d_after
+    camp_fri = int(prof.get("camp_fri", 0) or 0)
+    if d_eff <= 0:
+        phi_gap = float(prof.get("phi_gap", 0.0) or 0.0)
+        if phi_gap <= 1.0:
+            return 0.0
+        sat_phi = prof["sat_phi"]
+        return round(
+            float(sat_phi(min(cap, p1 + camp_fri))) - float(sat_phi(min(cap, p0 + camp_fri))),
+            2,
+        )
+
+    # 周一~周四已挂多日神之庇佑 (state_id=205, rem>=2)：明日全训锁 0% 失败，提前休息/屯体不如无敌期内照常训并留到周五休
+    if (
+        d_after >= 1
+        and (205 in (state.get("active_states") or ()))
+        and int((state.get("state_rounds") or {}).get(205, 0) or 0) >= 2
+    ):
+        return 0.0
+
+    raw_phi_gap = float(prof.get("raw_phi_gap", prof.get("v_dual", 0.0)) or 0.0)
+    if raw_phi_gap <= 1.0:
+        return 0.0
+
+    decay_tbl = {1: 0.45, 2: 0.36, 3: 0.30, 4: 0.25, 5: 0.22}
+    decay = decay_tbl.get(d_eff, 0.22)
+    base_rate = min(0.65, (raw_phi_gap / 95.0) * decay)
+    t_dual = int(prof.get("t_dual", 95) or 95)
+    target_hi = min(max(0, cap - 22), max(55, t_dual - camp_fri + d_eff * 12))
+
+    raw_pots = prof.get("wd_shelf_potions") or []
+    cheap_pots = sorted(
+        [(int(ps_v), float(u_c)) for ps_v, u_c in raw_pots if int(ps_v) > 0 and float(u_c) < base_rate],
+        key=lambda x: x[1],
+    )
+
+    def _integral(x: int) -> float:
+        val = float(min(x, target_hi)) * base_rate
+        if cheap_pots:
+            room = max(0, target_hi - x)
+            for pot_ps, u_cost in cheap_pots:
+                if room <= 0:
+                    break
+                used = min(room, pot_ps)
+                val += float(used) * (base_rate - u_cost)
+                room -= used
+        return val
+
+    return round(_integral(p1) - _integral(p0), 2)

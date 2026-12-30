@@ -64,6 +64,10 @@ from .shop_core import (
     is_shirakami_special_store_item,
     is_store_item_arashiyama_restockable,
 )
+from .shop_advice import (
+    calc_blizzard_heavy_work_weekend_step_profile,
+    calc_blizzard_weekday_work_ps_potential_delta,
+)
 
 
 def classify_shared_story_event(ev_id: str, ev_name: str, state: dict = None) -> Optional[str]:
@@ -1253,6 +1257,11 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         if (int(state.get("round_type", 1) or 1) == 1 and is_blizzard_chapter(ps_eval_state))
         else 0
     )
+    ev_work_prof = (
+        calc_blizzard_heavy_work_weekend_step_profile(ps_eval_state, strategy=strategy)
+        if (int(state.get("round_type", 1) or 1) == 1 and is_blizzard_chapter(ps_eval_state))
+        else {"active": False}
+    )
 
     branches = infer_event_branches(str(ev_id), ev_name, event_db, state=state)
     scored_options = []
@@ -1294,7 +1303,19 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             )
             # 龙宫寺攒钱心愿期：未溢出的回体享有续航溢价，优先选 +10 精力保住周末打工位
             gold_task_ps_bonus = (eff_ps * 0.95) if (gold_task_active and eff_ps > 0) else 0.0
-            ev_score += ps_delta_ev + gold_task_ps_bonus
+            ev_work_ps_bonus = (
+                calc_blizzard_weekday_work_ps_potential_delta(
+                    ps,
+                    ps + eff_ps,
+                    ps_eval_state,
+                    strategy=strategy,
+                    profile=ev_work_prof,
+                    is_story=True,
+                )
+                if (ev_work_prof.get("active") and eff_ps > 0)
+                else 0.0
+            )
+            ev_score += ps_delta_ev + gold_task_ps_bonus + ev_work_ps_bonus
             bank_tag = (
                 f"(店免+{store_free_bank_ps})"
                 if (store_free_bank_ps > 0 and (raw_ps_delta_ev - ps_delta_ev) >= 2.0)
@@ -1321,7 +1342,19 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 free_bank_rem=store_free_bank_rem,
                 fri_camp_heal=story_fri_camp_heal,
             )
-            ev_score += ps_delta_ev
+            ev_work_ps_loss = (
+                calc_blizzard_weekday_work_ps_potential_delta(
+                    ps,
+                    max(0, ps + b_ps),
+                    ps_eval_state,
+                    strategy=strategy,
+                    profile=ev_work_prof,
+                    is_story=True,
+                )
+                if ev_work_prof.get("active")
+                else 0.0
+            )
+            ev_score += ps_delta_ev + ev_work_ps_loss
             eff_parts.append(f"⚡精力{b_ps}(➔{max(0, ps + b_ps)})")
 
         if b_max_ps != 0:
@@ -1431,6 +1464,15 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 free_bank_rem=store_free_bank_rem,
                 fri_camp_heal=story_fri_camp_heal,
             )
+            if ev_work_prof.get("active"):
+                fail_ps_ev += calc_blizzard_weekday_work_ps_potential_delta(
+                    ps,
+                    max(0, ps + fail_ps),
+                    ps_eval_state,
+                    strategy=strategy,
+                    profile=ev_work_prof,
+                    is_story=True,
+                )
             eff_ps_after_fail = ps + fail_ps + store_free_bank_ps
             low_ps_risk_unit = 8.0 if (eff_ps_after_fail < 55) else (3.0 if (ps + store_free_bank_ps) < 70 else 0.0)
             ev_score += fail_prob * (fail_ps_ev - low_ps_risk_unit)

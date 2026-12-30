@@ -25,6 +25,7 @@ if _SRC_DIR not in sys.path:
 
 import storage_io  # noqa: E402
 import profile_store  # noqa: E402
+import crowd_dict  # noqa: E402
 import re  # noqa: E402
 import coach_catalogs  # noqa: E402
 from coach_catalogs import (  # noqa: E402
@@ -638,6 +639,7 @@ def process_role_identity_line(
 register_hud_badge_callbacks(
     stat_names=STAT_NAMES,
     store_item_catalog=STORE_ITEM_CATALOG,
+    get_overlay_store_items_fn=crowd_dict.get_overlay_store_items_map,
     compute_active_hud_view_mode_fn=compute_active_hud_view_mode,
     extract_weekday_shop_badge_fn=extract_weekday_shop_badge,
     extract_weekday_shop_items_fn=extract_weekday_shop_items,

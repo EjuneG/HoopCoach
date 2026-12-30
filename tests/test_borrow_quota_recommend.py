@@ -352,11 +352,33 @@ class TestBorrowQuotaRecommend(unittest.TestCase):
             self.assertEqual(prog["note_borrow"]["guild"]["done"], 1)
 
     def test_sync_log_borrow_note_uses_source_type_before_is_friend(self) -> None:
-        """实机反例回归：source_type=1 且 is_friend=false（推荐位路人）绝不能误归到协会桶。"""
+        """实机反例回归（#62）：source_type=1 且 is_friend=false（推荐位路人）既不能误归协会桶，也不能写入持久好友池；真好友与协会卡各自归桶，且旧池路人污染可自动洗白。"""
         with tempfile.TemporaryDirectory() as td:
             log_dir = os.path.join(td, "Logs")
             os.makedirs(log_dir)
             pool_file = os.path.join(td, "note_pool.json")
+            # 预先模拟旧版本已将 990001（无 visual_seen_at 的纯日志路人）误写入好友池
+            with open(pool_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "owned_actors": [],
+                        "own_notes": {},
+                        "borrowed_notes": {
+                            "990001": {
+                                "note_id": 990001,
+                                "actor_id": 1002,
+                                "actor_name": "老路人",
+                                "rank": 7,
+                                "score": 9100,
+                                "borrow_sources": ["friend"],
+                                "precision_layer": "log_gt",
+                            }
+                        },
+                        "scanned_logs": {},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
             log_path = os.path.join(log_dir, "12_29___22_48_41___log.txt")
             log_txt = """\
 [12-29 22:50:00] [EDU_MODEL] 更新育成数据
@@ -404,7 +426,42 @@ borrow_note_info = {
   },
   source_type = 2
 }
+borrow_note_info = {
+  abbr_info = {
+    eid = 88803,
+    nick_name = "正牌好友"
+  },
+  eid = 88803,
+  is_friend = true,
+  note_data = {
+    note_data = {
+      entry = {
+      },
+      entry_num = 6,
+      initactor_id = 1004,
+      is_locked = false,
+      mark_type = 0,
+      note_id = 990003,
+      note_rank = 7,
+      note_score = 8900
+    }
+  },
+  source_type = 1
+}
 edu_note_list = {
+  [1] = {
+    note_data = {
+      entry = {
+      },
+      entry_num = 6,
+      initactor_id = 1002,
+      is_locked = false,
+      mark_type = 0,
+      note_id = 990001,
+      note_rank = 7,
+      note_score = 9100
+    }
+  }
 }
 """
             with open(log_path, "w", encoding="utf-8") as f:
@@ -427,8 +484,40 @@ edu_note_list = {
                 na._get_note_pool_file = old_resolve
 
             bor = pool["borrowed_notes"]
-            self.assertEqual(bor["990001"]["borrow_sources"], ["friend"])
+            self.assertNotIn("990001", bor, "推荐位路人不得进入持久借用池，且旧池无视觉核验污染应洗白")
+            self.assertNotIn("990001", pool["own_notes"], "推荐位路人不得被误归为玩家自备笔记")
             self.assertEqual(bor["990002"]["borrow_sources"], ["guild"])
+            self.assertEqual(bor["990003"]["borrow_sources"], ["friend"])
+
+    def test_hud_badge_prefix_distinguishes_friend_guild_both_in_all_modes(self) -> None:
+        """回归 #62：无论 both/all 还是单桶模式，HUD 均清晰区分 友借 / 协借 / 友协借 / 借，避免跑错页签找不到卡。"""
+        base_pool = self._build_sample_pool()
+        cases = [
+            ("bor_friend_top", "友借 "),
+            ("bor_guild_1", "协借 "),
+            ("bor_both_2", "友协借 "),
+            ("bor_legacy", "借 "),
+        ]
+        for nid, expected_prefix in cases:
+            sub_pool = {
+                "owned_actors": base_pool["owned_actors"],
+                "own_notes": base_pool["own_notes"],
+                "borrowed_notes": {nid: base_pool["borrowed_notes"][nid]},
+                "min_kept_rank": 5,
+            }
+            adv = na.recommend_notes_for_character(
+                self.core_id,
+                self.chars,
+                self.rules,
+                self.rel_scores,
+                sub_pool,
+                borrow_quota={"friend_remaining": 3, "guild_remaining": 3},
+                borrow_scope="auto",
+            )
+            markup = na.format_character_note_advice_hud_markup(adv)
+            badge = adv["pregame_card"]["rows"][0]["badge_text"]
+            self.assertTrue(badge.startswith(expected_prefix), f"{nid}: got {badge!r}, expected prefix {expected_prefix!r}")
+            self.assertIn(expected_prefix, markup)
 
     def test_dashboard_planner_api_borrow_scope_auto_and_manual(self) -> None:
         pool = self._build_sample_pool()

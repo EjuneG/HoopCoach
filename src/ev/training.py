@@ -64,6 +64,10 @@ from .shop_core import (
 )
 from .shop_advice import (
     calc_arashiyama_slot_opp_cost,
+    calc_blizzard_heavy_work_weekend_step_profile,
+    calc_blizzard_weekday_work_ps_potential_delta,
+    calc_safe_potion_reach_min_opp,
+    collect_weekday_shelf_potion_buffer,
     eval_arashiyama_midweek_early_drain,
 )
 from .blizzard import (
@@ -77,129 +81,7 @@ def _collect_weekday_shelf_potion_buffer(
     state: dict,
     strategy: Optional[dict] = None,
 ) -> tuple[list[tuple[int, float]], int]:
-    """
-    扫描平日商店货架上可随时兑现、且扣完金币机会成本与岚山补货槽损后仍具高性价比的稳定补体药缓冲：
-    - 仅在平日训练（round_type==1、非周六加训）、非刷店最后日（rem_shop >= 2）、非决赛收官训生效；
-    - 仅纳入 0 金免费稳药（白神特制饮料 / 名雪折 0 金稳药 / 剩余 >=2 回合的买单期 0 金药）与雪原大额折后极廉价稳药 (<=15 金且不破底仓)；
-    - 严扣金币机会成本与 1041 岚山占槽成本（按直接吞槽与清满槽再喝的较小真实槽损折算），高 ΔPPA 占槽药绝不虚压体力估值；
-    - 返回 `(shelf_potions, effective_rem_rounds)`，其中每项为 `(total_ps, unit_cost_ev_per_ps)`。
-    """
-    if int(state.get("round_type", 1) or 1) != 1 or bool(state.get("weekend_train")):
-        return [], 1
-    store_items = state.get("store_items") or []
-    if not store_items:
-        return [], 1
-    rem_shop = get_days_until_shop_refresh(state)
-    if rem_shop < 2:
-        return [], 1
-    exp_r = infer_exp_round(state)
-    is_bliz = is_blizzard_chapter(state)
-    if is_bliz:
-        if blizzard_is_final_train(state, exp_r, int(state.get("round", 1) or 1)):
-            return [], 1
-        if int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 40:
-            return [], 1
-    if exp_r >= 45:
-        return [], 1
-
-    gold = int(state.get("gold", 0) or 0)
-    gold_reserve, _ = get_weekday_gold_reserve(state, strategy=strategy)
-    spendable_gold = max(0, gold - int(gold_reserve or 0))
-    active_states = state.get("active_states") or set()
-    state_rounds = state.get("state_rounds") or {}
-    has_free_spree = 377 in active_states
-    free_spree_rem = max(1, int(state_rounds.get(377, 1) or 1)) if has_free_spree else rem_shop
-
-    arashi_prof = get_arashiyama_restock_profile(state)
-    arashi_active = bool(arashi_prof.get("active") and int(arashi_prof.get("rem_total", 0)) > 0)
-    arashi_dppa = None
-
-    entries: list[tuple[int, float]] = []
-    total_ps_w = 0
-    weighted_rem = 0
-    for it in store_items:
-        if not isinstance(it, dict) or not is_store_item_buyable(it):
-            continue
-        iid = int(it.get("id", 0) or 0)
-        price = int(it.get("price", 0) or 0)
-        num = max(0, int(it.get("num", 0) or 0))
-        if iid <= 0 or num <= 0:
-            continue
-        if price > 0 and not (is_bliz and price <= 15 and spendable_gold >= price):
-            continue
-        meta = get_stamina_potion_meta(iid, price, state=state)
-        if not meta or meta.get("cat") != "stamina":
-            continue
-        if bool(meta.get("is_gamble", False)) or float(meta.get("stat_delta", 0) or 0) < 0.0:
-            continue
-        if price > 0 and bool(meta.get("uses_store_ppa", False)):
-            continue
-        eff_ps, _ = get_store_potion_effective_ps(meta, state)
-        if eff_ps <= 0:
-            continue
-        is_shira_free = bool(meta.get("is_shirakami_free", False))
-        orig_p = int(it.get("orig_price", meta.get("orig_price", 0)) or 0)
-        item_rem = min(rem_shop, free_spree_rem) if (price == 0 and has_free_spree and not is_shira_free and orig_p > 0) else rem_shop
-        if item_rem < 2:
-            continue
-
-        cnt = min(num, 4) if price == 0 else min(num, 2, spendable_gold // max(1, price))
-        if cnt <= 0:
-            continue
-        tot_ps = eff_ps * cnt
-
-        if price > 0:
-            gold_opp_1 = max(
-                0.0,
-                calc_keep_gold_ev(gold, state, strategy=strategy)
-                - calc_keep_gold_ev(
-                    gold_after_store_buy_with_hinata(gold, price, state, step_buys=1),
-                    state,
-                    strategy=strategy,
-                ),
-            )
-            stat_ev_1 = float(estimate_potion_stat_ev(meta, state, strategy=strategy) or 0.0)
-            base_unit_cost = max(0.0, (gold_opp_1 - stat_ev_1) / float(eff_ps))
-        else:
-            base_unit_cost = 0.0
-
-        slot_unit_cost = 0.0
-        if arashi_active and can_item_consume_arashiyama_slot(it, state, profile=arashi_prof):
-            if arashi_dppa is None:
-                arashi_dppa = calc_blizzard_cycle_expected_dppa(state)
-            slot_opp_1 = float(
-                calc_arashiyama_slot_opp_cost(
-                    state,
-                    store_items,
-                    [{"id": iid, "qty": 1, "price": price}],
-                    strategy=strategy,
-                    expected_dppa=arashi_dppa,
-                )
-                or 0.0
-            )
-            if slot_opp_1 > 0.0:
-                slot_unit_cost = slot_opp_1 / float(eff_ps)
-                drain_res = eval_arashiyama_midweek_early_drain(
-                    state,
-                    store_items,
-                    price,
-                    strategy=strategy,
-                    expected_dppa=arashi_dppa,
-                    exclude_item_ids={iid},
-                )
-                if drain_res.get("feasible"):
-                    clear_cost = max(0.0, float(drain_res.get("early_clear_cost", 0.0) or 0.0))
-                    slot_unit_cost = min(slot_unit_cost, clear_cost / float(tot_ps))
-
-        unit_cost = round(base_unit_cost + slot_unit_cost, 4)
-        entries.append((tot_ps, unit_cost))
-        total_ps_w += tot_ps
-        weighted_rem += tot_ps * item_rem
-
-    if not entries or total_ps_w <= 0:
-        return [], 1
-    eff_rem = max(2, int(round(weighted_rem / float(total_ps_w))))
-    return entries, eff_rem
+    return collect_weekday_shelf_potion_buffer(state, strategy=strategy)
 
 
 def _calc_safe_potion_reach_min_opp(
@@ -211,78 +93,15 @@ def _calc_safe_potion_reach_min_opp(
     *,
     min_opp: float = 6.0,
 ) -> Optional[float]:
-    """
-    雪原专属真实抬线药极小背包校验：
-    - 覆盖 31xxx 稳药 + 白神特制饮料（30043..30049 / 30063），排除 is_gamble=True；
-    - 计入雪原 eff66 实际单瓶回体量（get_store_potion_effective_ps）与库存 num 约束；
-    - 0 金白神药在 budget_gold=0 时照常放行；付费药严格受 budget_gold 约束；
-    - 可达时返回最小真实总成本（calc_keep_gold_ev 金币机会成本 + 苦味饮料扣属性罚分），不可达返 None。
-    """
-    need_ps = int(target_ps) - int(base_ps)
-    if need_ps <= 0:
-        return 0.0
-    budget = max(0, int(budget_gold or 0))
-    units: list[tuple[int, int, float]] = []
-    for it in (state.get("store_items") or []):
-        if not is_store_item_buyable(it):
-            continue
-        iid = int(it.get("id", 0) or 0)
-        price = max(0, int(it.get("price", 0) or 0))
-        num = max(0, int(it.get("num", 1) or 0))
-        if num <= 0 or price > budget:
-            continue
-        meta = get_stamina_potion_meta(iid, price, state)
-        if not meta or meta.get("cat") != "stamina" or meta.get("is_gamble", False):
-            continue
-        ps_gain, _ = get_store_potion_effective_ps(meta, state)
-        ps_gain = int(ps_gain or 0)
-        if ps_gain <= 0:
-            continue
-        stat_pen = max(0.0, -float(meta.get("stat_delta", 0) or 0))
-        take_cap = min(num, (need_ps + ps_gain - 1) // ps_gain)
-        for _ in range(take_cap):
-            units.append((ps_gain, price, stat_pen))
-    if not units:
-        return None
-
-    # dp[(gain_capped, spent_gold)] = min_stat_pen；单店稳药数量极少，直接做精确 0-1 背包
-    dp: dict[tuple[int, int], float] = {(0, 0): 0.0}
-    best_reach: dict[int, float] = {}
-    for ps_gain, price, stat_pen in units:
-        nxt = dict(dp)
-        for (g_acc, s_acc), p_acc in dp.items():
-            ns = s_acc + price
-            if ns > budget:
-                continue
-            ng = min(need_ps, g_acc + ps_gain)
-            np = p_acc + stat_pen
-            if ng >= need_ps:
-                prev_r = best_reach.get(ns)
-                if prev_r is None or np < prev_r:
-                    best_reach[ns] = np
-            key = (ng, ns)
-            prev = nxt.get(key)
-            if prev is None or np < prev:
-                nxt[key] = np
-        dp = nxt
-    if not best_reach:
-        return None
-
-    g_now = float(state.get("gold", 0) or 0)
-    keep_now = calc_keep_gold_ev(g_now, state, strategy=strategy)
-    best_opp: Optional[float] = None
-    for spent, pen in best_reach.items():
-        if spent > 0:
-            gold_opp = max(
-                min_opp,
-                keep_now - calc_keep_gold_ev(max(0.0, g_now - spent), state, strategy=strategy),
-            )
-        else:
-            gold_opp = 0.0
-        tot = gold_opp + pen
-        if best_opp is None or tot < best_opp:
-            best_opp = tot
-    return best_opp
+    return calc_safe_potion_reach_min_opp(
+        state,
+        base_ps,
+        target_ps,
+        budget_gold,
+        strategy=strategy,
+        min_opp=min_opp,
+        include_arashi_slot=False,
+    )
 
 
 def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: dict) -> dict:
@@ -1026,108 +845,148 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
             if sat_passive_risk >= 18.0:
                 hud_tags.append(f"周六破{lineup_ps_thresh}体")
 
-    # 周五「保周末打工精力」前瞻（紧接百目鬼周六加训前瞻之后；默认 training_flow friday_work_ps_floor=0 零漂移）：
-    # - 覆及含百目鬼在内的商店流/扭蛋流常规周五 (W1~W5)：神之庇佑 205 只锁训练 0% 失败，绝不豁免 <25 体物理锁死重打工；
-    # - 档 1 (sat_ps_est < fri_floor)：周六重打工直接物理锁死，商店流按当前局真实「重打工 vs 轻打工」边际金价净差计阶跃断档罚；
-    # - 档 2 (雪原商店流高薪双打工，fri_floor <= sat_ps_est < 50)：周六打完重打工后周日必断档，轻扣双打工缺口罚；
-    # - 商店存在买得起的稳药可补回目标体力线时，惩罚严格封顶为对应买药金币机会成本，绝不误逼浪费回合休息。
-    fri_floor = int(w.get("friday_work_ps_floor", 0) or 0)
-    if (
-        fri_floor > 0
-        and not is_sat_train
-        and exp_r_now in (5, 12, 19, 26, 33)
-        and sat_ps_est < 50
-    ):
-        arch_key_tr, _, _ = fast_strategy_archetype(strategy)
-        g_now_fp = float(state.get("gold", 0) or 0)
-        if arch_key_tr != "gacha" or g_now_fp < 260.0:
-            wsal_fp = state.get("work_base_salaries") or {}
-            wh_ent_fp = (
-                (wsal_fp.get(105) or wsal_fp.get("105"))
-                if is_bliz
-                else (wsal_fp.get(20) or wsal_fp.get("20") or wsal_fp.get(5) or wsal_fp.get("5"))
-            )
-            wl_ent_fp = (
-                (wsal_fp.get(104) or wsal_fp.get("104"))
-                if is_bliz
-                else (wsal_fp.get(19) or wsal_fp.get("19") or wsal_fp.get(3) or wsal_fp.get("3"))
-            )
-            wh_gold_fp = int((wh_ent_fp or {}).get("total_gold", 160) or 160)
-            wl_gold_fp = int((wl_ent_fp or {}).get("total_gold", 100) or 100)
-            wh_gold_ev_diff = max(
+    # 雪原商店流平时体力 → 周末 30/40/95 重打工统一势能（与周五/周中两段严格互斥零双算）：
+    # - 周五 (d_after == 0)：以精确周末上包络缺口 phi_max - sat_phi(sat_ps_est) 取代旧 25/50 单边扣分；
+    # - 周一~周四 (d_after >= 1)：叠加平滑凹积分前瞻（满体静默上限 target_hi <= cap - 22 杜绝满体误翻 6 号意识）；
+    # - 老剧本 ch5、扭蛋流、训练流、小游戏流严格走下方原 fri_floor 分支，100% 零漂移。
+    bliz_work_ps_prof = turn_ctx.get("bliz_work_ps_prof")
+    if bliz_work_ps_prof is None:
+        bliz_work_ps_prof = (
+            calc_blizzard_heavy_work_weekend_step_profile(state, strategy=strategy)
+            if (is_bliz and not is_sat_train)
+            else {"active": False}
+        )
+    fri_work_gap_applied = 0.0
+    if bliz_work_ps_prof.get("active") and not is_sat_train and not is_last_train:
+        bw_d_after = int(bliz_work_ps_prof.get("d_after", 0) or 0)
+        if bw_d_after == 0:
+            work_gap = max(
                 0.0,
-                calc_keep_gold_ev(g_now_fp + float(wh_gold_fp), state, strategy=strategy)
-                - calc_keep_gold_ev(g_now_fp + float(wl_gold_fp), state, strategy=strategy),
+                float(bliz_work_ps_prof["phi_max"]) - float(bliz_work_ps_prof["sat_phi"](sat_ps_est)),
             )
-            wh_ps_cost_ev = max(
-                0.0,
-                -calc_stamina_potential_delta(
-                    min(ps_cap_tr, 80),
-                    min(ps_cap_tr, 55),
-                    state,
-                    sched_ctx=sched_ctx,
-                    is_weekend=True,
-                    strategy=strategy,
-                ),
-            )
-            wh_vs_wl_ev = max(0.0, wh_gold_ev_diff - wh_ps_cost_ev)
-
-            fri_work_risk = 0.0
-            fri_work_target_ps = fri_floor
-            fri_work_is_dual = False
-            if sat_ps_est < fri_floor:
-                base_lin_fp = min(24.0, (fri_floor - sat_ps_est) * 0.85)
-                if arch_key_tr == "store":
-                    fri_work_risk = max(base_lin_fp, min(115.0, wh_vs_wl_ev * 0.85))
+            if work_gap >= 1.0:
+                score -= work_gap
+                fri_work_gap_applied = work_gap
+                t_sat_bw = int(bliz_work_ps_prof["t_sat"])
+                if sat_ps_est < t_sat_bw:
+                    reasons.append(f"周六锁重打工-{work_gap:.0f}")
+                    if work_gap >= 15.0:
+                        hud_tags.append(f"锁重打工-{work_gap:.0f}")
                 else:
-                    fri_work_risk = base_lin_fp
-                fri_work_target_ps = fri_floor
-            elif is_bliz and arch_key_tr == "store" and wh_vs_wl_ev >= 50.0 and sat_ps_est < 50:
-                fri_work_risk = min(45.0, wh_vs_wl_ev * 0.35)
-                fri_work_target_ps = 50
-                fri_work_is_dual = True
-
-            if fri_work_risk > 0.0:
-                if is_bliz:
-                    fp_opp_bliz = _calc_safe_potion_reach_min_opp(
+                    reasons.append(f"保周末双打工体-{work_gap:.0f}")
+                    if work_gap >= 15.0:
+                        hud_tags.append(f"保双打工-{work_gap:.0f}")
+        else:
+            w_ps_bonus = calc_blizzard_weekday_work_ps_potential_delta(
+                cur_ps,
+                ps_after_turn,
+                state,
+                strategy=strategy,
+                profile=bliz_work_ps_prof,
+                is_story=False,
+            )
+            if abs(w_ps_bonus) >= 0.05:
+                score += w_ps_bonus
+    else:
+        # 周五「保周末打工精力」前瞻（老 ch5 商店流 / 扭蛋流常规周五 W1~W5；默认 training_flow friday_work_ps_floor=0 零漂移）：
+        fri_floor = int(w.get("friday_work_ps_floor", 0) or 0)
+        if (
+            fri_floor > 0
+            and not is_sat_train
+            and exp_r_now in (5, 12, 19, 26, 33)
+            and sat_ps_est < 50
+        ):
+            arch_key_tr, _, _ = fast_strategy_archetype(strategy)
+            g_now_fp = float(state.get("gold", 0) or 0)
+            if arch_key_tr != "gacha" or g_now_fp < 260.0:
+                wsal_fp = state.get("work_base_salaries") or {}
+                wh_ent_fp = (
+                    (wsal_fp.get(105) or wsal_fp.get("105"))
+                    if is_bliz
+                    else (wsal_fp.get(20) or wsal_fp.get("20") or wsal_fp.get(5) or wsal_fp.get("5"))
+                )
+                wl_ent_fp = (
+                    (wsal_fp.get(104) or wsal_fp.get("104"))
+                    if is_bliz
+                    else (wsal_fp.get(19) or wsal_fp.get("19") or wsal_fp.get(3) or wsal_fp.get("3"))
+                )
+                wh_gold_fp = int((wh_ent_fp or {}).get("total_gold", 160) or 160)
+                wl_gold_fp = int((wl_ent_fp or {}).get("total_gold", 100) or 100)
+                wh_gold_ev_diff = max(
+                    0.0,
+                    calc_keep_gold_ev(g_now_fp + float(wh_gold_fp), state, strategy=strategy)
+                    - calc_keep_gold_ev(g_now_fp + float(wl_gold_fp), state, strategy=strategy),
+                )
+                wh_ps_cost_ev = max(
+                    0.0,
+                    -calc_stamina_potential_delta(
+                        min(ps_cap_tr, 80),
+                        min(ps_cap_tr, 55),
                         state,
-                        sat_ps_est,
-                        fri_work_target_ps,
-                        int(g_now_fp),
+                        sched_ctx=sched_ctx,
+                        is_weekend=True,
                         strategy=strategy,
-                        min_opp=6.0,
-                    )
-                    if fp_opp_bliz is not None:
-                        fri_work_risk = min(fri_work_risk, fp_opp_bliz)
-                elif safe_pots_avail:
-                    cheapest_fp = min(safe_pots_avail, key=lambda it: it["price"])
-                    fp_opp = max(
-                        6.0,
-                        calc_keep_gold_ev(g_now_fp, state, strategy=strategy)
-                        - calc_keep_gold_ev(max(0.0, g_now_fp - cheapest_fp["price"]), state, strategy=strategy),
-                    )
-                    fri_work_risk = min(fri_work_risk, fp_opp)
-                if fri_work_risk > 0.0:
-                    score -= fri_work_risk
-                    if fri_work_is_dual:
-                        reasons.append(f"保周末双打工体-{fri_work_risk:.0f}")
-                        if fri_work_risk >= 15.0:
-                            hud_tags.append(f"保双打工-{fri_work_risk:.0f}")
-                    elif fri_work_risk >= 45.0:
-                        reasons.append(f"周六锁重打工-{fri_work_risk:.0f}")
-                        hud_tags.append(f"锁重打工-{fri_work_risk:.0f}")
+                    ),
+                )
+                wh_vs_wl_ev = max(0.0, wh_gold_ev_diff - wh_ps_cost_ev)
+
+                fri_work_risk = 0.0
+                fri_work_target_ps = fri_floor
+                fri_work_is_dual = False
+                if sat_ps_est < fri_floor:
+                    base_lin_fp = min(24.0, (fri_floor - sat_ps_est) * 0.85)
+                    if arch_key_tr == "store":
+                        fri_work_risk = max(base_lin_fp, min(115.0, wh_vs_wl_ev * 0.85))
                     else:
-                        reasons.append(f"保周末打工体-{fri_work_risk:.0f}")
-                        if fri_work_risk >= 10.0:
-                            hud_tags.append(f"保打工体-{fri_work_risk:.0f}")
+                        fri_work_risk = base_lin_fp
+                    fri_work_target_ps = fri_floor
+                elif is_bliz and arch_key_tr == "store" and wh_vs_wl_ev >= 50.0 and sat_ps_est < 50:
+                    fri_work_risk = min(45.0, wh_vs_wl_ev * 0.35)
+                    fri_work_target_ps = 50
+                    fri_work_is_dual = True
+
+                if fri_work_risk > 0.0:
+                    if is_bliz:
+                        fp_opp_bliz = _calc_safe_potion_reach_min_opp(
+                            state,
+                            sat_ps_est,
+                            fri_work_target_ps,
+                            int(g_now_fp),
+                            strategy=strategy,
+                            min_opp=6.0,
+                        )
+                        if fp_opp_bliz is not None:
+                            fri_work_risk = min(fri_work_risk, fp_opp_bliz)
+                    elif safe_pots_avail:
+                        cheapest_fp = min(safe_pots_avail, key=lambda it: it["price"])
+                        fp_opp = max(
+                            6.0,
+                            calc_keep_gold_ev(g_now_fp, state, strategy=strategy)
+                            - calc_keep_gold_ev(max(0.0, g_now_fp - cheapest_fp["price"]), state, strategy=strategy),
+                        )
+                        fri_work_risk = min(fri_work_risk, fp_opp)
+                    if fri_work_risk > 0.0:
+                        score -= fri_work_risk
+                        if fri_work_is_dual:
+                            reasons.append(f"保周末双打工体-{fri_work_risk:.0f}")
+                            if fri_work_risk >= 15.0:
+                                hud_tags.append(f"保双打工-{fri_work_risk:.0f}")
+                        elif fri_work_risk >= 45.0:
+                            reasons.append(f"周六锁重打工-{fri_work_risk:.0f}")
+                            hud_tags.append(f"锁重打工-{fri_work_risk:.0f}")
+                        else:
+                            reasons.append(f"保周末打工体-{fri_work_risk:.0f}")
+                            if fri_work_risk >= 10.0:
+                                hud_tags.append(f"保打工体-{fri_work_risk:.0f}")
 
     raw_zero_fail_score = round(score, 1)
     non_ps_score = pre_ps_score
     if fail_rate > 0:
         # 扣体训练（ps_cost <= 0）失败时体力已付出、受损对象为毛收益 pre_ps_score（避免 score=0 非物理折点与失败退体）；
-        # 回体训练（ps_cost > 0，如 6 号意识）失败时连带失去回体收益，按 score 计受损；
+        # 回体训练（ps_cost > 0，如 6 号意识）失败时连带失去回体收益，按 score + fri_work_gap_applied 计受损
+        # （避免周五重打工缺口罚分把 6 号意识的失败风险折算得过轻）；
         # 雪原下高危失败（>=35%）叠加建材/升温节奏双损，采用更高二次风险厌恶系数（ch5 保持 450.0 零漂移）。
-        at_risk_score = pre_ps_score if ps_cost <= 0 else score
+        at_risk_score = pre_ps_score if ps_cost <= 0 else (score + fri_work_gap_applied)
         fail_quad = 2200.0 if is_bliz else 450.0
         score -= calc_train_fail_penalty(at_risk_score, fail_rate, high_risk_quad=fail_quad)
         non_ps_score -= calc_train_fail_penalty(non_ps_score, fail_rate, high_risk_quad=fail_quad)
@@ -1313,6 +1172,41 @@ def score_weekday_rest_candidate(
         rest_bliz_mat_qty = int(bliz_rest_res.get("mat_qty", 0) or 0)
         rest_score += rest_bliz_mat_ev
 
+    # 雪原商店流休息项与训练项同源对齐周末重打工 30/40/95 势能：
+    # - 周五 (d_after == 0)：仅当休息后仍存在 >=5 EV 缺口（如无营舍 ps=0 -> 75 < 95）时扣减，满 95 线零污染；
+    # - 周一~周四 (d_after >= 1)：叠加平滑凹积分蓄力收益（严格与训练项 Telescoping 零双算）。
+    bliz_work_ps_prof_r = turn_ctx.get("bliz_work_ps_prof")
+    if bliz_work_ps_prof_r is None:
+        bliz_work_ps_prof_r = (
+            calc_blizzard_heavy_work_weekend_step_profile(state, strategy=strategy)
+            if is_bliz
+            else {"active": False}
+        )
+    rest_work_gap = 0.0
+    rest_work_bonus = 0.0
+    if not is_last_r and bliz_work_ps_prof_r.get("active"):
+        if int(bliz_work_ps_prof_r.get("d_after", 0) or 0) == 0:
+            rest_sat_ps = min(ps_cap_rest, ps + exp_gain + next_heal + fri_camp_heal_r)
+            rest_work_gap = max(
+                0.0,
+                float(bliz_work_ps_prof_r["phi_max"]) - float(bliz_work_ps_prof_r["sat_phi"](rest_sat_ps)),
+            )
+            if rest_work_gap >= 1.0:
+                rest_score -= rest_work_gap
+            else:
+                rest_work_gap = 0.0
+        else:
+            rest_work_bonus = calc_blizzard_weekday_work_ps_potential_delta(
+                ps,
+                min(ps_cap_rest, ps + exp_gain),
+                state,
+                strategy=strategy,
+                profile=bliz_work_ps_prof_r,
+                is_story=False,
+            )
+            if rest_work_bonus >= 0.05:
+                rest_score += rest_work_bonus
+
     best_train = max(scored, key=lambda x: x["score"]) if scored else None
     rest_reasons = [f"⚡精力+70~80({ps}➔{min(ps_cap_rest, ps + exp_gain)})"]
     rest_hud_tags = [f"有效+{eff_ps}体" if (over_ps > 0 and ps < 85) else f"回体+{exp_gain}"]
@@ -1320,6 +1214,10 @@ def score_weekday_rest_candidate(
         rest_reasons.append(f"🧱随机单建材+{rest_bliz_mat_qty}(期望+{rest_bliz_mat_ev:.1f})")
         if rest_bliz_mat_ev >= 4.0:
             rest_hud_tags.append(f"随机建材+{rest_bliz_mat_qty}")
+    if rest_work_gap >= 5.0:
+        rest_reasons.append(f"保周末双打工体-{rest_work_gap:.0f}")
+    elif rest_work_bonus >= 8.0:
+        rest_reasons.append(f"为周末重打工蓄力+{rest_work_bonus:.0f}")
     if rest_passive_rescue > 0:
         rest_reasons.append(f"无药提前蓄力保{rest_passive_info['label']}(+{rest_passive_rescue:.0f})")
         rest_hud_tags.append(f"保{rest_passive_info['char_name']}被动")
@@ -1461,6 +1359,15 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
     shelf_potions_turn, shelf_rem_turn = (
         ([], 1) if is_sat_train else _collect_weekday_shelf_potion_buffer(state, strategy)
     )
+    bliz_work_ps_prof_turn = (
+        calc_blizzard_heavy_work_weekend_step_profile(
+            state,
+            strategy=strategy,
+            shelf_potions=shelf_potions_turn,
+        )
+        if (is_bliz_turn and not is_sat_train)
+        else {"active": False}
+    )
     turn_ctx = {
         "w": w,
         "rc": rc,
@@ -1489,6 +1396,7 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
         "is_blizzard": is_bliz_turn,
         "shelf_potions": shelf_potions_turn,
         "shelf_rem_rounds": shelf_rem_turn,
+        "bliz_work_ps_prof": bliz_work_ps_prof_turn,
     }
 
     scored = [score_single_training_cmd(cmd, state, strategy, turn_ctx) for cmd in cmds]

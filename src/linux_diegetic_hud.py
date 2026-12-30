@@ -4597,6 +4597,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     store_detail_auto_capture = None
     store_detail_ocr_lock = threading.Lock()
     pending_store_ocr_results: list[tuple[tuple, int, dict, dict]] = []
+    pending_store_ocr_finished: list[tuple[tuple, dict]] = []
+    store_ocr_diag_log_ts: dict[str, float] = {}
+    blz_gasha_diag_log_ts: dict[str, float] = {}
     apply_visual_store_detail_to_state = None  # type: ignore
     compute_store_shelf_signature = None  # type: ignore
     collect_unknown_buyable_store_items = None  # type: ignore
@@ -4621,6 +4624,21 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 apply_visual_store_detail_to_state = _apply_store_detail_to_state
                 compute_store_shelf_signature = _compute_store_shelf_sig
                 collect_unknown_buyable_store_items = _collect_unk_store_items
+
+                if hasattr(_svp_mod, "load_local_store_ocr_cache"):
+                    try:
+                        _cached_store_ocr = _svp_mod.load_local_store_ocr_cache()
+                        if isinstance(_cached_store_ocr, dict) and _cached_store_ocr:
+                            _st_lmap = state.setdefault("blizzard_store_learned_map", {})
+                            _seeded_n = 0
+                            for _k_c, _v_c in _cached_store_ocr.items():
+                                if _k_c not in _st_lmap and isinstance(_v_c, dict):
+                                    _st_lmap[_k_c] = dict(_v_c)
+                                    _seeded_n += 1
+                            if _seeded_n > 0:
+                                print(f"📦 已加载本机商店 OCR 缓存 {_seeded_n} 条（静态表与公共词典优先）")
+                    except Exception:
+                        pass
 
                 def _is_linux_store_detail_pending(shelf_sig: tuple) -> bool:
                     if compute_active_hud_view_mode(state) != "store":
@@ -4647,10 +4665,15 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     with store_detail_ocr_lock:
                         pending_store_ocr_results.append((shelf_sig, int(iid), dict(learned_entry or {}), dict(meta or {})))
 
+                def _on_linux_store_detail_finished(shelf_sig: tuple, meta: dict) -> None:
+                    with store_detail_ocr_lock:
+                        pending_store_ocr_finished.append((shelf_sig, dict(meta or {})))
+
                 store_detail_auto_capture = StoreDetailAutoCaptureController(
                     is_still_pending=_is_linux_store_detail_pending,
                     get_parse_context=_get_linux_store_parse_ctx,
                     on_resolved=_on_linux_store_detail_resolved,
+                    on_finished=_on_linux_store_detail_finished,
                 )
     except Exception:
         store_detail_auto_capture = None
@@ -5338,20 +5361,64 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     state["_blizzard_gasha_ocr_pending"] = False
                     if hud and hasattr(hud, "refresh_scene_overlay"):
                         hud.refresh_scene_overlay(state)
+                now_blz_log = time.monotonic()
+                for _p_sig_fin, meta_fin in blz_ocr_finished:
+                    m_fin = meta_fin if isinstance(meta_fin, dict) else {}
+                    rsn_fin = str(m_fin.get("reason") or "")
+                    if m_fin.get("all_resolved") or rsn_fin in ("", "no_target_slots", "cancelled"):
+                        continue
+                    c_reasons = list(m_fin.get("card_reasons") or [])
+                    if not c_reasons:
+                        for idx_c, card_c in enumerate(m_fin.get("cards") or [], 1):
+                            if isinstance(card_c, dict):
+                                c_reasons.append(f"#{card_c.get('idx', idx_c)}:{card_c.get('reason', '')}")
+                        c_reasons = c_reasons[:3]
+                    key_blz = f"{rsn_fin}|{'/'.join(c_reasons)}"
+                    if now_blz_log - blz_gasha_diag_log_ts.get(key_blz, 0.0) >= 15.0:
+                        blz_gasha_diag_log_ts[key_blz] = now_blz_log
+                        ms_fin = float(m_fin.get("elapsed_ms", 0.0) or 0.0)
+                        c_str = f" cards={','.join(c_reasons)}" if c_reasons else ""
+                        print(f"[雪原扭蛋OCR未命中] reason={rsn_fin}{c_str} ({ms_fin:.0f}ms)")
 
             store_ocr_payloads: list[tuple[tuple, int, dict, dict]] = []
+            store_ocr_finished: list[tuple[tuple, dict]] = []
             with store_detail_ocr_lock:
                 if pending_store_ocr_results:
                     store_ocr_payloads = list(pending_store_ocr_results)
                     pending_store_ocr_results.clear()
+                if pending_store_ocr_finished:
+                    store_ocr_finished = list(pending_store_ocr_finished)
+                    pending_store_ocr_finished.clear()
             if store_ocr_payloads and apply_visual_store_detail_to_state is not None:
                 store_any_applied = False
-                for s_sig_st, _iid_st, l_entry_st, _meta_st in store_ocr_payloads:
+                for s_sig_st, iid_st, l_entry_st, meta_st in store_ocr_payloads:
                     res_st = apply_visual_store_detail_to_state(
-                        state, l_entry_st, expected_shelf_sig=s_sig_st
+                        state,
+                        l_entry_st,
+                        expected_shelf_sig=s_sig_st,
+                        persist_local_cache=True,
                     )
                     if res_st.get("applied"):
                         store_any_applied = True
+                        m_st = meta_st if isinstance(meta_st, dict) else {}
+                        ms_st = float(m_st.get("elapsed_ms", 0.0) or 0.0)
+                        slot_mode_st = str(m_st.get("slot_mode") or "")
+                        slot_tag_st = f"{m_st.get('slot_idx', '?')}({slot_mode_st})" if slot_mode_st else str(m_st.get("slot_idx", "?"))
+                        print(
+                            f"[商店OCR命中] id={iid_st} name={l_entry_st.get('name', '')} "
+                            f"slot={slot_tag_st} price={m_st.get('unit_price')} "
+                            f"crowd={'Y' if res_st.get('emitted_crowd') else 'N'} "
+                            f"local={'Y' if res_st.get('persisted_local') else 'N'} "
+                            f"approx={'Y' if l_entry_st.get('approx') else 'N'} ({ms_st:.0f}ms)"
+                        )
+                    else:
+                        rsn_skip = str(res_st.get("reason") or "")
+                        if rsn_skip and rsn_skip != "shelf_sig_changed":
+                            now_st_skip = time.monotonic()
+                            key_skip = f"skip|{iid_st}|{rsn_skip}"
+                            if now_st_skip - store_ocr_diag_log_ts.get(key_skip, 0.0) >= 15.0:
+                                store_ocr_diag_log_ts[key_skip] = now_st_skip
+                                print(f"[商店OCR跳过回写] id={iid_st} reason={rsn_skip}")
                 if store_any_applied:
                     scored_for_st = (
                         score_training_turn(state, last_train_cmds, strategy)
@@ -5364,9 +5431,29 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         weekday_train_scored=scored_for_st,
                     )
                     if hud:
+                        if hasattr(hud, "_consume_crowd_events"):
+                            hud._consume_crowd_events(state)
                         if scored_for_st and hasattr(hud, "_last_turn_scored"):
                             hud._last_turn_scored = scored_for_st
                         hud.render_weekend_advice(state, wk_st_ocr)
+            if store_ocr_finished:
+                now_st_log = time.monotonic()
+                for _s_sig_fin, meta_st_fin in store_ocr_finished:
+                    m_st_f = meta_st_fin if isinstance(meta_st_fin, dict) else {}
+                    rsn_st_f = str(m_st_f.get("reason") or "")
+                    if m_st_f.get("ok") or rsn_st_f in ("", "all_unknowns_resolved", "no_unknown_items", "cancelled"):
+                        continue
+                    if now_st_log - store_ocr_diag_log_ts.get(rsn_st_f, 0.0) >= 15.0:
+                        store_ocr_diag_log_ts[rsn_st_f] = now_st_log
+                        ms_st_f = float(m_st_f.get("elapsed_ms", 0.0) or 0.0)
+                        parts_st = [f"reason={rsn_st_f}"]
+                        if m_st_f.get("title"):
+                            parts_st.append(f"title={m_st_f.get('title')}")
+                        if m_st_f.get("unit_price") is not None:
+                            parts_st.append(f"unit_price={m_st_f.get('unit_price')}")
+                        if m_st_f.get("slot_idx") is not None:
+                            parts_st.append(f"slot={m_st_f.get('slot_idx')}")
+                        print(f"[商店OCR未命中] {' '.join(parts_st)} ({ms_st_f:.0f}ms)")
 
             new_lines, partial_line = read_complete_log_lines(f, partial_line)
             pending_wk_render = None
@@ -5536,9 +5623,13 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     invalidate_http_scorer(new_run=True)
                     prev_blz_learned = dict(state.get("blizzard_gasha_learned_map") or {})
                     prev_blz_diag = dict(state.get("_gasha_blizzard_learned_diag") or {})
+                    prev_blz_store_learned = dict(state.get("blizzard_store_learned_map") or {})
+                    prev_blz_store_diag = dict(state.get("_store_ocr_diag") or {})
                     fresh = make_initial_state()
                     fresh["blizzard_gasha_learned_map"] = prev_blz_learned
                     fresh["_gasha_blizzard_learned_diag"] = prev_blz_diag
+                    fresh["blizzard_store_learned_map"] = prev_blz_store_learned
+                    fresh["_store_ocr_diag"] = prev_blz_store_diag
                     fresh["player_pace_profiles"] = _load_live_account_pace_profiles()
                     state.clear()
                     state.update(fresh)

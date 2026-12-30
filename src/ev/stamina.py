@@ -32,7 +32,11 @@ from .primitives import (
     is_blizzard_wish_gated,
     is_store_item_buyable,
 )
-from .strategy import build_lineup_talent_readers, get_lineup_ps_threshold
+from .strategy import (
+    build_lineup_talent_readers,
+    fast_strategy_archetype,
+    get_lineup_ps_threshold,
+)
 
 
 def estimate_blizzard_max_future_heat(
@@ -667,8 +671,15 @@ def resolve_stamina_potential_curve(
     # - 平日挂载多日神之庇佑 (state_id=205, round_num>=2) 时，明日全训练锁 0% 失败，剥离 0~55 低体失败悬崖溢价 (s1=s2)。
     is_fri_transition = (not wk_mode) and (exp_r in (5, 12, 19, 26, 33))
     use_wk_curve = wk_mode or is_fri_transition
+    is_bliz_store_fri = (
+        is_bliz_vps
+        and (not wk_mode)
+        and (exp_r in ((5, 12, 19, 26, 33, 40) if bliz_cid_vps == 6 else (5, 12, 19, 26, 33)))
+        and (fast_strategy_archetype(strategy)[0] == "store")
+    )
     has_next_day_zero_fail_shield = (
         (not wk_mode)
+        and (not is_bliz_store_fri)
         and (205 in (state.get("active_states") or ()))
         and (int((state.get("state_rounds") or {}).get(205, 0) or 0) >= 2)
     )

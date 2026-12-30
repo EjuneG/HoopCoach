@@ -22,16 +22,18 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for p in (ROOT_DIR, os.path.join(ROOT_DIR, "src"), os.path.join(ROOT_DIR, "scripts")):
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+for p in (ROOT_DIR, os.path.join(ROOT_DIR, "src"), os.path.join(ROOT_DIR, "scripts"), TESTS_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
 import bootstrap
+from helpers import check_js_files_syntax_with_node
 import updater
 
 MANIFEST_PATH = os.path.join(ROOT_DIR, "packaging", "release_manifest.json")
@@ -790,49 +792,59 @@ class TestEngineeringGuards(unittest.TestCase):
 
         js_dir = os.path.join(ROOT_DIR, "dashboard", "js")
         self.assertTrue(os.path.isdir(js_dir), f"缺少前端目录: {js_dir}")
-        dashboard_js = sorted(
+        targets = sorted(
             os.path.join(js_dir, fn)
             for fn in os.listdir(js_dir)
             if fn.endswith(".js")
         )
-        self.assertTrue(dashboard_js, "dashboard/js/ 下未发现任何 .js 文件")
-
-        for js_path in dashboard_js:
-            with open(js_path, "r", encoding="utf-8") as f:
-                js_src = f.read()
-            proc = subprocess.run(
-                [node_bin, "--check", js_path],
-                cwd=ROOT_DIR,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if proc.returncode != 0 and (
-                "Cannot use import statement outside a module" in proc.stderr
-                or "Unexpected token 'export'" in proc.stderr
-            ):
-                proc = subprocess.run(
-                    [node_bin, "--input-type=module", "--check"],
-                    input=js_src,
-                    cwd=ROOT_DIR,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-            self.assertEqual(proc.returncode, 0, f"JS 语法校验失败 ({js_path}):\n{proc.stderr}\n{proc.stdout}")
+        self.assertTrue(targets, "dashboard/js/ 下未发现任何 .js 文件")
 
         for worker_rel in ("packaging/worker/index.js", "worker/index.js"):
             wp = os.path.join(ROOT_DIR, worker_rel)
             if os.path.isfile(wp):
-                proc = subprocess.run(
-                    [node_bin, "--check", wp],
-                    cwd=ROOT_DIR,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                self.assertEqual(proc.returncode, 0, f"JS 语法校验失败 ({wp}):\n{proc.stderr}\n{proc.stdout}")
+                targets.append(wp)
                 break
+
+        ok, detail = check_js_files_syntax_with_node(
+            targets,
+            node_bin=node_bin,
+            cwd=ROOT_DIR,
+            timeout=45.0,
+        )
+        self.assertTrue(ok, f"JS 语法校验失败:\n{detail}")
+
+    def test_node_batch_syntax_helper_catches_invalid_js(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("当前环境未安装 node，跳过 JS 语法检查器自测")
+
+        with tempfile.TemporaryDirectory(prefix="lqsn_js_chk_") as td:
+            good_esm = os.path.join(td, "good_esm.js")
+            good_cjs = os.path.join(td, "good_cjs.js")
+            bad_js = os.path.join(td, "bad.js")
+            with open(good_esm, "w", encoding="utf-8") as f:
+                f.write("export function ok(x) { return x + 1; }\n")
+            with open(good_cjs, "w", encoding="utf-8") as f:
+                f.write("function helper(a) { return a * 2; }\n")
+            with open(bad_js, "w", encoding="utf-8") as f:
+                f.write("export function broken( { return 1; }\n")
+
+            ok_good, err_good = check_js_files_syntax_with_node(
+                [good_esm, good_cjs],
+                node_bin=node_bin,
+                cwd=td,
+                timeout=30.0,
+            )
+            self.assertTrue(ok_good, err_good)
+
+            ok_bad, err_bad = check_js_files_syntax_with_node(
+                [good_esm, bad_js],
+                node_bin=node_bin,
+                cwd=td,
+                timeout=30.0,
+            )
+            self.assertFalse(ok_bad, "单进程批量 JS 语法检查必须拦住真实语法错误")
+            self.assertIn("bad.js", err_bad)
 
     def test_equipment_catalog_zero_drift(self):
         """防新限定器材漏入库/缺图标/掉进「未上榜」的五重零漂移守卫。"""

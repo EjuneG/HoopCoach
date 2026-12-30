@@ -200,14 +200,15 @@
         "label": "选项1(婉拒加练·⚡精力+10)"
       },
       "2": {
-        "count": 0,
+        "count": 1,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
-        "props": {},
+        "props": {
+          "103": 5
+        },
         "max_props": {},
-        "label": "选项2(陪同加练·💪属性+5~10+队友成长)",
-        "est_stat_ev": 18.0
+        "label": "选项2(陪同加练·💪属性+5~10+队友成长)"
       }
     }
   },
@@ -2280,7 +2281,7 @@
     "name": "千金一掷·一",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -2305,7 +2306,7 @@
     "name": "千金一掷·二",
     "branches": {
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -2465,7 +2466,7 @@
     "name": "薪火之灯-50熟练度",
     "branches": {
       "2": {
-        "count": 14,
+        "count": 15,
         "effect_id": 6110004,
         "ps": 40,
         "coins": 0,
@@ -2473,7 +2474,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 18,
+        "count": 20,
         "effect_id": 6110006,
         "ps": 0,
         "coins": 40,
@@ -2516,7 +2517,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 13,
+        "count": 16,
         "effect_id": 6110012,
         "ps": 0,
         "coins": 50,
@@ -2542,7 +2543,7 @@
     "name": "薪火之灯-100熟练度",
     "branches": {
       "2": {
-        "count": 19,
+        "count": 20,
         "effect_id": 6110016,
         "ps": 70,
         "coins": 0,
@@ -2550,7 +2551,7 @@
         "max_props": {}
       },
       "3": {
-        "count": 12,
+        "count": 14,
         "effect_id": 6110018,
         "ps": 0,
         "coins": 50,
@@ -2563,7 +2564,7 @@
     "name": "神谕之牌·一",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
@@ -2578,12 +2579,12 @@
     "name": "神谕之牌·二",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
         "props": {
-          "103": 20
+          "103": 40
         },
         "max_props": {}
       }
@@ -2593,13 +2594,13 @@
     "name": "神谕之牌·三",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 1,
         "ps": 0,
         "coins": 0,
         "props": {
-          "102": 15,
-          "103": 15
+          "102": 30,
+          "103": 30
         },
         "max_props": {}
       }
@@ -2744,7 +2745,7 @@
     "name": "名雪加练事件",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 439,
         "ps": 0,
         "coins": 0,
@@ -2767,13 +2768,13 @@
         "max_props": {}
       },
       "1": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7312,
         "ps": 0,
         "coins": 0,
         "props": {},
         "max_props": {},
-        "random_prop": 15
+        "random_prop": 30
       }
     }
   },
@@ -2827,7 +2828,7 @@
     "name": "热玉米浓汤",
     "branches": {
       "2": {
-        "count": 4,
+        "count": 6,
         "effect_id": 7217,
         "ps": 0,
         "coins": 0,
@@ -2865,7 +2866,7 @@
     "name": "烘干机的香气",
     "branches": {
       "2": {
-        "count": 8,
+        "count": 10,
         "effect_id": 7218,
         "ps": 0,
         "coins": 0,
@@ -2903,13 +2904,13 @@
         "max_props": {}
       },
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7230,
         "ps": 0,
         "coins": 0,
         "props": {},
         "max_props": {
-          "106": 26
+          "106": 30
         }
       }
     }
@@ -2933,7 +2934,7 @@
     "name": "家政课的余温",
     "branches": {
       "2": {
-        "count": 5,
+        "count": 6,
         "effect_id": 7219,
         "ps": 0,
         "coins": 0,
@@ -2956,7 +2957,7 @@
     "name": "本能反应",
     "branches": {
       "1": {
-        "count": 5,
+        "count": 7,
         "effect_id": 7308,
         "ps": 0,
         "coins": 0,
@@ -3047,7 +3048,7 @@
     "name": "不漏气的气针",
     "branches": {
       "2": {
-        "count": 1,
+        "count": 2,
         "effect_id": 7253,
         "ps": 0,
         "coins": 0,
@@ -3184,23 +3185,22 @@
     "name": "窗台新芽",
     "branches": {
       "1": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7307,
         "ps": 0,
         "coins": 0,
         "props": {},
         "max_props": {},
-        "random_prop": 22
+        "random_prop": 30
       },
       "2": {
-        "count": 0,
-        "effect_id": null,
+        "count": 1,
+        "effect_id": 7000,
         "ps": 10,
         "coins": 0,
         "props": {},
         "max_props": {},
-        "label": "精力+10",
-        "source": "ocr"
+        "label": "精力+10"
       }
     }
   },
@@ -3208,7 +3208,7 @@
     "name": "提前停掉的雨",
     "branches": {
       "2": {
-        "count": 2,
+        "count": 3,
         "effect_id": 7228,
         "ps": 0,
         "coins": 0,
@@ -3216,6 +3216,21 @@
           "104": 20
         },
         "max_props": {}
+      }
+    }
+  },
+  "100185": {
+    "name": "擦干净的高窗",
+    "branches": {
+      "2": {
+        "count": 1,
+        "effect_id": 7255,
+        "ps": 0,
+        "coins": 0,
+        "props": {},
+        "max_props": {
+          "105": 14
+        }
       }
     }
   }

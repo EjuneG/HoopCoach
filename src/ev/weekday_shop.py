@@ -46,7 +46,7 @@ from .stamina import (
     calc_weekday_shop_potion_reserve,
     get_upcoming_schedule_context,
 )
-from .keep_gold import build_keep_gold_precomp, calc_keep_gold_ev
+from .keep_gold import build_keep_gold_precomp, calc_keep_gold_ev, calc_weekday_store_stat_keep_gold_ev
 from .shop_core import (
     calc_arashiyama_bundle_restock_bonus,
     calc_hinata_buy3_rebate,
@@ -76,6 +76,7 @@ from .blizzard import calc_blizzard_buy5_marginal_ev
 from .shop_advice import (
     calc_arashiyama_non_stat_slot_opp_ev,
     calc_arashiyama_slot_opp_cost,
+    calc_blizzard_heavy_work_weekend_step_profile,
     calc_finals_weekday_buff_gold_opp,
     eval_arashiyama_midweek_early_drain,
     eval_equip_boost_shop_advice,
@@ -1026,6 +1027,14 @@ def eval_weekday_zero_fail_advice(
     avg_cost = 26 if is_bliz else 24
     cur_week_idx = (exp_r - 1) // 7 if exp_r > 0 else 0
     step_decays = (1.0, 0.82, 0.68)
+    vps_wd = float(((strategy or {}).get("weights") or {}).get("stamina_potential_scale_weekday", 1.0) or 1.0)
+    bliz_work_prof_zf = (
+        calc_blizzard_heavy_work_weekend_step_profile(state, strategy=strategy)
+        if is_bliz
+        else {"active": False}
+    )
+    eff_vps_wd = vps_wd if bliz_work_prof_zf.get("active") else 1.0
+    bliz_fri_rounds_zf = (5, 12, 19, 26, 33, 40) if (is_bliz and bliz_cid == 6) else (5, 12, 19, 26, 33)
 
     def _calc_future_shield_ev(days: int, ps_end: int, sat_risk_ev: float) -> tuple[float, int]:
         if days <= 1 or exp_r <= 0:
@@ -1049,14 +1058,24 @@ def eval_weekday_zero_fail_advice(
             if r_next in wd_set:
                 fut_cnt += 1
                 if p_cur < 55:
-                    floor_save_ev = max(0, avg_cost - p_cur) * 1.35
-                    cliff_opt_ev = (55 - p_cur) * 0.22
+                    floor_save_ev = max(0, avg_cost - p_cur) * 1.35 * eff_vps_wd
+                    cliff_opt_ev = (55 - p_cur) * 0.22 * eff_vps_wd
                     day_passive_drag = (
                         passive_loss * 0.75 if (lineup_th > 0 and p_cur < lineup_th) else 0.0
                     )
                     day_val = max(0.0, floor_save_ev + cliff_opt_ev - day_passive_drag)
                     if r_next == final_wd_r and (not has_dm or r_next == 40):
                         day_val = max(day_val, (55 - p_cur) * 0.65)
+                    if bliz_work_prof_zf.get("active") and r_next in bliz_fri_rounds_zf:
+                        _sat_phi_zf = bliz_work_prof_zf["sat_phi"]
+                        _camp_fri_zf = int(bliz_work_prof_zf.get("camp_fri", 0) or 0)
+                        _fri_rest_sat = min(ps_cap, p_cur + 75 + _camp_fri_zf)
+                        _fri_train_sat = min(ps_cap, max(0, p_cur - avg_cost) + _camp_fri_zf)
+                        _fri_work_drag = 0.35 * max(
+                            0.0,
+                            float(_sat_phi_zf(_fri_rest_sat)) - float(_sat_phi_zf(_fri_train_sat)),
+                        )
+                        day_val = max(0.0, day_val - _fri_work_drag)
                     decay = step_decays[min(wd_step, len(step_decays) - 1)]
                     fut_ev += day_val * decay
                 wd_step += 1
@@ -1672,12 +1691,16 @@ def plan_weekday_paid_shop_items(
                 )[:6]
 
             _kg_cache_st: dict[float, float] = {}
+            _use_fwd_kg_st = (not arashi_early_clear_active) and any(
+                bool(c.get("uses_fwd_stat_kg")) for c in cands_st
+            )
+            _kg_fn_st = calc_weekday_store_stat_keep_gold_ev if _use_fwd_kg_st else calc_keep_gold_ev
 
             def _keep_gold_st(g_val: float) -> float:
                 gk = round(max(0.0, float(g_val)), 2)
                 cached = _kg_cache_st.get(gk)
                 if cached is None:
-                    cached = calc_keep_gold_ev(gk, state, strategy=strategy, _precomp=_kg_precomp_plan)
+                    cached = _kg_fn_st(gk, state, strategy=strategy, _precomp=_kg_precomp_plan)
                     _kg_cache_st[gk] = cached
                 return cached
 
