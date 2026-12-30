@@ -1246,7 +1246,7 @@ class WindowsFloatingHUD(HUDControllerBase):
                     fg = _WIN_TEXT_INK
                     wt = "bold"
                 else:
-                    txt = f"{nm}[白]"
+                    txt = f"{nm}({pref}·无技)" if pref else f"{nm}(无技)"
                     fg = "#64748B"
                     wt = "normal"
                 self.tk.Label(

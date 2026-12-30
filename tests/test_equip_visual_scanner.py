@@ -416,6 +416,33 @@ class TestEquipVisualScanner(unittest.TestCase):
                 eq_adv._CACHED_DATA = None
                 eq_adv._CACHED_MTIMES = None
 
+    def test_issue60_detail_card_backfills_ssr_and_double_sr_keeps_two_frame_debounce(self):
+        """回归测试(#60)：右侧高置信详情 SSR 顺手补录进 ssr_cards；单帧 2 张 SR 不绕过双帧防抖；底行 ry=0.564 不被误裁。"""
+        self.assertGreaterEqual(evs.GRID_FULL_ROW_RY_MAX, 0.60)
+        # 1) 双帧防抖：单帧 2 张 SR 首帧仍不秒停，第二帧复验后才置位 reached_sr_boundary
+        f_two_sr = _build_synthetic_equip_frame(
+            [
+                {"cfg_id": 11007, "rarity": "SSR", "level": 50, "awake_level": 0},
+                {"cfg_id": 21002, "rarity": "SR", "level": 30, "awake_level": 0},
+                {"cfg_id": 22001, "rarity": "SR", "level": 30, "awake_level": 0},
+            ],
+            detail_cfg_id=15003,
+            detail_breaks=2,
+            detail_awakes=0,
+        )
+        sess = evs.EquipVisualScanSession(boundary_confirm_frames=2)
+        r1 = sess.feed_image(f_two_sr)
+        self.assertTrue(r1["valid"])
+        self.assertFalse(sess.reached_sr_boundary)
+        # 右侧详情面板认出的 15003 筋膜枪虽不在网格中，也应自动补录进 ssr_cards
+        self.assertIn(15003, sess.ssr_cards)
+        self.assertTrue(sess.ssr_cards[15003]["break_verified"])
+        self.assertEqual(sess.ssr_cards[15003]["break_level"], 2)
+
+        r2 = sess.feed_image(f_two_sr)
+        self.assertTrue(r2["valid"])
+        self.assertTrue(sess.reached_sr_boundary)
+
 
 if __name__ == "__main__":
     unittest.main()

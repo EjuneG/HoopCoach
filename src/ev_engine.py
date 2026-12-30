@@ -282,6 +282,7 @@ from ev.blizzard import (
     calc_blizzard_store_ppa_delta_ev,
     calc_blizzard_temperature_ev,
     calc_blizzard_weekday_rest_material_ev,
+    evaluate_blizzard_activity_material_choices,
 )
 from ev.events import (
     calc_story_gold_ev_with_store_shelf,

@@ -1076,8 +1076,10 @@ def render_pregame_card_rgba(
                 r.get("primary"),
                 r.get("left_name"),
                 r.get("left_score"),
+                r.get("left_tag") or "",
                 r.get("right_name"),
                 r.get("right_score"),
+                r.get("right_tag") or "",
                 r.get("right_is_borrow"),
                 r.get("friend"),
                 r.get("superpower"),
@@ -1185,6 +1187,8 @@ def render_pregame_card_rgba(
         right_nm = _strip_unsupported_emoji(str(r.get("right_name") or ""))
         left_sc = int(r.get("left_score") or 0)
         right_sc = int(r.get("right_score") or 0)
+        left_tag = _strip_unsupported_emoji(str(r.get("left_tag") or "").strip())
+        right_tag = _strip_unsupported_emoji(str(r.get("right_tag") or "").strip())
         right_is_b = bool(r.get("right_is_borrow", False))
         friend_s = _strip_unsupported_emoji(str(r.get("friend") or "").strip())
         sp_s = _strip_unsupported_emoji(str(r.get("superpower") or "").strip())
@@ -1193,12 +1197,16 @@ def render_pregame_card_rgba(
         runs.append((left_nm, name_fg, 1.0 if is_primary else 0.96, True))
         if left_sc > 0:
             runs.append((f" {left_sc}", "#64748B", 0.86, False))
+        if left_tag:
+            runs.append((f"·{left_tag}", "#0369A1", 0.84, True))
         runs.append(("  +  ", "#94A3B8", 0.90, False))
         if right_is_b:
             runs.append(("借 ", "#047857", 0.94, True))
         runs.append((right_nm, name_fg, 1.0 if is_primary else 0.96, True))
         if right_sc > 0:
             runs.append((f" {right_sc}", "#64748B", 0.86, False))
+        if right_tag:
+            runs.append((f"·{right_tag}", "#0369A1", 0.84, True))
         if friend_s:
             runs.append((f" · {friend_s}", "#526585", 0.86, False))
 
@@ -1257,7 +1265,7 @@ def render_pregame_card_rgba(
 
         fg_nm = "#047857" if is_b else (HUD_TEXT_INK if is_act else "#64748B")
         nw_e, nh_e, ntop_e = _measure_runs(pdraw, [(nm, fg_nm, 1.0, is_b or is_act)], eq_px, black=False)
-        tag_s = "借" if is_b else (pref if (is_act and pref) else ("白" if not is_act else ""))
+        tag_s = "借" if is_b else (pref if (is_act and pref) else (f"{pref}·无技" if pref else "无技"))
         tw_e, th_e, ttop_e = (
             _measure_runs(pdraw, [(tag_s, "#FFFFFF", 1.0, True)], stat_px, black=True)
             if tag_s

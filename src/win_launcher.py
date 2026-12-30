@@ -7161,7 +7161,7 @@ class LQSNCoachDesktopApp:
                 self._record_runtime_error("野上额外出行推荐", e)
 
             in_outing_view = (
-                mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant")
+                mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant", "blizzard_material_select")
                 or bool(wk_wd and wk_wd.get("is_gasha_continue"))
                 or not scored_wd
             )

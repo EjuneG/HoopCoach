@@ -468,6 +468,85 @@ edu_note_list = {
                 all("guild" in cb["note2"]["borrow_sources"] for cb in res_guild["notes"]["borrow_combos"])
             )
 
+    def test_issue56_duplicate_score_note_disambig_and_issue61_equip_inactive_tag(self) -> None:
+        """回归测试(#56 & #61)：同名同分笔记撞车自动标差异短标、常态零噪音；器材金技不适配保留属性字不显示[白]。"""
+        n_snow = {
+            "actor_id": 1005,
+            "actor_name": "闪堂",
+            "score": 455,
+            "rank": 7,
+            "stat_bonuses": {106: 63},
+            "cap_bonuses": {103: 138},
+            "special_entries": [{"entry_id": 600001, "name": "雪原的历练", "star": 3, "type": 104}],
+        }
+        n_east = {
+            "actor_id": 1005,
+            "actor_name": "闪堂",
+            "score": 455,
+            "rank": 7,
+            "stat_bonuses": {102: 71},
+            "cap_bonuses": {103: 153},
+            "position_sticker": "SG",
+            "special_entries": [{"entry_id": 500001, "name": "东部", "star": 2, "type": 101}],
+        }
+        n_unique = {
+            "actor_id": 1010,
+            "actor_name": "百目鬼",
+            "score": 481,
+            "rank": 8,
+            "stat_bonuses": {101: 70},
+            "cap_bonuses": {101: 150},
+        }
+        tag_map = na._build_note_disambig_tag_map([n_snow, n_east, n_unique])
+        self.assertEqual(tag_map.get(id(n_snow)), "雪原3★")
+        self.assertEqual(tag_map.get(id(n_east)), "东部2★")
+        self.assertNotIn(id(n_unique), tag_map)
+
+        # 两本同剧本同分时降级到主属性区分（意识+63 vs 弹跳+71）
+        n_snow2 = dict(n_east, special_entries=[{"entry_id": 600001, "name": "雪原的历练", "star": 3, "type": 104}])
+        tag_map2 = na._build_note_disambig_tag_map([n_snow, n_snow2])
+        self.assertEqual(tag_map2.get(id(n_snow)), "意识+63")
+        self.assertEqual(tag_map2.get(id(n_snow2)), "弹跳+71")
+
+        # 端到端写入 pregame_card left_tag 并由 Windows 选人卡片无异常渲染
+        adv_dup = {
+            "character": self.chars[self.core_id],
+            "rec_stats_str": "投射/弹跳",
+            "borrow_combos": [],
+            "pure_own_combos": [
+                {
+                    "note1": n_snow,
+                    "note2": n_unique,
+                    "total_compat": 27,
+                    "rank_name": "良",
+                    "disambig_tag_1": "雪原3★",
+                    "disambig_tag_2": "",
+                }
+            ],
+        }
+        mk = na.format_character_note_advice_hud_markup(adv_dup)
+        self.assertIn("·雪原3★", mk)
+        row0 = adv_dup["pregame_card"]["rows"][0]
+        self.assertEqual(row0["left_tag"], "雪原3★")
+        self.assertEqual(row0["right_tag"], "")
+
+        # #61: 定位不匹配器材摘要保留擅长属性字并标为 (弹·无技)，绝不显示 [白]
+        import equipment_advisor as eq_adv
+        import win_diegetic_hud as wdh
+
+        summary = eq_adv.build_equip_hud_summary(1016)
+        for item in summary.get("icon_items") or []:
+            self.assertNotIn("[白]", str(item.get("label") or ""))
+            if not item.get("active", True) and not item.get("is_borrow", False):
+                self.assertIn("无技", str(item.get("label") or ""))
+
+        card_for_render = dict(adv_dup["pregame_card"])
+        card_for_render["equip_items"] = [
+            {"id": 36004, "name": "瓶中青芽", "pref": "弹跳", "icon_path": "", "active": False, "is_borrow": False}
+        ]
+        rgba = wdh.render_pregame_card_rgba(card_for_render, dpi_scale=1.0)
+        self.assertIsNotNone(rgba)
+
 
 if __name__ == "__main__":
     unittest.main()

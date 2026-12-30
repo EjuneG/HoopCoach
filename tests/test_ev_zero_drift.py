@@ -294,6 +294,7 @@ print("OK_NO_IMPORT_POPUP", len(mods), len(calls))
             "weekend_minigame",
             "weekend_park",
             "weekend_restaurant",
+            "blizzard_material_select",
             "skill_choice",
             "match_ready",
             "store",
@@ -359,8 +360,26 @@ print("OK_NO_IMPORT_POPUP", len(mods), len(calls))
             {"slot_idx": 1, "rank": 2, "skill_name": "抢断", "style_key": "second", "badge_text": "备选", "reason": "通用"},
         ]
 
+        st_bz_mat = _make_state(
+            exp_round=26,
+            round_no=22,
+            ps=60,
+            gold=180,
+            chapter_cfg_id=6,
+            main_char_id=1037,
+            building_levels={1: 7, 2: 7, 3: 7, 4: 8},
+            building_levels_by_mat={21: 8, 22: 7, 23: 7},
+            building_materials={21: 18, 22: 14, 23: 12},
+            temperature=8,
+            weekdays_activity_material_list=[{"id": 21, "cnt": 23}, {"id": 22, "cnt": 23}, {"id": 23, "cnt": 23}],
+        )
         for mode in sorted(expected_modes):
-            st_use = st_wk if mode.startswith("weekend_") else st_day
+            if mode == "blizzard_material_select":
+                st_use = st_bz_mat
+            elif mode.startswith("weekend_"):
+                st_use = st_wk
+            else:
+                st_use = st_day
             specs, trough = hud_badges.build_badges_for_mode(
                 mode,
                 st_use,

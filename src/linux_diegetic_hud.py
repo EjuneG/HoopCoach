@@ -832,6 +832,8 @@ def measure_pregame_card_cairo(
         right_nm = html.escape(_clean_pregame_text(r.get("right_name") or ""))
         left_sc = int(r.get("left_score") or 0)
         right_sc = int(r.get("right_score") or 0)
+        left_tag = _clean_pregame_text(r.get("left_tag") or "")
+        right_tag = _clean_pregame_text(r.get("right_tag") or "")
         right_is_b = bool(r.get("right_is_borrow", False))
         friend_s = _clean_pregame_text(r.get("friend") or "")
         sp_s = _clean_pregame_text(r.get("superpower") or "")
@@ -839,12 +841,16 @@ def measure_pregame_card_cairo(
         parts = [f"<span font_desc='Noto Sans CJK SC Bold {pt_nm}' foreground='{name_fg}'>{left_nm}</span>"]
         if left_sc > 0:
             parts.append(f"<span font_desc='Noto Sans CJK SC Medium {pt_row_meta}' foreground='#64748B'> {left_sc}</span>")
+        if left_tag:
+            parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_row_meta}' foreground='#0369A1'>·{html.escape(left_tag)}</span>")
         parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_row_meta}' foreground='#94A3B8'>  +  </span>")
         if right_is_b:
             parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_row_b}' foreground='#047857'>借 </span>")
         parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_nm}' foreground='{name_fg}'>{right_nm}</span>")
         if right_sc > 0:
             parts.append(f"<span font_desc='Noto Sans CJK SC Medium {pt_row_meta}' foreground='#64748B'> {right_sc}</span>")
+        if right_tag:
+            parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_row_meta}' foreground='#0369A1'>·{html.escape(right_tag)}</span>")
         if friend_s:
             parts.append(
                 f"<span font_desc='Noto Sans CJK SC Regular {pt_row_meta}' foreground='#526585'> · {html.escape(friend_s)}</span>"
@@ -916,7 +922,7 @@ def measure_pregame_card_cairo(
         nm_mk = f"<span font_desc='Noto Sans CJK SC {wt_nm} {pt_eq}' foreground='{fg_nm}'>{html.escape(nm)}</span>"
         nw_e, nh_e = _m_markup(nm_mk)
 
-        tag_s = "借" if is_b else (pref if (is_act and pref) else ("白" if not is_act else ""))
+        tag_s = "借" if is_b else (pref if (is_act and pref) else (f"{pref}·无技" if pref else "无技"))
         tag_mk_e = ""
         tw_e, th_e, tbox_w = 0, 0, 0
         s_bg, s_bd, s_fg = (238, 244, 255), (191, 211, 248), "#334155"
@@ -4912,7 +4918,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 if hud:
                     if scored_c and hasattr(hud, "_last_turn_scored"):
                         hud._last_turn_scored = scored_c
-                    if cur_mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant") or wk_c.get("is_gasha_continue") or not scored_c:
+                    if cur_mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant", "blizzard_material_select") or wk_c.get("is_gasha_continue") or not scored_c:
                         hud.render_weekend_advice(state, wk_c)
                     else:
                         shop_tip_c = format_weekday_shop_tip(
@@ -4993,7 +4999,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             )
             if hud:
                 if wk_init_wd and (
-                    init_mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant")
+                    init_mode in ("weekend_map", "weekend_gashapon", "weekend_minigame", "weekend_park", "weekend_restaurant", "blizzard_material_select")
                     or wk_init_wd.get("is_gasha_continue")
                 ):
                     if hasattr(hud, "_last_turn_scored"):

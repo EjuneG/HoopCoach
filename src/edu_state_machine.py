@@ -430,6 +430,7 @@ def _reset_blizzard_run_fields(state: dict, *, reset_chapter: bool = False) -> N
     state["building_materials"] = {21: 0, 22: 0, 23: 0}
     state["building_consume_tbl"] = {}
     state["weekdays_activity_material_list"] = []
+    state["weekdays_activity_material_index"] = 0
     state["witch_burst"] = False
     state["witch_burst_rounds"] = []
     state["witch_burst_left_rounds"] = 0
@@ -1682,6 +1683,7 @@ def make_initial_state():
         "building_materials": {21: 0, 22: 0, 23: 0},
         "building_consume_tbl": {},
         "weekdays_activity_material_list": [],
+        "weekdays_activity_material_index": 0,
         "witch_burst": False,
         "witch_burst_rounds": [],
         "witch_burst_left_rounds": 0,
@@ -1881,7 +1883,11 @@ def clone_state_snapshot(state: dict) -> dict:
             k: (dict(v) if isinstance(v, dict) else v)
             for k, v in (state.get("building_consume_tbl") or {}).items()
         },
-        "weekdays_activity_material_list": list(state.get("weekdays_activity_material_list", [])),
+        "weekdays_activity_material_list": [
+            dict(x) if isinstance(x, dict) else x
+            for x in (state.get("weekdays_activity_material_list") or [])
+        ],
+        "weekdays_activity_material_index": int(state.get("weekdays_activity_material_index", 0) or 0),
         "witch_burst": bool(state.get("witch_burst", False)),
         "witch_burst_rounds": list(state.get("witch_burst_rounds", [])),
         "witch_burst_left_rounds": int(state.get("witch_burst_left_rounds", 0) or 0),
@@ -2095,10 +2101,28 @@ def _apply_token_chapter_and_env(state: dict, tok: str, erm: Any) -> bool:
                         if k_lv > 0 and v_cost > 0:
                             bc_map[k_lv] = v_cost
                 state["building_consume_tbl"] = bc_map
+            wmi_m = re.search(r"\bweekdays_activity_material_index\s*=\s*(\d+)", bd_body)
+            if wmi_m:
+                state["weekdays_activity_material_index"] = int(wmi_m.group(1))
             wml_body = _extract_lua_table_body(bd_body, "weekdays_activity_material_list")
             if wml_body is not None:
-                cleaned_wml = _RE_BRACKET_ASSIGN.sub(" ", wml_body)
-                state["weekdays_activity_material_list"] = [int(x) for x in _RE_UINT_TOKEN.findall(cleaned_wml)]
+                parsed_wml: list[dict[str, int]] = []
+                for sub_m in re.finditer(r"\{([^{}]*)\}", wml_body):
+                    sub = sub_m.group(1)
+                    id_m = re.search(r"\bid\s*=\s*(\d+)", sub)
+                    cnt_m = re.search(r"\bcnt\s*=\s*(\d+)", sub)
+                    if id_m:
+                        parsed_wml.append({
+                            "id": int(id_m.group(1)),
+                            "cnt": int(cnt_m.group(1)) if cnt_m else 20,
+                        })
+                if parsed_wml:
+                    state["weekdays_activity_material_list"] = parsed_wml
+                else:
+                    cleaned_wml = _RE_BRACKET_ASSIGN.sub(" ", wml_body)
+                    state["weekdays_activity_material_list"] = [
+                        {"id": int(x), "cnt": 20} for x in _RE_UINT_TOKEN.findall(cleaned_wml)
+                    ]
 
     # 提取雪灯祭数据 (witch_data)
     if "witch_data" in tok:
@@ -3438,6 +3462,7 @@ _STALE_MODAL_CLEANUP_SUFFIXES = (
     "edu_formation_train_start_blizzard_view",
     "formation_after_confirm_blizzard_view",
     "edu_chapter_blizzard_travel_selection_info_view",
+    "edu_chapter_blizzard_activity_material_select_view",
 )
 
 _LOADING_VIEW_SUFFIXES = (
@@ -4839,6 +4864,7 @@ def compute_active_hud_view_mode(state: dict) -> str:
       - "weekend_minigame"   : 周末 3号/11号街机小游戏三选一界面 (mini_game_choose_view / edu_chapter_blizzard_mini_game_choose_view)
       - "weekend_park"       : 周末 1号/9号公园休养选项界面
       - "weekend_restaurant" : 周末 8号/10号餐厅轻度/重度打工二选一界面
+      - "blizzard_material_select" : 雪原野上出行额外建筑材料三选一界面 (edu_chapter_blizzard_activity_material_select_view)
       - "ycjm02"             : 平日或周六加训二级面板（右侧 1~6 号训练按钮界面）
       - "weekend_map"        : 周末出行大地图（餐厅/街机/扭蛋/公园四大建筑）
       - "weekend_main"       : 周末一级主界面（右下外出/加训入口 + 右上商店入口）
@@ -4905,6 +4931,8 @@ def compute_active_hud_view_mode(state: dict) -> str:
         return "weekend_minigame"
 
     if short_views:
+        if "edu_chapter_blizzard_activity_material_select_view" in short_views:
+            return "blizzard_material_select"
         if not short_views.isdisjoint(_PARK_VIEW_SET):
             return "weekend_park"
         if not short_views.isdisjoint(_TRAVEL_INFO_VIEW_SET):

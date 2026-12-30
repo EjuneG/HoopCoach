@@ -1525,6 +1525,114 @@ def calc_blizzard_weekday_rest_material_ev(
     }
 
 
+_BLIZZARD_MAT_DISPLAY_ORDER = {23: 0, 22: 1, 21: 2}
+_BLIZZARD_MAT_SHORT_NAMES = {21: "营舍", 22: "餐车", 23: "球场"}
+
+
+def evaluate_blizzard_activity_material_choices(
+    state: dict,
+    strategy: Optional[dict] = None,
+) -> list[dict]:
+    """
+    评估雪原野上出行「额外获得建筑材料」三选一（23 球场 / 22 餐车 / 21 营舍）各选项的确定性 EV。
+    - 复用 calc_blizzard_building_material_ev + calc_blizzard_temperature_ev（不施加随机休息折算系数）；
+    - 自动读取 state["weekdays_activity_material_list"] 中的实测 cnt（含赛季强化等级缩放，如 +23）；
+    - 返回按综合 EV 降序排列的候选列表。
+    """
+    if not isinstance(state, dict) or not is_blizzard_chapter(state):
+        return []
+    strat = strategy if isinstance(strategy, dict) else {}
+    cid = int(state.get("chapter_cfg_id", 6) or 6)
+    b_lvs = state.get("building_levels_by_mat") or {}
+    b_mats = state.get("building_materials") or {}
+
+    raw_list = state.get("weekdays_activity_material_list") or []
+    entries: list[tuple[int, int]] = []
+    seen_ids: set[int] = set()
+    for item in raw_list:
+        if isinstance(item, dict):
+            mk = int(item.get("id") or 0)
+            cnt = int(item.get("cnt") or 20)
+        else:
+            try:
+                mk = int(item)
+                cnt = 20
+            except Exception:
+                continue
+        if mk in (21, 22, 23) and mk not in seen_ids and cnt > 0:
+            seen_ids.add(mk)
+            entries.append((mk, cnt))
+    if not entries:
+        entries = [(23, 20), (22, 20), (21, 20)]
+
+    scored: list[dict] = []
+    for mk, mat_qty in entries:
+        cur_lv = max(0, int(b_lvs.get(mk, 0) or 0))
+        cur_stock = max(0, int(b_mats.get(mk, 0) or 0))
+        sim_lv = cur_lv
+        sim_stock = cur_stock + mat_qty
+        ups = 0
+        while True:
+            c_need = blizzard_next_building_cost(cid, sim_lv, mat_key=mk, state=state)
+            if c_need is None or c_need <= 0 or sim_stock < int(c_need):
+                break
+            sim_stock -= int(c_need)
+            sim_lv += 1
+            ups += 1
+        next_need_after = blizzard_next_building_cost(cid, sim_lv, mat_key=mk, state=state)
+        remain_to_next = (
+            max(0, int(next_need_after) - sim_stock)
+            if (next_need_after is not None and int(next_need_after) > 0)
+            else 0
+        )
+
+        pseudo_cmd = {
+            "currency_tbl": {mk: mat_qty},
+            "npc_currency_tbl": {},
+            "preview_temperature": ups * 4,
+            "has_xiaodeng": False,
+            "sup_count": 0,
+        }
+        b_res = calc_blizzard_building_material_ev(pseudo_cmd, state, strat, is_sat_train=False)
+        t_res = calc_blizzard_temperature_ev(pseudo_cmd, state, strat, is_sat_train=False)
+        bldg_ev = float(b_res.get("ev", 0.0) or 0.0)
+        temp_ev = float(t_res.get("ev", 0.0) or 0.0)
+        total_ev = round(bldg_ev + temp_ev, 1)
+
+        bname = _BLIZZARD_MAT_SHORT_NAMES.get(mk, f"建材{mk}")
+        if ups > 0:
+            short_hint = f"升Lv.{sim_lv}·+{ups * 4}°C"
+        elif remain_to_next > 0:
+            short_hint = f"差{remain_to_next}升"
+        else:
+            short_hint = f"+{mat_qty}"
+
+        scored.append({
+            "mat_id": mk,
+            "name": bname,
+            "cnt": mat_qty,
+            "cur_lv": cur_lv,
+            "new_lv": sim_lv,
+            "immediate_ups": ups,
+            "remain_to_next": remain_to_next,
+            "bldg_ev": round(bldg_ev, 1),
+            "temp_ev": round(temp_ev, 1),
+            "ev": total_ev,
+            "short_hint": short_hint,
+            "reasons": list(b_res.get("reasons") or []) + list(t_res.get("reasons") or []),
+        })
+
+    scored.sort(
+        key=lambda x: (
+            -float(x["ev"]),
+            -int(x["immediate_ups"]),
+            -float(x["bldg_ev"]),
+            _BLIZZARD_MAT_DISPLAY_ORDER.get(int(x["mat_id"]), 9),
+        )
+    )
+    return scored
+
+
 def calc_blizzard_buy5_marginal_ev(
     state: dict,
     strategy: Optional[dict] = None,

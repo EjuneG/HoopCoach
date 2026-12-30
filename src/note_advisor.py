@@ -5770,6 +5770,10 @@ def recommend_notes_for_character(
     ]
     borrow_top = _select_combos(borrow_pairs, top_k=5)
 
+    # 2.5 同名同分撞车区分短标（仅存顶层映射，零侵入 combo 字典结构以保快/慢路径零漂移）
+    own_disambig_map = _build_note_disambig_tag_map(own_list)
+    borrow_disambig_map = _build_note_disambig_tag_map(raw_borrow_list)
+
     # 3. 助战淘金指南：固定手头最契合的 1 本自备笔记（优先红/彩非同名雪原笔记），推荐去好友/社团列表里搜哪几位高相性球员
     best_single_own = None
     best_single_val = (-1, -1.0)
@@ -5870,6 +5874,8 @@ def recommend_notes_for_character(
         "is_cross_pos": is_cross_pos,
         "borrow_combos": borrow_top,
         "pure_own_combos": pure_own_top,
+        "own_disambig_tags": own_disambig_map,
+        "borrow_disambig_tags": borrow_disambig_map,
         "generic_combos": generic_combos[:5],
         "scout_targets": scout_targets,
         "auto_breeders": auto_breeders,
@@ -6018,6 +6024,137 @@ def format_character_note_advice_terminal(adv: dict) -> str:
     return "\n".join(lines)
 
 
+_POS_STICKER_SHORT_MAP = {
+    "PG": "控卫★",
+    "SG": "分卫★",
+    "SF": "小前★",
+    "PF": "大前★",
+    "C": "中锋★",
+}
+
+
+def _extract_note_disambig_features(note: dict) -> tuple[str, str, str, str]:
+    """提取单本笔记在游戏列表卡面上最易肉眼辨识的 4 维短特征：(剧本星级, 主属性, 上限词条, 位置贴纸/特条)。"""
+    if not isinstance(note, dict):
+        return ("", "", "", "")
+
+    # 1. 剧本因子 / 星级（最醒目大贴纸）
+    scenario_feat = ""
+    sp_info = get_note_superpower_info(note)
+    if sp_info.get("known") and int(sp_info.get("star") or 0) > 0:
+        st = int(sp_info["star"])
+        scenario_feat = f"雪原{st}★" if sp_info.get("kind") == "snow_exp" else f"超能力{st}★"
+    else:
+        for se in (note.get("special_entries") or []):
+            if not isinstance(se, dict):
+                continue
+            nm = str(se.get("name") or "").strip()
+            if not nm or nm in ("技能", "经理的超能力"):
+                continue
+            tp = int(se.get("type") or 0)
+            st = int(se.get("star") or 0)
+            if tp in (101, 102, 103, 104) and st > 0:
+                short_nm = nm[:3]
+                scenario_feat = f"{short_nm}{st}★"
+                break
+
+    # 2. 主属性词条（列表卡面第 1 行，如「意识+63」「弹跳+71」）
+    stat_feat = ""
+    stat_b = {int(k): int(v) for k, v in (note.get("stat_bonuses") or {}).items() if int(v or 0) > 0}
+    if stat_b:
+        sid, val = max(stat_b.items(), key=lambda kv: (kv[1], -kv[0]))
+        stat_feat = f"{STAT_NAMES.get(sid, str(sid))}+{val}"
+
+    # 3. 上限词条（列表卡面第 2 行，如「防限+138」）
+    cap_feat = ""
+    cap_b = {int(k): int(v) for k, v in (note.get("cap_bonuses") or {}).items() if int(v or 0) > 0}
+    if cap_b:
+        sid, val = max(cap_b.items(), key=lambda kv: (kv[1], -kv[0]))
+        cap_feat = f"{STAT_NAMES.get(sid, str(sid))[:1]}限+{val}"
+
+    # 4. 位置适性贴纸 / 高星特条
+    pos_feat = ""
+    ps = str(note.get("position_sticker") or "").strip().upper()
+    if ps:
+        pos_feat = _POS_STICKER_SHORT_MAP.get(ps, f"{ps}★")
+    else:
+        for se in (note.get("special_entries") or []):
+            if not isinstance(se, dict):
+                continue
+            if int(se.get("entry_id") or 0) in SUPERPOWER_ENTRY_IDS or _is_snow_exp_entry(se):
+                continue
+            nm = str(se.get("name") or "").strip()
+            if nm and nm not in ("技能", "经理的超能力"):
+                st = int(se.get("star") or 0)
+                pos_feat = f"{nm[:4]}{st}★" if st > 0 else nm[:4]
+                break
+
+    return (scenario_feat, stat_feat, cap_feat, pos_feat)
+
+
+def _build_note_disambig_tag_map(notes: list[dict]) -> dict[int, str]:
+    """
+    检测同池内同名同分（相同 actor_id + score）的笔记撞车；
+    仅对确实发生撞车且特征不同的笔记生成最短唯一区分标签（常态零噪音）。
+    返回 `{id(note): short_tag}`。
+    """
+    buckets: dict[tuple[int, int], list[dict]] = {}
+    for n in (notes or []):
+        if not isinstance(n, dict):
+            continue
+        aid = int(n.get("actor_id") or 0)
+        sc = int(n.get("score") or 0)
+        if aid <= 0 or sc <= 0:
+            continue
+        buckets.setdefault((aid, sc), []).append(n)
+
+    result: dict[int, str] = {}
+    for group in buckets.values():
+        if len(group) < 2:
+            continue
+        feats = [_extract_note_disambig_features(n) for n in group]
+        # 若同桶内所有笔记的 4 维特征完全一致（重复记录），不输出冗余标签
+        if len(set(feats)) < 2:
+            continue
+        for i, n in enumerate(group):
+            fi = feats[i]
+            peers = [feats[j] for j in range(len(group)) if j != i and feats[j] != fi]
+            if not peers:
+                continue
+            chosen = ""
+            # 优先单维唯一区分（剧本星级 > 主属性 > 上限 > 位置/特条）
+            for d in range(4):
+                cand = fi[d]
+                if cand and all(p[d] != cand for p in peers):
+                    chosen = cand
+                    break
+            # 单维不足以唯一区分时，取能唯一区分的两维短组合
+            if not chosen:
+                for d1 in range(4):
+                    if not fi[d1]:
+                        continue
+                    for d2 in range(d1 + 1, 4):
+                        if not fi[d2]:
+                            continue
+                        if all((p[d1], p[d2]) != (fi[d1], fi[d2]) for p in peers):
+                            chosen = f"{fi[d1]}·{fi[d2]}"
+                            break
+                    if chosen:
+                        break
+            # 兜底：取能区分最多 peer 的首个非空特征
+            if not chosen:
+                best_d = max(
+                    (d for d in range(4) if fi[d]),
+                    key=lambda d: (sum(1 for p in peers if p[d] != fi[d]), -d),
+                    default=None,
+                )
+                if best_d is not None:
+                    chosen = fi[best_d]
+            if chosen:
+                result[id(n)] = chosen
+    return result
+
+
 def _format_combo_superpower_tag(note1: dict, note2: dict) -> str:
     """将双本笔记的顶级剧本因子（经理的超能力 / 雪原的历练）星级浓缩为极简标签（如「超能力 3★+2★」「雪原 3★+2★」「超能力3★+雪原2★」）。"""
     items: list[tuple[str, int]] = []
@@ -6064,6 +6201,9 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
     ba_status = str(ba.get("status") or "all")
     ba_allowed = list(ba.get("allowed_sources") or [])
 
+    own_disambig = adv.get("own_disambig_tags") or {}
+    borrow_disambig = adv.get("borrow_disambig_tags") or {}
+
     if adv.get("borrow_combos"):
         cb = adv["borrow_combos"][0]
         n1, nb = cb["note1"], cb["note2"]
@@ -6088,15 +6228,19 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         else:
             badge_prefix = "借"
 
+        left_tag = str(cb.get("disambig_tag_1") or own_disambig.get(id(n1), "") or "").strip()
+        right_tag = str(cb.get("disambig_tag_2") or borrow_disambig.get(id(nb), "") or "").strip()
+        left_tag_mk = f"<span foreground='#0369A1' weight='bold'>·{html.escape(left_tag)}</span>" if left_tag else ""
+        right_tag_mk = f"<span foreground='#0369A1' weight='bold'>·{html.escape(right_tag)}</span>" if right_tag else ""
         friend_mk = f"<span foreground='#526585'>（{html.escape(friend_disp)}）</span>" if friend_disp else ""
         sp_mk = f"   <span size='small' foreground='#7C3AED' weight='bold'>{html.escape(sp_tag)}</span>" if sp_tag else ""
         lines.append(
             f"<span weight='bold' foreground='{badge_color}'>★ {badge_prefix} {compat}·{html.escape(rank_nm)}</span>  "
             f"<span foreground='#101B33'><b>{html.escape(str(n1['actor_name']))}</b>"
-            f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>"
+            f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>{left_tag_mk}"
             f" + <span foreground='#047857' weight='bold'>借</span>"
             f"<b>{html.escape(str(nb['actor_name']))}</b>"
-            f"<span foreground='#64748B'> {int(nb.get('score') or 0)}</span>{friend_mk}</span>{sp_mk}"
+            f"<span foreground='#64748B'> {int(nb.get('score') or 0)}</span>{right_tag_mk}{friend_mk}</span>{sp_mk}"
         )
         card_rows.append({
             "kind": "borrow",
@@ -6105,8 +6249,10 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             "badge_tone": badge_tone,
             "left_name": str(n1.get("actor_name") or ""),
             "left_score": int(n1.get("score") or 0),
+            "left_tag": left_tag,
             "right_name": str(nb.get("actor_name") or ""),
             "right_score": int(nb.get("score") or 0),
+            "right_tag": right_tag,
             "right_is_borrow": True,
             "borrow_source": src_short,
             "friend": friend_disp,
@@ -6128,6 +6274,10 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         rank_nm = str(cb.get("rank_name") or "")
         is_primary = not card_rows
         sp_tag = _format_combo_superpower_tag(n1, n2)
+        left_tag = str(cb.get("disambig_tag_1") or own_disambig.get(id(n1), "") or "").strip()
+        right_tag = str(cb.get("disambig_tag_2") or own_disambig.get(id(n2), "") or "").strip()
+        left_tag_mk = f"<span foreground='#0369A1' weight='bold'>·{html.escape(left_tag)}</span>" if left_tag else ""
+        right_tag_mk = f"<span foreground='#0369A1' weight='bold'>·{html.escape(right_tag)}</span>" if right_tag else ""
         sp_mk = f"   <span size='small' foreground='#7C3AED' weight='bold'>{html.escape(sp_tag)}</span>" if sp_tag else ""
         if is_primary:
             badge_tone = "orange" if compat >= 35 else "blue"
@@ -6135,18 +6285,18 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             lines.append(
                 f"<span weight='bold' foreground='{badge_color}'>★ 自 {compat}·{html.escape(rank_nm)}</span>  "
                 f"<span foreground='#101B33'><b>{html.escape(str(n1['actor_name']))}</b>"
-                f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>"
+                f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>{left_tag_mk}"
                 f" + <b>{html.escape(str(n2['actor_name']))}</b>"
-                f"<span foreground='#64748B'> {int(n2.get('score') or 0)}</span></span>{sp_mk}"
+                f"<span foreground='#64748B'> {int(n2.get('score') or 0)}</span>{right_tag_mk}</span>{sp_mk}"
             )
         else:
             badge_tone = "soft_blue"
             lines.append(
                 f"<span weight='bold' foreground='#1D4ED8'>◆ 自 {compat}·{html.escape(rank_nm)}</span>  "
                 f"<span foreground='#334155'>{html.escape(str(n1['actor_name']))}"
-                f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>"
+                f"<span foreground='#64748B'> {int(n1.get('score') or 0)}</span>{left_tag_mk}"
                 f" + {html.escape(str(n2['actor_name']))}"
-                f"<span foreground='#64748B'> {int(n2.get('score') or 0)}</span></span>{sp_mk}"
+                f"<span foreground='#64748B'> {int(n2.get('score') or 0)}</span>{right_tag_mk}</span>{sp_mk}"
             )
         card_rows.append({
             "kind": "own",
@@ -6155,8 +6305,10 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             "badge_tone": badge_tone,
             "left_name": str(n1.get("actor_name") or ""),
             "left_score": int(n1.get("score") or 0),
+            "left_tag": left_tag,
             "right_name": str(n2.get("actor_name") or ""),
             "right_score": int(n2.get("score") or 0),
+            "right_tag": right_tag,
             "right_is_borrow": False,
             "friend": "",
             "superpower": sp_tag,

@@ -76,9 +76,10 @@ GUIDE_DB_FILE = os.path.join(BASE_DIR, "data", "equipment_guide_db.json")
 # 3 列卡盒左边界 rx（宽度 213/1920 = 0.1109，列间距 276/1920 = 0.14375）
 GRID_COL_RX = (385.0 / 1920.0, 661.0 / 1920.0, 937.0 / 1920.0)
 GRID_ROW_PITCH_RY = 346.0 / 1080.0
-# 完整可见行的 LV 暗条 ry 范围（顶部不裁头，底部不撞排序按钮）
+# 完整可见行的 LV 暗条 ry 范围（顶部不裁头，底部留足空档不撞 y≈0.86 的排序按钮；
+# 实机 1920×1009 满屏滑到底时最底完整行位于 ry≈0.564，图标底边 0.775，故上限放宽至 0.625）
 GRID_FULL_ROW_RY_MIN = 0.105
-GRID_FULL_ROW_RY_MAX = 0.560
+GRID_FULL_ROW_RY_MAX = 0.625
 # 卡内官方图标正方形相对 (col_rx, y_lv) 的偏移与边长（在 1920×1080 下为 dx=-3, dy=28, side=200）
 ICON_DX_RX = -3.0 / 1920.0
 ICON_DY_RY = 28.0 / 1080.0
@@ -332,7 +333,7 @@ def _classify_card_rarity_banner(img, cx: int, y_lv: int) -> str:
         for x in range(x0, x1, step_x):
             r, g, b = px[x, y]
             total += 1
-            if r > 215 and g > 165 and b < 95:
+            if (r > 215 and g > 165 and b < 95) or (r > 210 and g > 160 and b < 135 and (r - b) > 75):
                 gold += 1
             elif r > 210 and g < 115 and b < 100:
                 red += 1
@@ -361,7 +362,7 @@ def _detect_grid_awake_stars(img, cx: int, y_lv: int) -> int:
     x0 = max(0, int(round(cx + 45 * sx)))
     x1 = min(w, int(round(cx + 175 * sx)))
     y0 = max(0, int(round(y_lv + 260 * sy)))
-    y1 = min(h, int(round(y_lv + 312 * sy)))
+    y1 = min(h, int(round(min(y_lv + 312 * sy, 0.858 * h))))
     return count_gold_column_blobs(
         img,
         x0,
@@ -817,6 +818,20 @@ class EquipVisualScanSession:
                 self.ssr_cards[cid]["break_level"] = br
                 self.ssr_cards[cid]["break_verified"] = True
                 self.ssr_cards[cid]["awake_level"] = max(int(self.ssr_cards[cid].get("awake_level") or 0), aw)
+            elif float(det.get("confidence") or 0.0) >= DETAIL_MATCH_MIN_SCORE:
+                # 右侧详情面板已高置信命中自有 SSR（如网格位恰被选中框遮挡或滚出底边）时一并补录，避免漏计
+                self.ssr_cards[cid] = {
+                    "cfg_id": cid,
+                    "name": det["name"],
+                    "level": min(50, 30 + br * 5),
+                    "level_detected": False,
+                    "awake_level": aw,
+                    "break_level": br,
+                    "break_verified": True,
+                    "confidence": float(det.get("confidence") or 0.0),
+                    "hits": 1,
+                }
+                changed = True
 
         if res.get("has_partial_bottom_row"):
             self.ever_saw_partial_bottom = True
@@ -828,8 +843,7 @@ class EquipVisualScanSession:
             self._single_screen_hits = 0
 
         if res.get("reached_sr_boundary"):
-            sr_cnt = int(res.get("sr_cards_in_frame") or 0)
-            self._sr_boundary_hits += 2 if sr_cnt >= 2 else 1
+            self._sr_boundary_hits += 1
             if self._sr_boundary_hits >= self.boundary_confirm_frames:
                 if not self.reached_sr_boundary:
                     changed = True

@@ -2032,6 +2032,56 @@ class TestBlizzardHudBadges(unittest.TestCase):
         cl_2star = [(sp["left"], sp["right"]) for sp in specs_2star if sp.get("row_group") == "store_checklist"]
         self.assertEqual(cl_2star, [("①买", "白神超强力商品 · 折0金")])
 
+    def test_issue59_blizzard_weekday_activity_material_select_mode_and_badges(self) -> None:
+        """回归测试(#59)：野上平日出行额外建材三选一视图识别、结构化解析与按实机左中右(球场23/餐车22/营舍21)贴标。"""
+        import edu_state_machine as esm
+        import live_coach as lc
+
+        st = esm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["round"] = 22
+        st["exp_round"] = 26
+        st["round_type"] = 1
+        st["weekday_outing"] = True
+        st["weekend_map_open"] = True
+        st["building_levels"] = {1: 7, 2: 7, 3: 7, 4: 8}
+        st["building_levels_by_mat"] = {21: 8, 22: 7, 23: 7}
+        st["building_materials"] = {21: 18, 22: 14, 23: 12}
+        st["temperature"] = 8
+        st["temperature_tier"] = "cold"
+        st["has_lamp"] = True
+        st["active_ui_views"] = [
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_activity_material_select_view",
+        ]
+        lua_tok = (
+            "building_data = { weekdays_activity_material_index = 0, "
+            "weekdays_activity_material_list = { {cnt = 23,id = 21}, {cnt = 23,id = 22}, {cnt = 23,id = 23} } }"
+        )
+        esm.update_state_from_token(st, lua_tok)
+        self.assertEqual(
+            st["weekdays_activity_material_list"],
+            [{"id": 21, "cnt": 23}, {"id": 22, "cnt": 23}, {"id": 23, "cnt": 23}],
+        )
+        self.assertEqual(st["weekdays_activity_material_index"], 0)
+
+        mode = esm.compute_active_hud_view_mode(st)
+        self.assertEqual(mode, "blizzard_material_select")
+
+        strat = lc.load_strategy("training_flow")
+        specs, trough = hud_badges.build_badges_for_mode(mode, st, strategy=strat)
+        self.assertEqual(len(specs), 3)
+        self.assertEqual(specs[0]["style"], "best")
+        self.assertTrue(specs[0]["left"].startswith("★ EV "))
+        self.assertIn("野上出行建材", trough)
+        # 验证实机卡片从左到右映射：球场(23)在左(0.194)、餐车(22)在中(0.500)、营舍(21)在右(0.806)
+        rx_by_name = {
+            ("球场" if "球场" in s["right"] else ("餐车" if "餐车" in s["right"] else "营舍")): s["rx"]
+            for s in specs
+        }
+        self.assertAlmostEqual(rx_by_name["球场"], 0.194, places=3)
+        self.assertAlmostEqual(rx_by_name["餐车"], 0.500, places=3)
+        self.assertAlmostEqual(rx_by_name["营舍"], 0.806, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

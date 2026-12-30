@@ -2246,7 +2246,15 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
             is_b = bool(item.get("is_borrow", int(eq["id"]) == CURRENT_ASSIST_EQUIP_ID and not item.get("owned_info")))
             short_nm = str(eq["name"])[:4]
             pref_c = str(eq["preferred_training"])[:1]
-            lbl_s = f"借{short_nm}" if is_b else (f"{short_nm}({pref_c})" if item["skill_eval"]["active"] else f"{short_nm}[白]")
+            lbl_s = (
+                f"借{short_nm}"
+                if is_b
+                else (
+                    f"{short_nm}({pref_c})"
+                    if item["skill_eval"]["active"]
+                    else (f"{short_nm}({pref_c}·无技)" if pref_c else f"{short_nm}(无技)")
+                )
+            )
             icon_items.append({
                 "id": eq["id"],
                 "name": eq["name"],

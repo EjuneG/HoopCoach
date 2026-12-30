@@ -326,6 +326,7 @@ from ev_engine import (  # noqa: E402
     eval_weekday_store_refresh_potion_buy,
     eval_weekday_zero_fail_advice,
     resolve_weekday_rescue_advice,
+    evaluate_blizzard_activity_material_choices,
     evaluate_story_event,
     evaluate_waka_divination_refresh,
     evaluate_weekend_and_shop,
@@ -598,6 +599,7 @@ register_hud_badge_callbacks(
     check_lineup_and_equip_synergy_fn=check_lineup_and_equip_synergy,
     get_char_role_tags_fn=get_char_role_tags,
     format_character_note_advice_hud_markup_fn=format_character_note_advice_hud_markup,
+    evaluate_blizzard_activity_material_choices_fn=evaluate_blizzard_activity_material_choices,
 )
 
 

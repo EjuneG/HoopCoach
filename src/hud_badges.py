@@ -1006,6 +1006,14 @@ DEFAULT_HUD_ANCHORS = {
     "store_screen": {
         "checklist_ry": 0.918,
     },
+    # 雪原野上出行额外获得建筑材料三选一（实机 16:9 画面从左到右：球场23 / 餐车22 / 营舍21）
+    "blizzard_material_select_screen": {
+        "options": {
+            "23": {"rx": 0.194, "ry": 0.205},
+            "22": {"rx": 0.500, "ry": 0.205},
+            "21": {"rx": 0.806, "ry": 0.205},
+        },
+    },
     "top_bar_slot": {"rx": 0.500, "ry": 0.095},
     "bottom_trough": {"rx": 0.500, "ry": 0.915},
 }
@@ -5485,6 +5493,66 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
     return _finish(wd_items)
 
 
+def _build_badges_blizzard_material_select(ctx: dict) -> tuple[list[dict], str]:
+    """雪原野上出行「今日出行可额外获得建筑材料」三选一（球场23 / 餐车22 / 营舍21）贴身角标。"""
+    state = ctx["state"]
+    strategy = ctx.get("strategy")
+    anc = ctx["anc"]
+    show_sec = ctx["show_sec"]
+    wk = ctx.get("last_wk_adv")
+
+    eval_fn = get_registered_hud_callback("evaluate_blizzard_activity_material_choices_fn")
+    choices = call_with_optional_strategy(eval_fn, state, strategy=strategy) if callable(eval_fn) else []
+    specs: list[dict] = []
+
+    mat_opts = anc.get("blizzard_material_select_screen", {}).get("options", {})
+    if not mat_opts:
+        mat_opts = {
+            "23": {"rx": 0.194, "ry": 0.205},
+            "22": {"rx": 0.500, "ry": 0.205},
+            "21": {"rx": 0.806, "ry": 0.205},
+        }
+
+    if choices:
+        for idx, item in enumerate(choices[: (3 if show_sec else 1)]):
+            mk = str(item.get("mat_id") or "")
+            mc = mat_opts.get(mk)
+            if not mc:
+                continue
+            ev_v = float(item.get("ev", 0.0) or 0.0)
+            bname = str(item.get("name") or "")
+            shint = str(item.get("short_hint") or "")
+            if idx == 0:
+                specs.append({
+                    "left": f"★ EV {ev_v:.0f}",
+                    "right": f"首选{bname}·{shint}" if shint else f"首选{bname}",
+                    "rx": mc["rx"],
+                    "ry": mc["ry"],
+                    "anchor": "bottom_center",
+                    "style": "best",
+                    "tail": True,
+                })
+            elif show_sec:
+                specs.append({
+                    "left": f"EV {ev_v:.0f}",
+                    "right": f"{bname}·{shint}" if shint else bname,
+                    "rx": mc["rx"],
+                    "ry": mc["ry"],
+                    "anchor": "bottom_center",
+                    "style": "second",
+                    "tail": True,
+                })
+
+    if isinstance(wk, dict) and wk:
+        trough = _format_weekend_trough(wk, catalog=ctx["catalog"], state=state)
+    elif choices:
+        top = choices[0]
+        trough = f"野上出行建材 ▶ ★ 首选{top['name']}(+{top['cnt']}) · EV {float(top['ev']):.0f}"
+    else:
+        trough = ""
+    return specs, trough
+
+
 MODE_BADGE_BUILDERS: dict[str, Callable[[dict], tuple[list[dict], str]]] = {
     "hidden": _build_badges_empty,
     "initactor": _build_badges_empty,
@@ -5497,6 +5565,7 @@ MODE_BADGE_BUILDERS: dict[str, Callable[[dict], tuple[list[dict], str]]] = {
     "weekend_minigame": _build_badges_weekend_minigame,
     "weekend_park": _build_badges_weekend_park,
     "weekend_restaurant": _build_badges_weekend_restaurant,
+    "blizzard_material_select": _build_badges_blizzard_material_select,
     "skill_choice": _build_badges_skill_choice,
     "match_ready": _build_badges_match_ready,
     "store": _build_badges_store,
@@ -5513,6 +5582,7 @@ _EXPERIMENTAL_WARN_MODES = frozenset({
     "weekend_minigame",
     "weekend_park",
     "weekend_restaurant",
+    "blizzard_material_select",
     "store",
 })
 
