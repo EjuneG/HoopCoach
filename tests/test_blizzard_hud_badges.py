@@ -2082,6 +2082,130 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertAlmostEqual(rx_by_name["餐车"], 0.500, places=3)
         self.assertAlmostEqual(rx_by_name["营舍"], 0.806, places=3)
 
+    def test_sunday_gamble_work_option_hud_badges_never_show_unconditional_heavy_work(self):
+        """周日怪味饮料+ 动态期权：地图/打工馆/商店清单精准展示条件动作，不误渲染为无条件重度打工。"""
+        cat = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
+        st_r7 = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=7,
+            round=6,
+            round_type=2,
+            weekend_day=2,
+            ps=49,
+            max_ps=130,
+            gold=414,
+            teammate_char_ids=[1045, 1011, 1041, 1038],
+            store_items=[
+                {"id": 31060, "price": 10, "num": 1, "orig_price": 40},
+                {"id": 31031, "price": 30, "num": 2, "orig_price": 60},
+            ],
+        )
+        gwo_b = {
+            "item_id": 31060,
+            "item_name": "怪味饮料+",
+            "hit_act": (8, 20),
+            "miss_act": (8, 19),
+            "max_gamble_bottles": 3,
+            "hit_prob": 0.7578,
+            "exp_burns": 1.03,
+            "clear_arashi_slots_first": False,
+            "arashi_rem_slots": 6,
+            "path_mode": "gamble_restock_chain",
+        }
+        wk_b = {
+            "day_tag": "第1周·周日",
+            "wk_day": 2,
+            "is_two_day_plan": False,
+            "best_act": (8, 20),
+            "blizzard_best_act": (10, 105),
+            "best_ev": 516.9,
+            "net_best_ev": 142.5,
+            "base_keep_gold_ev": 374.4,
+            "best_compact": "🛒先赌怪味饮料+(追补≤3·76%)｜中➔重打工/未中➔轻打工",
+            "gamble_work_option": gwo_b,
+            "act_ev_map": {
+                (8, 20): {"total_ev": 516.9, "net_total_ev": 142.5, "compact": "🛒先赌怪味饮料+(追补≤3·76%)｜中➔重打工/未中➔轻打工", "gamble_work_option": gwo_b},
+                (10, 105): {"total_ev": 516.9, "net_total_ev": 142.5, "compact": "🛒先赌怪味饮料+(追补≤3·76%)｜中➔重打工/未中➔轻打工", "gamble_work_option": gwo_b},
+                (8, 19): {"total_ev": 468.5, "net_total_ev": 94.1, "compact": "💼轻打工(+80+20金)"},
+                (10, 104): {"total_ev": 468.5, "net_total_ev": 94.1, "compact": "💼轻打工(+80+20金)"},
+            },
+            "recommended_shop_buys": [{
+                "id": 31060,
+                "count": 1,
+                "cat": "stamina",
+                "price": 10,
+                "is_gamble": True,
+                "gamble_work_option": True,
+                "gamble_work_option_first": True,
+                "max_gamble_bottles": 3,
+                "reason": "先赌重打工(中停➔重/未中补货续赌≤3)",
+            }],
+        }
+
+        # 1) weekend_map：角标显示条件动作，不出现裸「重度打工」
+        sp_map, tr_map = hud_badges.build_badges_for_mode("weekend_map", st_r7, last_wk_adv=wk_b, store_item_catalog=cat)
+        flat_map = _flatten_output(sp_map, tr_map)
+        self.assertIn("先赌饮料·中重/未中轻", flat_map)
+        self.assertNotIn("重度打工", flat_map)
+        for fw in _FORBIDDEN_PREACH_WORDS:
+            self.assertNotIn(fw, flat_map)
+
+        # 2) weekend_restaurant：未喝药时重打工卡片降为 warn 且明示先去商店赌
+        sp_rs, _ = hud_badges.build_badges_for_mode("weekend_restaurant", st_r7, last_wk_adv=wk_b, store_item_catalog=cat)
+        heavy_sp = [s for s in sp_rs if "赌中选重" in str(s.get("right", ""))]
+        light_sp = [s for s in sp_rs if "未中选轻" in str(s.get("right", ""))]
+        self.assertEqual(len(heavy_sp), 1)
+        self.assertEqual(heavy_sp[0]["style"], "warn")
+        self.assertEqual(len(light_sp), 1)
+
+        # 3) store 清单（路径 B）：①赌 怪味饮料+ · 10金·中停/补续≤3
+        sp_st, _ = hud_badges.build_badges_for_mode("store", st_r7, last_wk_adv=wk_b, store_item_catalog=cat)
+        chk_b = [s for s in sp_st if s.get("row_group") == "store_checklist"]
+        self.assertEqual(len(chk_b), 1)
+        self.assertIn("①赌", chk_b[0]["left"])
+        self.assertIn("中停/补续≤3", chk_b[0]["right"])
+
+        # 4) store 清单（路径 A 先清岚山槽后零槽赌）：属性书排①，怪味饮料+排②
+        gwo_a = dict(gwo_b, clear_arashi_slots_first=True, max_gamble_bottles=1, path_mode="drain_then_gamble")
+        wk_a = dict(
+            wk_b,
+            gamble_work_option=gwo_a,
+            act_ev_map={
+                (8, 20): {"total_ev": 510.0, "net_total_ev": 135.6, "compact": "🛒先清6岚山槽→零槽赌怪味饮料+(50%)｜中➔重打工/未中➔轻打工", "gamble_work_option": gwo_a},
+                (10, 105): {"total_ev": 510.0, "net_total_ev": 135.6, "compact": "🛒先清6岚山槽→零槽赌怪味饮料+(50%)｜中➔重打工/未中➔轻打工", "gamble_work_option": gwo_a},
+                (8, 19): {"total_ev": 468.5, "net_total_ev": 94.1, "compact": "💼轻打工(+80+20金)"},
+                (10, 104): {"total_ev": 468.5, "net_total_ev": 94.1, "compact": "💼轻打工(+80+20金)"},
+            },
+            recommended_shop_buys=[
+                {"id": 31031, "count": 2, "cat": "stat", "price": 30, "arashi_early_drain": True, "arashiyama_restock_prio": True, "reason": "先清6岚山槽免占槽"},
+                {"id": 31060, "count": 1, "cat": "stamina", "price": 10, "is_gamble": True, "gamble_work_option": True, "after_arashi_drain": True, "max_gamble_bottles": 1, "reason": "清槽后零槽赌重打工"},
+            ],
+        )
+        sp_map_a, _ = hud_badges.build_badges_for_mode("weekend_map", st_r7, last_wk_adv=wk_a, store_item_catalog=cat)
+        self.assertIn("先清槽赌·中重/未中轻", _flatten_output(sp_map_a, ""))
+        sp_st_a, _ = hud_badges.build_badges_for_mode("store", st_r7, last_wk_adv=wk_a, store_item_catalog=cat)
+        chk_a = [s for s in sp_st_a if s.get("row_group") == "store_checklist"]
+        self.assertEqual(len(chk_a), 2)
+        self.assertIn("①", chk_a[0]["left"])
+        self.assertIn("运控秘籍", chk_a[0]["right"])
+        self.assertIn("②赌", chk_a[1]["left"])
+        self.assertIn("中重/未中轻", chk_a[1]["right"])
+
+        # 5) 赌中刷新后（gamble_work_option=None）：自动恢复确定性 ★ 重度打工
+        wk_done = dict(
+            wk_b,
+            gamble_work_option=None,
+            act_ev_map={
+                (8, 20): {"total_ev": 588.0, "net_total_ev": 213.6, "compact": "🔨重打工(-25体+130+30金)"},
+                (10, 105): {"total_ev": 588.0, "net_total_ev": 213.6, "compact": "🔨重打工(-25体+130+30金)"},
+                (8, 19): {"total_ev": 468.5, "net_total_ev": 94.1, "compact": "💼轻打工(+80+20金)"},
+                (10, 104): {"total_ev": 468.5, "net_total_ev": 94.1, "compact": "💼轻打工(+80+20金)"},
+            },
+            recommended_shop_buys=[],
+        )
+        sp_map_done, _ = hud_badges.build_badges_for_mode("weekend_map", dict(st_r7, ps=109), last_wk_adv=wk_done, store_item_catalog=cat)
+        self.assertTrue(any(s.get("style") == "best" and s.get("right") == "重度打工" for s in sp_map_done))
+
 
 if __name__ == "__main__":
     unittest.main()

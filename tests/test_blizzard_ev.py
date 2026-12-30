@@ -10183,5 +10183,176 @@ class TestBlizzard3xGreatAuditCalibration(unittest.TestCase):
         self.assertLessEqual(tot_24, tot_25 + 0.5)
 
 
+class TestSundayHeavyWorkRescueAndGambleOption(unittest.TestCase):
+    """2026-12-31 周日重打工 40~70 体稳药兜底真空修复 + 怪味饮料+ 动态期权（含 1041 岚山补货树）。"""
+
+    def _make_r7_anchor_state(self, **overrides):
+        base_shelf = [
+            {"id": 31128, "num": 2, "price": 15, "orig_price": 45},
+            {"id": 31011, "num": 2, "price": 30, "orig_price": 60},
+            {"id": 30007, "num": 1, "price": 0, "orig_price": 0},
+            {"id": 31060, "num": 1, "price": 10, "orig_price": 40},
+            {"id": 31031, "num": 2, "price": 30, "orig_price": 60},
+            {"id": 31120, "num": 2, "price": 15, "orig_price": 45},
+            {"id": 31056, "num": 1, "price": 0, "orig_price": 0},
+            {"id": 31076, "num": 2, "price": 30, "orig_price": 60},
+        ]
+        st = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=7,
+            round=6,
+            round_type=2,
+            weekend_day=2,
+            ps=49,
+            max_ps=130,
+            gold=414,
+            temperature=-9,
+            main_char_id=1019,
+            teammate_char_ids=[1045, 1011, 1041, 1038],
+            char_talents={
+                1019: {101901: 7, 10191: 1, 10192: 1},
+                1045: {104501: 7},
+                1011: {101101: 7, 10111: 1, 10112: 1},
+                1041: {104101: 7},
+                1038: {103801: 7},
+            },
+            building_levels_by_mat={21: 3, 22: 3, 23: 0},
+            building_materials={21: 5, 22: 11, 23: 24},
+            store_ppa={2: 10, 3: 10, 4: 10, 5: 10},
+            work_heavy_cnt=1,
+            blizzard_heavy_work_cnt=1,
+            item_restock_tbl={},
+            store_items=base_shelf,
+            gashapon_list=[],
+            minigame_list=[],
+        )
+        st.update(overrides)
+        return st
+
+    def test_r7_49ps_arashiyama_gamble_drink_dynamic_option_beats_light_work(self):
+        """复现 12_31___00_01_07_r2 R7：0★岚山 6/6 槽 + 10金怪味饮料+ 动态期权连赌≤3瓶(75.78%)远胜轻打工。"""
+        strat = ev.load_strategy("store_flow")
+        st = self._make_r7_anchor_state()
+        wk = ev.evaluate_weekend_and_shop(st, strat)
+
+        self.assertEqual(wk["best_act"], (8, 20))
+        gwo = wk.get("gamble_work_option")
+        self.assertIsNotNone(gwo)
+        self.assertEqual(gwo["item_id"], 31060)
+        self.assertEqual(gwo["hit_act"], (8, 20))
+        self.assertEqual(gwo["miss_act"], (8, 19))
+        self.assertEqual(gwo["max_gamble_bottles"], 3)
+        self.assertAlmostEqual(gwo["hit_prob"], 0.7578, places=3)
+        self.assertAlmostEqual(gwo["exp_burns"], 1.03, places=1)
+        self.assertGreater(gwo["w1_keep_drink_ev"], 5.0)
+
+        wl_ev = wk["act_ev_map"][(8, 19)]["total_ev"]
+        wh_ev = wk["act_ev_map"][(8, 20)]["total_ev"]
+        self.assertGreater(wh_ev, wl_ev + 30.0)
+        self.assertIn("中➔重打工/未中➔轻打工", wk["best_compact"])
+
+        rec_ids = [int(x["id"]) for x in (wk.get("recommended_shop_buys") or [])]
+        self.assertIn(31060, rec_ids)
+        self.assertEqual(rec_ids[0], 31060)
+
+    def test_40_to_69_ps_safe_potion_rescue_vacuum_fixed_and_sub40_no_gamble_bypass(self):
+        """刀 1 稳药跨 wh_ps_floor 兜底修复 40<=ps<70 真空；同时严禁 ps<40 用赌狗药绕过 40 体安全线。"""
+        strat = ev.load_strategy("store_flow")
+        # 1) ps=52 (52-25=27 < 45)，货架有普通稳药精力饮料(30金,+20体；52+20-25=47 >= 45)，无赌狗药
+        st_safe = self._make_r7_anchor_state(
+            exp_round=14,
+            round=12,
+            ps=52,
+            gold=220,
+            teammate_char_ids=[1045, 1011, 1038, 1030],  # 无岚山
+            store_ppa={2: 35, 3: 35, 4: 35, 5: 35},
+            store_items=[
+                {"id": 31000, "num": 1, "price": 30, "orig_price": 30},  # 精力饮料 +20体
+            ],
+        )
+        wk_safe = ev.evaluate_weekend_and_shop(st_safe, strat)
+        self.assertIn((8, 20), wk_safe["act_ev_map"])
+        self.assertIsNone(wk_safe.get("gamble_work_option"))
+        self.assertGreater(
+            wk_safe["act_ev_map"][(8, 20)]["total_ev"],
+            wk_safe["act_ev_map"][(8, 19)]["total_ev"],
+        )
+
+        # 2) ps=35 < 40 且货架仅有 50% 赌狗药：严禁触发动态期权或绕过 40 体安全线放行重打工
+        st_low = self._make_r7_anchor_state(
+            ps=35,
+            store_items=[{"id": 31060, "num": 1, "price": 10, "orig_price": 40}],
+        )
+        wk_low = ev.evaluate_weekend_and_shop(st_low, strat)
+        self.assertIsNone(wk_low.get("gamble_work_option"))
+        self.assertNotIn((8, 20), wk_low["act_ev_map"])
+
+    def test_arashiyama_star_tiers_full_slots_and_no_arashiyama_gamble_option(self):
+        """校验 0★ / 1★ / 2★ 岚山概率树、满 6/6 槽零槽损与无岚山阵容动态期权数值。"""
+        strat = ev.load_strategy("store_flow")
+        # 1★ 岚山（10411: 1）：首购必补 + 单品 3 次上限，连赌命中率严格高于 0★ (0.7578)
+        st_1star = self._make_r7_anchor_state(
+            char_talents={
+                1019: {101901: 7, 10191: 1, 10192: 1},
+                1045: {104501: 7},
+                1011: {101101: 7, 10111: 1, 10112: 1},
+                1041: {104101: 7, 10411: 1},
+                1038: {103801: 7},
+            }
+        )
+        wk_1s = ev.evaluate_weekend_and_shop(st_1star, strat)
+        gwo_1s = wk_1s.get("gamble_work_option")
+        self.assertIsNotNone(gwo_1s)
+        self.assertGreater(gwo_1s["hit_prob"], 0.80)
+        self.assertGreaterEqual(gwo_1s["max_gamble_bottles"], 3)
+
+        # 6/6 岚山槽已用满：0 槽损、不再触发补货连赌（1 瓶 50% 命中）
+        st_full = self._make_r7_anchor_state(
+            item_restock_tbl={31031: 2, 31011: 2, 31076: 2},
+        )
+        wk_full = ev.evaluate_weekend_and_shop(st_full, strat)
+        gwo_full = wk_full.get("gamble_work_option")
+        self.assertIsNotNone(gwo_full)
+        self.assertEqual(gwo_full["exp_burns"], 0.0)
+        self.assertEqual(gwo_full["max_gamble_bottles"], 1)
+        self.assertAlmostEqual(gwo_full["hit_prob"], 0.5, places=3)
+
+        # 无岚山阵容：0 槽损、单瓶 50% 命中且依然胜过轻打工
+        st_no_arashi = self._make_r7_anchor_state(
+            teammate_char_ids=[1045, 1011, 1038, 1030],
+            char_talents={1019: {101901: 7, 10191: 1, 10192: 1}},
+        )
+        wk_na = ev.evaluate_weekend_and_shop(st_no_arashi, strat)
+        gwo_na = wk_na.get("gamble_work_option")
+        self.assertIsNotNone(gwo_na)
+        self.assertEqual(gwo_na["exp_burns"], 0.0)
+        self.assertEqual(gwo_na["max_gamble_bottles"], 1)
+        self.assertAlmostEqual(gwo_na["hit_prob"], 0.5, places=3)
+        self.assertEqual(wk_na["best_act"], (8, 20))
+
+    def test_ch5_and_training_flow_wh_ps_floor_zero_drift_guard(self):
+        """守卫老剧本 ch5 与训练流：绝不触发怪味饮料+重打工动态期权，原高体 wh_ps_floor 护栏零漂移。"""
+        train_strat = ev.load_strategy("training_flow")
+        st_ch6_tr = self._make_r7_anchor_state(exp_round=14, round=12, ps=78, gold=160)
+        wk_ch6_tr = ev.evaluate_weekend_and_shop(st_ch6_tr, train_strat)
+        self.assertIsNone(wk_ch6_tr.get("gamble_work_option"))
+        self.assertNotIn((8, 20), wk_ch6_tr["act_ev_map"])
+
+        st_ch5_tr = self._make_r7_anchor_state(
+            chapter_cfg_id=5,
+            season_id=1,
+            exp_round=21,
+            round=16,
+            ps=78,
+            max_ps=140,
+            gold=160,
+            teammate_char_ids=[1001, 1002, 1003, 1004],
+            store_items=[{"id": 1162, "num": 1, "price": 40, "orig_price": 40}],
+        )
+        wk_ch5_tr = ev.evaluate_weekend_and_shop(st_ch5_tr, train_strat)
+        self.assertIsNone(wk_ch5_tr.get("gamble_work_option"))
+        self.assertNotIn((8, 20), wk_ch5_tr["act_ev_map"])
+
+
 if __name__ == "__main__":
     unittest.main()

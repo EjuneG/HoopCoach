@@ -24,12 +24,14 @@ if _SRC_DIR not in sys.path:
 from platform_compat import BASE_DIR, resolve_game_dirs
 try:
     from edu_log_parser import extract_role_identity_from_log_file
+    import cap_supply_demand as _csd
     import game_constants
     import hud_badges
     import profile_store
     import storage_io
 except ImportError:  # pragma: no cover
     from src.edu_log_parser import extract_role_identity_from_log_file
+    from src import cap_supply_demand as _csd
     from src import game_constants, hud_badges, profile_store, storage_io
 
 GUIDE_DB_FILE = os.path.join(BASE_DIR, "data", "equipment_guide_db.json")
@@ -1681,14 +1683,25 @@ def _load_active_focus_stat_name() -> str:
     return ""
 
 
-def _score_equip_for_char(eq: dict, char_obj: dict, break_level: int = 4, focus_stat_name: str = "") -> dict:
-    """综合评估单件器材对目标球员的「比赛技能适配 + 育成推荐训练契合 + 满级三维 + 专项特化联动」。"""
+def _score_equip_for_char(
+    eq: dict,
+    char_obj: dict,
+    break_level: int = 4,
+    focus_stat_name: str = "",
+    *,
+    awake_level: int = 0,
+    sd_ctx: Optional[dict] = None,
+) -> dict:
+    """综合评估单件器材对目标球员的「比赛技能适配 + 育成推荐训练契合 + 满级三维 + 专项特化 + 高压维上限红利」。"""
     eid = int(eq["id"])
     if eid == CURRENT_ASSIST_EQUIP_ID:
         return {
             "equip": eq,
             "break_level": break_level,
             "total_score": 999.0,
+            "base_power_score": 999.0,
+            "cap_saved_rank": 0.0,
+            "cap_bonus": 0.0,
             "train_match": "协助核心",
             "skill_eval": evaluate_skill_match(eq, char_obj),
             "icon_path": get_equip_icon_path(eq),
@@ -1698,6 +1711,9 @@ def _score_equip_for_char(eq: dict, char_obj: dict, break_level: int = 4, focus_
             "equip": eq,
             "break_level": break_level,
             "total_score": 10.0,
+            "base_power_score": 10.0,
+            "cap_saved_rank": 0.0,
+            "cap_bonus": 0.0,
             "train_match": "旧赛季协助",
             "skill_eval": evaluate_skill_match(eq, char_obj),
             "icon_path": get_equip_icon_path(eq),
@@ -1736,11 +1752,34 @@ def _score_equip_for_char(eq: dict, char_obj: dict, break_level: int = 4, focus_
         focus_bonus = 11.0 if skill_ev["active"] else 4.0
         train_match = f"🎯{focus_stat_name}特化·{train_match}"
 
-    total = (train_score + stat_sc) * br_mult + skill_ev["score"] + eff_comm_sc + focus_bonus
+    base_total = (train_score + stat_sc) * br_mult + skill_ev["score"] + eff_comm_sc + focus_bonus
+
+    # 高压撞顶维度上限卡红利（4 破 +100 / 1★+ 冒头上限，如一砖入魂/起跳之星/神谕之牌/充能汉堡/千金一掷/瓶中青芽）
+    cap_saved_rank = 0.0
+    cap_bonus = 0.0
+    if isinstance(sd_ctx, dict):
+        _s_pid, cap_map = _csd.get_equip_card_stat_and_cap(
+            {"id": eid, "equip": eq, "break_level": int(break_level), "awake_level": int(awake_level)}
+        )
+        dim_dist = sd_ctx.get("dim_dist") or {}
+        for c_pid, add_h in cap_map.items():
+            dd = dim_dist.get(c_pid)
+            if not dd or float(dd.get("ov_before", 0.0)) <= 20.0 or add_h <= 0.0:
+                continue
+            ov_after = _csd.calc_overflow(dd["mu"], dd["h_base"] + add_h, dd["s"])
+            cap_saved_rank += max(0.0, float(dd["ov_before"]) - ov_after)
+        if cap_saved_rank > 0.0:
+            raw_cb = min(14.0, cap_saved_rank * 0.085)
+            cap_bonus = raw_cb if skill_ev["active"] else (raw_cb * 0.35)
+
+    total = base_total + cap_bonus
     return {
         "equip": eq,
         "break_level": break_level,
         "total_score": round(total, 1),
+        "base_power_score": round(base_total, 1),
+        "cap_saved_rank": round(cap_saved_rank, 1),
+        "cap_bonus": round(cap_bonus, 1),
         "train_match": train_match,
         "skill_eval": skill_ev,
         "icon_path": get_equip_icon_path(eq),
@@ -1749,21 +1788,24 @@ def _score_equip_for_char(eq: dict, char_obj: dict, break_level: int = 4, focus_
 
 def classify_loadout_pattern(loadout: list[dict], char_obj: dict) -> dict:
     """
-    识别除协助核心（薪火之灯/旧赛季口哨）外的 4 张实战器材训练位集中度：
-    - 3+1 极攻：主单维 3 张 + 1 张（实战极攻暴击，主属性易冲 2500~3400）
-    - 2+2 专精：双属性各 2 张（双核暴击）
-    - 2+1+1 轻度集中：主属性 2 张 + 2 张辅维
-    - 1+1+1+1 均衡冲分：四维分散（偏水桶冲总评分）
+    统计除协助核心（薪火之灯/旧赛季口哨）外的 4 张实战器材训练位分布与上限卡数量。
+    雪原（ch6）高产流派下不再贴「半集中/偏水桶」等旧赛季价值标签，仅客观呈现训练位分布与上限卡含金量。
+    `archetype` 字段保留既有枚举值（pvp_31/pvp_22/hybrid/score_balanced）供内部兼容校验。
     """
     non_whistle = [x for x in (loadout or []) if int(x["equip"]["id"]) not in ALL_ASSIST_EQUIP_IDS]
     rec_trains = list(char_obj.get("recommend_train") or [])
     counts: dict[str, int] = {}
+    cap_card_count = 0
     for item in non_whistle:
         pt = item["equip"].get("preferred_training") or "其他"
         counts[pt] = counts.get(pt, 0) + 1
+        _s_pid, cap_map = _csd.get_equip_card_stat_and_cap(item)
+        if any(float(v or 0.0) > 0.0 for v in cap_map.values()):
+            cap_card_count += 1
     ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0] not in rec_trains, kv[0]))
     shape = "+".join(str(v) for _, v in ordered) if ordered else "空"
     detail = "+".join(f"{k}×{v}" for k, v in ordered) if ordered else "无"
+    detail_dots = " · ".join(f"{k}×{v}" for k, v in ordered) if ordered else "无"
     top_cnt = ordered[0][1] if ordered else 0
     sec_cnt = ordered[1][1] if len(ordered) > 1 else 0
     has_defense = counts.get("防守", 0) > 0
@@ -1772,17 +1814,16 @@ def classify_loadout_pattern(loadout: list[dict], char_obj: dict) -> dict:
     primary_hits = counts.get(primary_stat, 0) if primary_stat else 0
 
     if top_cnt >= 3:
-        style_tag = f"⚔️ {shape}极攻({detail})"
         archetype = "pvp_31"
     elif top_cnt == 2 and sec_cnt == 2:
-        style_tag = f"⚔️ 2+2专精({detail})"
         archetype = "pvp_22"
     elif top_cnt == 2:
-        style_tag = f"⚖️ {shape}半集中({detail})"
         archetype = "hybrid"
     else:
-        style_tag = f"📊 {shape}冲分均衡({detail}·偏水桶)"
         archetype = "score_balanced"
+
+    cap_suffix = f" · 含{cap_card_count}张上限卡" if cap_card_count > 0 else ""
+    style_tag = f"分布：{detail_dots}{cap_suffix}" if ordered else ""
 
     return {
         "shape": shape,
@@ -1790,6 +1831,7 @@ def classify_loadout_pattern(loadout: list[dict], char_obj: dict) -> dict:
         "counts": counts,
         "archetype": archetype,
         "tag": style_tag,
+        "cap_card_count": cap_card_count,
         "has_defense": has_defense,
         "rec_hits": rec_hits,
         "primary_stat": primary_stat,
@@ -1823,20 +1865,26 @@ def _is_qualified_pvp_loadout(
     char_obj: dict,
     target_mode: str,
     focus_stat_name: str = "",
-    max_score_drop: float = 28.0,
+    max_score_drop: float = 10.0,
 ) -> bool:
     """
-    校验自有池拼出的实战集中方案是否真正成立：
+    校验自有池拼出的训练流集中方案是否真正成立（严控降级换卡）：
     1. 阵型命中目标集中度（pvp_31 须 3+1，pvp_22 须 2+2 或 3+1）；
-    2. 所有集中维度(>=2张)必须属于角色核心属性白名单（推荐主练/副推/专项/防守），绝不拉无关属性硬凑假 2+2；
-    3. 综合战力折损可控，不为了凑阵型外壳而大幅牺牲高破主力卡。
+    2. pvp_31 主核须严守专项属性或第一主练属性，绝不因副属性库存多把主维歪凑掉；
+    3. 综合战力折损严格 <= max_score_drop(默认 10.0)，且绝不为凑阵型外壳踢掉 4 破上限卡换低分非上限卡。
     """
     pat = classify_loadout_pattern(trial_loadout, char_obj)
+    rec_trains = list(char_obj.get("recommend_train") or [])
     if target_mode == "pvp_31":
         if pat["archetype"] != "pvp_31":
             return False
-        primary_allowed = set(_get_pvp_core_stats(char_obj, focus_stat_name, include_defense=False))
-        # 若角色本身推荐防守，primary_allowed 已含防守；否则主核须为推荐/专项属性
+        primary_allowed = set()
+        if focus_stat_name:
+            primary_allowed.add(focus_stat_name)
+        elif rec_trains:
+            primary_allowed.add(rec_trains[0])
+        else:
+            primary_allowed.update(_get_pvp_core_stats(char_obj, focus_stat_name, include_defense=False)[:1])
         tri_stats = [st for st, cnt in pat["counts"].items() if cnt >= 3]
         if not tri_stats or any(st not in primary_allowed for st in tri_stats):
             return False
@@ -1856,6 +1904,23 @@ def _is_qualified_pvp_loadout(
     score_sum = sum(float(x.get("total_score") or 0.0) for x in score_non_w)
     if (score_sum - trial_sum) > max_score_drop:
         return False
+
+    # 硬护栏：严禁为凑阵型踢掉 4 破上限卡（如起跳之星/一砖入魂/神谕/汉堡/千金/青芽）换低分非上限卡
+    trial_ids = {int(x["equip"]["id"]) for x in trial_non_w}
+    score_ids = {int(x["equip"]["id"]) for x in score_non_w}
+    dropped_cards = [x for x in score_non_w if int(x["equip"]["id"]) not in trial_ids]
+    added_cards = [x for x in trial_non_w if int(x["equip"]["id"]) not in score_ids]
+    if dropped_cards and added_cards:
+        def _has_cap_val(it: dict) -> bool:
+            _, cm = _csd.get_equip_card_stat_and_cap(it)
+            return any(float(v or 0.0) > 0.0 for v in cm.values())
+        dropped_caps = [x for x in dropped_cards if _has_cap_val(x)]
+        added_non_caps = [x for x in added_cards if not _has_cap_val(x)]
+        if dropped_caps and added_non_caps:
+            max_dropped_cap_sc = max(float(x.get("total_score") or 0.0) for x in dropped_caps)
+            min_added_non_cap_sc = min(float(x.get("total_score") or 0.0) for x in added_non_caps)
+            if (max_dropped_cap_sc - min_added_non_cap_sc) > 4.0:
+                return False
     return True
 
 
@@ -1867,9 +1932,9 @@ def _build_specialized_loadout(
     focus_stat_name: str = "",
 ) -> list[dict]:
     """
-    基于贴吧高玩实战共识（防 9000 水桶虚战），从金技生效候选中构造偏科集中方案：
-    - target_mode == 'pvp_31'：哨子 + 3 张主属性(仅限专项/推荐属性) + 1 张防守(若主属性为防守则补副主练)
-    - target_mode == 'pvp_22'：哨子 + 2 张核心属性A + 2 张核心属性B(仅限专项/推荐属性/防守，绝不拉无关属性凑假2+2)
+    训练流高配偏科集中配装构造器（显式 --mode pvp_22 / pvp_31 使用）：
+    - target_mode == 'pvp_31'：协助卡 + 3 张主核心属性(严守专项/第一主练) + 1 张防守(或副主练)
+    - target_mode == 'pvp_22'：协助卡 + 2 张核心属性A + 2 张核心属性B(仅限专项/推荐属性/防守，绝不拉无关属性凑假2+2)
     """
     rec_trains = list(char_obj.get("recommend_train") or [])
     by_stat: dict[str, list[dict]] = {}
@@ -1889,16 +1954,21 @@ def _build_specialized_loadout(
             need -= 1
 
     if target_mode == "pvp_31":
-        # 仅在专项/推荐属性中选择张数最充沛的核心主练属性
+        # 严守专项属性 / 第一主练属性，不再因第二属性库存多就把第一主练歪凑掉
         primary_order = _get_pvp_core_stats(char_obj, focus_stat_name, include_defense=False)
-        main_stat = max(
-            primary_order,
-            key=lambda st: (min(3, len(by_stat.get(st, []))), st == focus_stat_name, st in rec_trains[:1]),
-            default="",
-        )
+        main_stat = ""
+        if focus_stat_name and len(by_stat.get(focus_stat_name, [])) >= 2:
+            main_stat = focus_stat_name
+        elif rec_trains and len(by_stat.get(rec_trains[0], [])) >= 2:
+            main_stat = rec_trains[0]
+        else:
+            main_stat = max(
+                primary_order,
+                key=lambda st: (min(3, len(by_stat.get(st, []))), st == focus_stat_name, st in rec_trains[:1]),
+                default="",
+            )
         if main_stat and len(by_stat.get(main_stat, [])) >= 2:
             _pick_from(main_stat, 3)
-        # 第 4 张优先补「防守」（贴吧实测：防守在防守回合全卡生效，体能之下第一实战属性），主属性为防守时补副主练
         sub_order = (
             [s for s in rec_trains if s != main_stat] + ["弹跳", "体能"]
             if main_stat == "防守"
@@ -1950,18 +2020,118 @@ def _pick_best_missing_ssr(
     return chosen
 
 
+def _estimate_note_pool_best_delta_h(
+    note_pool: Optional[dict],
+    core_id: int,
+) -> Optional[dict[int, float]]:
+    """
+    从真实笔记池（own_notes + borrowed_notes）估算各维可凑出的最高 2 本非同名笔记上限 ΔH。
+    - note_pool 为 None 时返回 None（不触发缺笔记池校验）；
+    - note_pool 为 dict（含空池 {}）时返回六维实际可提供 ΔH（空池即全 0）。
+    """
+    if note_pool is None:
+        return None
+    own_notes = list((note_pool.get("own_notes") or {}).values()) if isinstance(note_pool, dict) else []
+    bor_notes = list((note_pool.get("borrowed_notes") or {}).values()) if isinstance(note_pool, dict) else []
+    m_compat_est = 0.95
+
+    def _note_dim_dh(notes: list[dict]) -> dict[int, list[tuple[float, int]]]:
+        per_dim: dict[int, list[tuple[float, int]]] = {pid: [] for pid in _csd.STAT_IDS}
+        for n in notes:
+            if not isinstance(n, dict):
+                continue
+            aid = int(n.get("actor_id") or 0)
+            if aid == int(core_id):
+                continue
+            cap_t, _ = _csd.extract_note_cap_stat_tuples(n)
+            for pid, val, star in cap_t:
+                p_star = _csd.NOTE_CAP_STAR_TRIG_PROB.get(star, 0.688)
+                dh = float(val) * (1.0 + _csd.NOTE_SETTLE_ROUNDS_AVG * p_star * m_compat_est)
+                per_dim[pid].append((dh, aid))
+        for pid in _csd.STAT_IDS:
+            per_dim[pid].sort(key=lambda x: -x[0])
+        return per_dim
+
+    own_by_dim = _note_dim_dh(own_notes)
+    bor_by_dim = _note_dim_dh(bor_notes)
+    best_dh: dict[int, float] = {pid: 0.0 for pid in _csd.STAT_IDS}
+    for pid in _csd.STAT_IDS:
+        o_list = own_by_dim[pid][:4]
+        b_list = bor_by_dim[pid][:4]
+        best = 0.0
+        # 2 自备（非同名）
+        for i in range(len(o_list)):
+            best = max(best, o_list[i][0])
+            for j in range(i + 1, len(o_list)):
+                if o_list[i][1] != o_list[j][1]:
+                    best = max(best, o_list[i][0] + o_list[j][0])
+        # 1 自备 + 1 借用（非同名）
+        for dh_o, aid_o in o_list:
+            for dh_b, aid_b in b_list:
+                if aid_o != aid_b:
+                    best = max(best, dh_o + dh_b)
+        # 仅借用单本（自备暂无同维上限时，1 借用仍可单本抬顶）
+        if b_list:
+            best = max(best, b_list[0][0])
+        best_dh[pid] = round(best, 1)
+    return best_dh
+
+
+def _evaluate_loadout_cap_check(
+    loadout: list[dict],
+    char_obj: dict,
+    *,
+    archetype: str,
+    pace_prior_tbl: Optional[dict],
+    focus_stat_name: str,
+    chapter: int,
+    enhance_lv: Optional[int],
+    pool_delta_h: Optional[dict[int, float]],
+) -> dict:
+    """对单套 5 卡器材方案评估六维供需撞顶态势，并在传入 note_pool 时计算真实缺顶短标。"""
+    sd_ctx = _csd.build_supply_demand_context(
+        char_obj,
+        archetype=archetype,
+        equip_cards=loadout,
+        pace_prior_tbl=pace_prior_tbl,
+        focus_stat_id=focus_stat_name,
+        chapter=chapter,
+        enhance_lv=enhance_lv,
+    )
+    summary = _csd.calc_equip_cap_overflow_summary(
+        sd_ctx,
+        note_delta_h=pool_delta_h if pool_delta_h is not None else {},
+    )
+    if pool_delta_h is None:
+        # 未传入 note_pool 时不伪报「缺XX顶」笔记缺失告警，仅保留装备侧高压维参考
+        summary["short_cap_dims"] = []
+        summary["short_cap_dim_ids"] = []
+        summary["cap_warning_short"] = ""
+    summary["sd_ctx"] = sd_ctx
+    return summary
+
+
 def recommend_equipments_for_character(
     core_id: int,
     force_reload: bool = False,
     mode: str = "score",
     focus_stat: Any = _UNSET,
+    *,
+    note_pool: Optional[dict] = None,
+    pace_prior_tbl: Optional[dict] = None,
+    archetype: Optional[str] = None,
+    enhance_lv: Optional[int] = None,
+    chapter: int = 6,
+    runs: Optional[list] = None,
+    hud_cfg: Optional[dict] = None,
 ) -> dict:
     """
     为指定球员生成：
     1. owned_loadout: 基于玩家已识别自有器材池 + 薪火之灯（未满 3★ 满破必借好友满破 3★ 薪火之灯；自有满破 3★ 则走「自有 3★ 薪火之灯 + 自有 3 + 借 1 缺失 SSR」）
     2. bis_loadout: 全图鉴公测器材中的「本命毕业 5 卡方案」（mode='score' 默认冲评分均衡；'pvp_22'/'pvp_31' 切换实战偏科集中）
     3. pvp_22_loadout / pvp_31_loadout / owned_pvp_loadout: PVP 实战偏科集中双视角参考（防 9000 水桶虚战）
-    4. wish_tip / non_stack_pairs: 角色专属星愿攻略与同名陪练防踩坑提示
+    4. cap_check: 结合供需模型与真实笔记池的高压维撞顶校验（如缺意识顶）与 4 破/冒头上限卡红利估值
+    5. wish_tip / non_stack_pairs: 角色专属星愿攻略与同名陪练防踩坑提示
     """
     norm_mode = mode if mode in ("score", "pvp_22", "pvp_31") else "score"
     guide_db, equip_pool, chars_by_id = load_equip_data(force_reload=force_reload)
@@ -1977,13 +2147,29 @@ def recommend_equipments_for_character(
     assist_id_str = str(CURRENT_ASSIST_EQUIP_ID)
     assist_eq = equips.get(assist_id_str)
     focus_stat_name = _resolve_focus_stat_name(focus_stat)
+    eff_archetype = _csd.normalize_archetype(archetype) or _csd.infer_char_archetype(
+        char_obj, runs=runs, hud_cfg=hud_cfg, chapter=chapter
+    )
+    eff_enhance_lv = enhance_lv if enhance_lv is not None else _csd.infer_account_enhance_lv(runs=runs, chapter=chapter)
+    base_sd_ctx = _csd.build_supply_demand_context(
+        char_obj,
+        archetype=eff_archetype,
+        pace_prior_tbl=pace_prior_tbl,
+        focus_stat_id=focus_stat_name,
+        chapter=chapter,
+        enhance_lv=eff_enhance_lv,
+    )
+    pool_delta_h = _estimate_note_pool_best_delta_h(note_pool, int(core_id))
 
     # 先构建全图鉴有效金技 SSR 候选列表（排除全部协助卡，供毕业顶配与「自有满破3★灯借缺失SSR」复用）
     all_candidates = []
     for eid_str, eq in equips.items():
         if eid_str in _ALL_ASSIST_EQUIP_ID_STRS or not eq.get("released", False) or eq.get("rarity") != "SSR":
             continue
-        sc = _score_equip_for_char(eq, char_obj, break_level=4, focus_stat_name=focus_stat_name)
+        sc = _score_equip_for_char(
+            eq, char_obj, break_level=4, focus_stat_name=focus_stat_name,
+            awake_level=1, sd_ctx=base_sd_ctx,
+        )
         if not sc["skill_eval"]["active"]:
             continue
         all_candidates.append(sc)
@@ -2017,7 +2203,14 @@ def recommend_equipments_for_character(
         eq = equips.get(str(cfg_str))
         if not eq or not eq.get("released", True):
             continue
-        sc = _score_equip_for_char(eq, char_obj, break_level=int(oinfo.get("break_level", 4)), focus_stat_name=focus_stat_name)
+        sc = _score_equip_for_char(
+            eq,
+            char_obj,
+            break_level=int(oinfo.get("break_level", 4)),
+            focus_stat_name=focus_stat_name,
+            awake_level=int(oinfo.get("awake_level", 0) or 0),
+            sd_ctx=base_sd_ctx,
+        )
         sc["owned_info"] = oinfo
         sc["is_borrow"] = False
         owned_scored.append(sc)
@@ -2042,6 +2235,25 @@ def recommend_equipments_for_character(
     min_ssr_needed = 3 if has_max_owned_assist else 4
     owned_pvp_pool = owned_active_ssr if len(owned_active_ssr) >= min_ssr_needed else (owned_active or owned_scored)
     owned_pvp_target = "pvp_31" if norm_mode == "pvp_31" else "pvp_22"
+
+    def _pvp_3stack_overflow_penalty(trial_loadout: list[dict]) -> float:
+        """若传入真实笔记池且 3 张同维残余撞顶 > 220 Rank，在自有候选对比中施加温和降权。"""
+        if pool_delta_h is None:
+            return 0.0
+        pat = classify_loadout_pattern(trial_loadout, char_obj)
+        if pat.get("archetype") != "pvp_31":
+            return 0.0
+        chk = _evaluate_loadout_cap_check(
+            trial_loadout, char_obj,
+            archetype=eff_archetype, pace_prior_tbl=pace_prior_tbl,
+            focus_stat_name=focus_stat_name, chapter=chapter,
+            enhance_lv=eff_enhance_lv, pool_delta_h=pool_delta_h,
+        )
+        res_ov = float(chk.get("total_residual_overflow", 0.0))
+        if res_ov > 220.0:
+            return min(35.0, (res_ov - 220.0) * 0.12)
+        return 0.0
+
     if has_max_owned_assist:
         base_own_pool = owned_pvp_pool
         best_pvp_loadout = None
@@ -2069,7 +2281,7 @@ def recommend_equipments_for_character(
             if sum(1 for x in non_w if x.get("is_borrow")) > 1:
                 continue
             if _is_qualified_pvp_loadout(trial_loadout, owned_score_loadout, char_obj, owned_pvp_target, focus_stat_name):
-                sc_sum = sum(x["total_score"] for x in non_w)
+                sc_sum = sum(x["total_score"] for x in non_w) - _pvp_3stack_overflow_penalty(trial_loadout)
                 if best_pvp_loadout is None or sc_sum > best_pvp_score:
                     best_pvp_loadout = trial_loadout
                     best_pvp_score = sc_sum
@@ -2085,8 +2297,8 @@ def recommend_equipments_for_character(
         owned_pvp_loadout, owned_score_loadout, char_obj, owned_pvp_target, focus_stat_name
     )
     owned_pvp_pattern = classify_loadout_pattern(owned_pvp_loadout, char_obj)
-    if owned_pvp_qualified:
-        owned_pvp_note = f"✅ 自有池可组出实战集中阵型：{owned_pvp_pattern['tag']}"
+    if norm_mode in ("pvp_22", "pvp_31") and eff_archetype == "training" and owned_pvp_qualified:
+        owned_pvp_note = f"训练流集中参考：{owned_pvp_pattern['tag']}"
     else:
         owned_pvp_note = ""
 
@@ -2136,6 +2348,28 @@ def recommend_equipments_for_character(
     pvp_22_pattern = classify_loadout_pattern(pvp_22_loadout, char_obj)
     pvp_31_pattern = classify_loadout_pattern(pvp_31_loadout, char_obj)
 
+    # 3. 供需上限撞顶校验（对实盘主推与理论顶配分别产出轻量 cap_check，不含大对象）
+    owned_cap_raw = _evaluate_loadout_cap_check(
+        owned_loadout, char_obj,
+        archetype=eff_archetype, pace_prior_tbl=pace_prior_tbl,
+        focus_stat_name=focus_stat_name, chapter=chapter,
+        enhance_lv=eff_enhance_lv, pool_delta_h=pool_delta_h,
+    )
+    owned_cap_check = {k: v for k, v in owned_cap_raw.items() if k != "sd_ctx"}
+    owned_cap_check["demoted_3stack"] = bool(
+        pool_delta_h is not None
+        and owned_pattern.get("archetype") == "pvp_31"
+        and float(owned_cap_check.get("total_residual_overflow", 0.0)) > 220.0
+    )
+
+    bis_cap_raw = _evaluate_loadout_cap_check(
+        bis_loadout, char_obj,
+        archetype=eff_archetype, pace_prior_tbl=pace_prior_tbl,
+        focus_stat_name=focus_stat_name, chapter=chapter,
+        enhance_lv=eff_enhance_lv, pool_delta_h=pool_delta_h,
+    )
+    bis_cap_check = {k: v for k, v in bis_cap_raw.items() if k != "sd_ctx"}
+
     wish_info = guide_db.get("star_wish_guides", {}).get(str(core_id))
     roles_str = "/".join(char_obj.get("role_type") or ["通用"])
 
@@ -2151,6 +2385,8 @@ def recommend_equipments_for_character(
         "character": char_obj,
         "mode": norm_mode,
         "roles_str": roles_str,
+        "archetype": eff_archetype,
+        "enhance_lv": eff_enhance_lv,
         "owned_loadout": owned_loadout,
         "owned_benched": owned_benched,
         "owned_pattern": owned_pattern,
@@ -2164,9 +2400,40 @@ def recommend_equipments_for_character(
         "owned_pvp_loadout": owned_pvp_loadout,
         "owned_pvp_pattern": owned_pvp_pattern,
         "owned_pvp_note": owned_pvp_note,
+        "cap_check": owned_cap_check,
+        "bis_cap_check": bis_cap_check,
         "wish_headline": wish_info["headline"] if wish_info else "",
         "non_stacking_rules": guide_db.get("non_stacking_talents", []),
     }
+
+
+def calc_equip_loadout_base_power_rank(loadout: list[dict], char_obj: dict) -> float:
+    """
+    计算 5 卡器材方案「不含上限红利」的本体基础实力（折算到终局 Rank 尺度，供联合寻优跨器材对比）。
+    严格剔除 cap_bonus，确保联合净分只通过 -residual_overflow 计一次上限价值（零双计）。
+    """
+    total_base = 0.0
+    for item in (loadout or []):
+        if not isinstance(item, dict):
+            continue
+        eq = item.get("equip") if isinstance(item.get("equip"), dict) else item
+        try:
+            eid = int(eq.get("id") or item.get("id") or 0)
+        except (TypeError, ValueError):
+            eid = 0
+        if eid in ALL_ASSIST_EQUIP_IDS:
+            continue
+        if "base_power_score" in item:
+            total_base += float(item["base_power_score"])
+        elif "total_score" in item:
+            total_base += float(item["total_score"]) - float(item.get("cap_bonus") or 0.0)
+        else:
+            sc = _score_equip_for_char(
+                eq, char_obj, break_level=int(item.get("break_level", 4) or 4)
+            )
+            total_base += float(sc.get("base_power_score", sc.get("total_score", 0.0)))
+    # 器材本体分 1 分约折算 2.2 Rank（4 张满破 SSR 约 350~400 分 → ~800 Rank 尺度，与笔记/残余撞顶同量纲）
+    return round(total_base * 2.2, 1)
 
 
 def validate_equip_loadout(
@@ -2198,20 +2465,19 @@ def check_lineup_and_equip_synergy(
 
 
 def _format_hud_pattern_short(pat: Optional[dict]) -> tuple[str, str]:
-    """将阵型信息压缩为选人 HUD 专用的极简短标与色调（去 emoji、去括号复述）。"""
+    """将训练位分布压缩为选人 HUD 专用的中性极简短标（如「意2·投1·弹1」，去价值评价词）。"""
     if not isinstance(pat, dict):
         return "", "neutral"
+    counts = pat.get("counts")
+    if isinstance(counts, dict) and counts:
+        ordered = sorted(counts.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+        parts = [f"{str(k)[:1]}{int(v)}" for k, v in ordered[:4] if int(v) > 0]
+        if parts:
+            return "·".join(parts), "neutral"
     shape = str(pat.get("shape") or "").strip()
     if not shape:
         return "", "neutral"
-    arch = str(pat.get("archetype") or "").strip()
-    if arch == "pvp_31":
-        return f"{shape} 极攻", "green"
-    if arch == "pvp_22":
-        return f"{shape} 专精", "green"
-    if arch == "hybrid":
-        return f"{shape} 半集中", "neutral"
-    return f"{shape} 均衡", "neutral"
+    return shape, "neutral"
 
 
 def _format_hud_wish_short(wish_headline: str) -> str:
@@ -2315,17 +2581,17 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
                 ),
             })
 
-    # 拼装极简底栏 Pango 富文本：阵型与星愿合并为清爽单行，仅有预警时追加次行
+    # 拼装极简底栏 Pango 富文本：训练位分布与星愿合并为清爽单行，仅有预警时追加次行
     footer_parts: list[str] = []
     if used_owned:
         if formation_short:
             pat_col = "#047857" if formation_tone == "green" else "#334155"
             footer_parts.append(
-                f"<span size='small' foreground='#64748B'>阵型：</span>"
+                f"<span size='small' foreground='#64748B'>分布：</span>"
                 f"<span size='small' foreground='{pat_col}' weight='bold'>{html.escape(formation_short)}</span>"
             )
     else:
-        pat_suffix = f" · 阵型：{html.escape(formation_short)}" if formation_short else ""
+        pat_suffix = f" · 分布：{html.escape(formation_short)}" if formation_short else ""
         footer_parts.append(
             f"<span size='small' foreground='#1D4ED8'>通用毕业 5 卡推荐{pat_suffix}</span>"
         )
@@ -2456,10 +2722,10 @@ def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = 
             if int(it["equip"]["id"]) not in ALL_ASSIST_EQUIP_IDS
         )
 
-    lines.append("\n⚔️ 三、PVP 实战偏科集中配装参考（高配防 9000 水桶虚战，主属性直冲 2500~3400）：")
-    lines.append(f"  • 【2+2 双核专精】{rec['pvp_22_pattern']['tag']}：薪火之灯 + {_fmt_compact_cards(rec['pvp_22_loadout'])}")
-    lines.append(f"  • 【3+1 极攻暴击】{rec['pvp_31_pattern']['tag']}：薪火之灯 + {_fmt_compact_cards(rec['pvp_31_loadout'])}")
-    lines.append("  💡 实战铁律：防守属性在防守回合无论选哪张卡都会生效（体能之下第一属性）；3+1/2+2 高度依赖卡池深度，前期优先拉满主属性卡熟练度，后期死磕主维再补体能/意识。")
+    lines.append("\n⚔️ 三、训练流高配偏科集中参考（商店/扭蛋流以金技+上限卡优先，仅高配训练流按需凑形）：")
+    lines.append(f"  • 【2+2 双核】{rec['pvp_22_pattern']['tag']}：薪火之灯 + {_fmt_compact_cards(rec['pvp_22_loadout'])}")
+    lines.append(f"  • 【3+1 单核】{rec['pvp_31_pattern']['tag']}：薪火之灯 + {_fmt_compact_cards(rec['pvp_31_loadout'])}")
+    lines.append("  💡 雪原提示：商店/扭蛋流天然高产易撞顶，优先选金技生效 + 4破/冒头上限卡；仅高配训练流需要同维叠卡撬动主维，且须备齐对应上限笔记防溢出。")
 
     if rec["wish_headline"]:
         lines.append(f"\n{rec['wish_headline']}")

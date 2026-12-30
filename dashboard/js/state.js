@@ -28,7 +28,6 @@ export const state = {
   plannerCharId: 1002,
   plannerCharManual: false,
   plannerPlanMode: null,
-  plannerPvpMode: "pvp_22",
   plannerTargetPos: "",
   plannerMode: "score",
   plannerFocus: "",

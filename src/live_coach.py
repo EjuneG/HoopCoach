@@ -418,6 +418,7 @@ from note_advisor import (  # noqa: E402
     capture_game_screenshot,
     format_character_note_advice_hud_markup,
     format_character_note_advice_terminal,
+    get_cached_account_supply_demand_hints,
     load_live_note_borrow_quota,
     load_static_db as load_note_static_db,
     recommend_notes_for_character,

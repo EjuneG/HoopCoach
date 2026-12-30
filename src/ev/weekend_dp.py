@@ -20,6 +20,7 @@ from .primitives import (
     has_doumeki_star2,
     has_next_week_note_egg_window,
     has_nogami_in_lineup,
+    has_pending_blizzard_shop_ppa_growth,
     is_note_egg_cfg_id,
     is_note_egg_exhausted,
     is_shop_refresh_eve,
@@ -48,7 +49,9 @@ from .gacha import (
     eval_gacha_chain_addon,
 )
 from .shop_advice import (
+    calc_arashiyama_exact_burn_losses,
     calc_arashiyama_slot_opp_cost,
+    eval_arashiyama_midweek_early_drain,
     order_items_for_arashiyama_restock,
     plan_final_match_shop_clearance,
 )
@@ -578,6 +581,47 @@ def _calc_sat_pre_drink_slot_opp(dp: _WeekendDpCtx, pre_items: list[dict], *, ex
     _sat_slot_opp_cache[ck] = val_s
     return val_s
 
+
+def _calc_w1_sun_pre_drink_slot_opp(dp: _WeekendDpCtx, pre_items: list[dict], *, extra_budget_adj: float = 0.0) -> float:
+    """雪原 W1 周末（R06/R07，待涨 PPA 且商店跨周不刷新）前置买占槽稳药时，扣除与 weekend_shop 同源的岚山补货槽机会成本。"""
+    if not dp.arashi_slot_active_resc or not pre_items:
+        return 0.0
+    if not (dp.is_bliz_dp and dp.exp_r_dp in (6, 7) and has_pending_blizzard_shop_ppa_growth(dp.state)):
+        return 0.0
+    occ_items_d: list[dict] = []
+    for pi in pre_items:
+        iid_p = int(pi.get("id", 0) or 0)
+        if iid_p <= 0:
+            continue
+        shelf_p = dp.shelf_by_id_dp.get(iid_p) or {"id": iid_p, "price": int(pi.get("price", 0) or 0), "num": 1}
+        if not can_item_consume_arashiyama_slot(shelf_p, dp.state, profile=dp.arashi_prof_resc):
+            continue
+        p_p = int(pi.get("price", shelf_p.get("price", 0)) or 0)
+        q_p = max(1, int(pi.get("count", pi.get("qty", 1)) or 1))
+        occ_items_d.append({"id": iid_p, "qty": q_p, "price": p_p})
+    if not occ_items_d:
+        return 0.0
+    ck = (
+        "w1_sun",
+        tuple(sorted((x["id"], x["qty"], x["price"]) for x in occ_items_d)),
+        int(round(extra_budget_adj)),
+    )
+    cached_s = dp.sat_slot_opp_cache.get(ck)
+    if cached_s is not None:
+        return cached_s
+    dppa_w1 = dp.sat_dppa_dp if dp.sat_dppa_dp is not None else calc_blizzard_cycle_expected_dppa(dp.state)
+    val_s = calc_arashiyama_slot_opp_cost(
+        dp.state,
+        dp.state.get("store_items") or [],
+        occ_items_d,
+        strategy=dp.strategy,
+        expected_dppa=dppa_w1,
+        extra_budget_adj=extra_budget_adj,
+    )
+    dp.sat_slot_opp_cache[ck] = val_s
+    return val_s
+
+
 def _find_cheapest_safe_rescue_potions(
     dp: _WeekendDpCtx,
     start_p_in: int,
@@ -586,18 +630,21 @@ def _find_cheapest_safe_rescue_potions(
     reason_prefix: str = "加训低体防炸",
     *,
     exclude_arashi_slot: bool = False,
+    exclude_item_counts: Optional[dict[int, int]] = None,
 ) -> Optional[dict]:
     """寻找成本最低的稳药组合（1~2 瓶，严禁 50% 赌狗药）将体力拉至 >= need_ps_min；同价优先不占岚山补货槽且单瓶回体更高者。"""
     stamina_items = dp.stamina_items
     if start_p_in >= need_ps_min or budget_g < 0:
         return None
     safe_units = []
+    excl_map = exclude_item_counts or {}
     for st_it in stamina_items:
         if st_it.get("is_gamble") or int(st_it.get("ps", 0)) <= 0 or int(st_it.get("price", 0)) > budget_g:
             continue
         if exclude_arashi_slot and _item_consumes_arashi_slot_dp(dp, st_it):
             continue
-        for _ in range(int(st_it.get("num", 0))):
+        avail_num = int(st_it.get("num", 0)) - int(excl_map.get(st_it.get("id", 0), 0) or 0)
+        for _ in range(max(0, avail_num)):
             safe_units.append(st_it)
     if not safe_units:
         return None
@@ -648,6 +695,471 @@ def _find_cheapest_safe_rescue_potions(
         "counts": cnt_map,
         "items": items_u,
     }
+
+
+def eval_sunday_gamble_work_option(
+    dp: _WeekendDpCtx,
+    fctx: _FinalStepCtx,
+    wh_ps_floor: int,
+    wh_post_delta_eff: int,
+    wh_bench_sfx: str,
+    *,
+    base_wl_ev: float,
+    base_wl_buys: list[dict],
+) -> Optional[dict]:
+    """
+    周日「先赌怪味饮料+ → 中则重打工 / 未中退轻打工」动态期权求解器（含 1041 岚山补货精确条件树与零槽清槽路径）：
+    - 严守 40 体安全线（仅在 ps >= 40 且裸重打工后体力 < wh_ps_floor 时触发，绝不用 50% 赌狗药放行低体 <40 重打工）；
+    - 路径 A（零槽损优先）：带 1041 且货架正净 EV 属性书可先清满剩余岚山槽时，评估「先清满槽→零占槽赌饮料→中重/未中轻」；
+    - 路径 B（条件边际追补货连赌）：对货架赌狗精力药从末瓶向前做精确反向归纳，每瓶仅在边际翻盘净值 > 现金+条件槽损时追买，
+      特别地单品满 per_item_cap 后的末瓶自动按 0 新增槽损计价；
+    - W1 跨周一不刷店 Apples-to-Apples 校准：若基准轻打工未在周日喝掉该赌狗药，扣减将其保留至 W2 零槽饮用的机会成本。
+    """
+    if (
+        dp.is_weekday_outing
+        or dp.is_final_single_weekend
+        or dp.is_bliz_ch7_w6_dp
+        or fctx.final_store_persists_r49
+        or dp.next_week_trains <= 0
+        or dp.wh_urgent
+        or dp.arch_key_dp not in ("gacha", "store")
+    ):
+        return None
+
+    ps = dp.ps
+    ps_cap = dp.ps_cap
+    gold = dp.gold
+    if ps < 40 or wh_ps_floor <= 0:
+        return None
+
+    active_regen_tonight = dp.active_regen_tonight
+    base_regen_ps_bonus = dp.base_regen_ps_bonus
+    rem_regen_after_tonight = dp.rem_regen_after_tonight
+    ps_after_wh_raw = (
+        min(ps_cap, max(0, ps - 25) + active_regen_tonight)
+        if active_regen_tonight > 0
+        else max(0, ps - 25)
+    )
+    fin_ps_wh_raw = min(ps_cap, ps_after_wh_raw + rem_regen_after_tonight)
+    if fin_ps_wh_raw >= wh_ps_floor:
+        return None
+
+    gamble_cands: list[dict] = []
+    for st_it in dp.stamina_items:
+        if not st_it.get("is_gamble"):
+            continue
+        cnt_g = int(st_it.get("num", 0) or 0)
+        price_g = int(st_it.get("price", 0) or 0)
+        max_ps_g = int(st_it.get("max_ps", 0) or 0)
+        if cnt_g <= 0 or price_g > gold or max_ps_g <= 0:
+            continue
+        ps_hit_g = min(ps_cap, ps + max_ps_g)
+        after_wh_hit_g = (
+            min(ps_cap, max(0, ps_hit_g - 25) + active_regen_tonight)
+            if active_regen_tonight > 0
+            else max(0, ps_hit_g - 25)
+        )
+        fin_ps_hit_g = min(ps_cap, after_wh_hit_g + rem_regen_after_tonight)
+        if fin_ps_hit_g >= wh_ps_floor:
+            gamble_cands.append(st_it)
+
+    if not gamble_cands:
+        return None
+
+    state = dp.state
+    strategy = dp.strategy
+    keep_gold_ev = dp.keep_gold_ev
+    v_ps_delta = dp.v_ps_delta
+    plan_shop_inv_and_pot = dp.plan_shop_inv_and_pot
+    wl_today_gold = dp.wl_today_gold
+    wh_today_gold = dp.wh_today_gold
+    wl_ev_direct = dp.wl_ev_direct
+    _calc_wh_dir_ev = dp.calc_wh_dir_ev
+    wh_mates = dp.wh_mates
+    store_persists_after_sun = dp.store_persists_after_sun
+    arashi_prof = dp.arashi_prof_resc
+    store_items = state.get("store_items") or []
+    wl_bought_ids = {int(x.get("id", 0) or 0) for x in (base_wl_buys or []) if isinstance(x, dict)}
+
+    best_opt: Optional[dict] = None
+
+    for st_it in gamble_cands:
+        gamble_id = int(st_it["id"])
+        g_name = str(st_it.get("name") or "怪味饮料")
+        price = int(st_it["price"])
+        init_stock = max(1, int(st_it["num"]))
+        max_ps = int(st_it["max_ps"])
+        stat_ev_g = float(st_it.get("stat_ev", 0.0) or 0.0)
+        ps_hit = min(ps_cap, ps + max_ps)
+        after_wh_hit = (
+            min(ps_cap, max(0, ps_hit - 25) + active_regen_tonight)
+            if active_regen_tonight > 0
+            else max(0, ps_hit - 25)
+        )
+        excl_self = {gamble_id: 99}
+
+        hit_cache: dict[int, float] = {}
+        miss_cache: dict[int, float] = {}
+
+        def _eval_hit_state(g_rem: int) -> float:
+            g_k = max(0, int(g_rem))
+            cv = hit_cache.get(g_k)
+            if cv is not None:
+                return cv
+            inv_h, pot_h, _ = plan_shop_inv_and_pot(
+                ps_hit,
+                g_k,
+                post_ps_delta=wh_post_delta_eff,
+                allow_gamble=False,
+                regen_ps_bonus=rem_regen_after_tonight,
+                extra_gold_after=wh_today_gold,
+                exclude_item_counts=excl_self,
+                extra_ev_fn=lambda inv_c, _pot_c, _ep: (
+                    v_ps_delta(ps, ps_hit, extra_w_gain=inv_c["w_gain"])
+                    + _calc_wh_dir_ev(wh_mates, False, extra_w_gain=inv_c["w_gain"], start_ps=ps_hit)
+                ),
+            )
+            w_h = inv_h["w_gain"]
+            fin_p_h = (
+                min(ps_cap, int(pot_h["final_ps"]) + rem_regen_after_tonight)
+                if rem_regen_after_tonight > 0
+                else int(pot_h["final_ps"])
+            )
+            left_h = max(0, g_k - inv_h["cost"] - pot_h["cost"]) + wh_today_gold
+            best_h = (
+                inv_h["ev"]
+                + v_ps_delta(ps, ps_hit, extra_w_gain=w_h)
+                + _calc_wh_dir_ev(wh_mates, False, extra_w_gain=w_h, start_ps=ps_hit)
+                + pot_h["ev"]
+                + keep_gold_ev(left_h, end_ps=fin_p_h)
+            )
+            if store_persists_after_sun:
+                bud_hp = g_k + wh_today_gold
+                inv_hp, pot_hp, _ = plan_shop_inv_and_pot(
+                    after_wh_hit,
+                    bud_hp,
+                    allow_gamble=False,
+                    regen_ps_bonus=rem_regen_after_tonight,
+                    exclude_item_counts=excl_self,
+                    extra_ev_fn=lambda inv_c, _pot_c, _ep: (
+                        v_ps_delta(ps, ps_hit, extra_w_gain=inv_c["w_gain"])
+                        + _calc_wh_dir_ev(wh_mates, False, extra_w_gain=inv_c["w_gain"], start_ps=ps_hit)
+                    ),
+                )
+                w_hp = inv_hp["w_gain"]
+                fin_p_hp = (
+                    min(ps_cap, int(pot_hp["final_ps"]) + rem_regen_after_tonight)
+                    if rem_regen_after_tonight > 0
+                    else int(pot_hp["final_ps"])
+                )
+                left_hp = max(0, bud_hp - inv_hp["cost"] - pot_hp["cost"])
+                ev_hp = (
+                    inv_hp["ev"]
+                    + v_ps_delta(ps, ps_hit, extra_w_gain=w_hp)
+                    + _calc_wh_dir_ev(wh_mates, False, extra_w_gain=w_hp, start_ps=ps_hit)
+                    + pot_hp["ev"]
+                    + keep_gold_ev(left_hp, end_ps=fin_p_hp)
+                )
+                if ev_hp > best_h:
+                    best_h = ev_hp
+            hit_cache[g_k] = best_h
+            return best_h
+
+        def _eval_miss_state(g_rem: int) -> float:
+            g_k = max(0, int(g_rem))
+            cv = miss_cache.get(g_k)
+            if cv is not None:
+                return cv
+            inv_m, pot_m, _ = plan_shop_inv_and_pot(
+                ps,
+                g_k,
+                allow_gamble=False,
+                regen_ps_bonus=base_regen_ps_bonus,
+                extra_gold_after=wl_today_gold,
+                exclude_item_counts=excl_self,
+            )
+            fin_p_m = min(ps_cap, int(pot_m["final_ps"]) + base_regen_ps_bonus)
+            left_m = max(0, g_k - inv_m["cost"] - pot_m["cost"]) + wl_today_gold
+            best_m = inv_m["ev"] + wl_ev_direct + pot_m["ev"] + keep_gold_ev(left_m, end_ps=fin_p_m)
+            if store_persists_after_sun:
+                bud_mp = g_k + wl_today_gold
+                inv_mp, pot_mp, _ = plan_shop_inv_and_pot(
+                    ps,
+                    bud_mp,
+                    allow_gamble=False,
+                    regen_ps_bonus=base_regen_ps_bonus,
+                    exclude_item_counts=excl_self,
+                )
+                fin_p_mp = min(ps_cap, int(pot_mp["final_ps"]) + base_regen_ps_bonus)
+                left_mp = max(0, bud_mp - inv_mp["cost"] - pot_mp["cost"])
+                ev_mp = inv_mp["ev"] + wl_ev_direct + pot_mp["ev"] + keep_gold_ev(left_mp, end_ps=fin_p_mp)
+                if ev_mp > best_m:
+                    best_m = ev_mp
+            miss_cache[g_k] = best_m
+            return best_m
+
+        # W1 跨周一不刷店 Apples-to-Apples 留药校准：轻打工把货架原瓶留到 W2 零占槽饮用的净价值
+        w1_keep_drink_ev = 0.0
+        if store_persists_after_sun and gamble_id not in wl_bought_ids:
+            g_w_end = gold + wl_today_gold
+            gold_cost_w2 = max(
+                0.0,
+                keep_gold_ev(g_w_end, end_ps=ps) - keep_gold_ev(max(0, g_w_end - price), end_ps=ps),
+            )
+            ps_ref_w2 = min(ps, max(40, ps_cap - max_ps))
+            w1_keep_drink_ev = max(
+                0.0,
+                0.5 * v_ps_delta(ps_ref_w2, min(ps_cap, ps_ref_w2 + max_ps)) + stat_ev_g - gold_cost_w2,
+            )
+
+        consumes_slot = _item_consumes_arashi_slot_dp(dp, st_it)
+        rem_total = int(arashi_prof.get("rem_total", 0) or 0) if consumes_slot else 0
+        per_cap = int(arashi_prof.get("per_item_cap", 2) or 2) if consumes_slot else 0
+        cur_r = int((arashi_prof.get("restock_tbl") or {}).get(gamble_id, 0) or 0) if consumes_slot else 0
+        first_guar = bool(arashi_prof.get("first_guaranteed", False)) if consumes_slot else False
+        base_p = float(arashi_prof.get("base_prob", 0.75) or 0.75) if consumes_slot else 0.0
+        max_burns = min(rem_total, max(0, per_cap - cur_r)) if consumes_slot else 0
+
+        if consumes_slot and max_burns > 0:
+            is_w1_ppa_defer = bool(
+                dp.is_bliz_dp and store_persists_after_sun and has_pending_blizzard_shop_ppa_growth(state)
+            )
+            dppa_b = (
+                (dp.sat_dppa_dp if dp.sat_dppa_dp is not None else calc_blizzard_cycle_expected_dppa(state))
+                if is_w1_ppa_defer
+                else {}
+            )
+            burn_losses = calc_arashiyama_exact_burn_losses(
+                state,
+                store_items,
+                max_burns,
+                strategy=strategy,
+                expected_dppa=dppa_b,
+                exclude_ids={gamble_id},
+                occ_price_total=price,
+            )
+        else:
+            burn_losses = [0.0] * (max_burns + 1)
+
+        # ---- 路径 B：直接先赌怪味饮料+，未中按条件边际逐瓶追岚山补货连赌（精确反向归纳） ----
+        max_steps_b = min(init_stock + max_burns, (gold // price) if price > 0 else (init_stock + max_burns))
+        memo_b: dict[tuple[int, int, int, int], tuple[float, bool, float, float, int]] = {}
+
+        def _solve_b(k_bought: int, shelf_rem: int, r_done: int, b_done: int) -> tuple[float, bool, float, float, int]:
+            st_key = (k_bought, shelf_rem, r_done, b_done)
+            cv = memo_b.get(st_key)
+            if cv is not None:
+                return cv
+            g_now = gold - k_bought * price
+            stop_ev = _eval_miss_state(g_now) - burn_losses[b_done]
+            stop_res = (stop_ev, False, 0.0, float(b_done), k_bought)
+            if shelf_rem <= 0 or g_now < price or k_bought >= max_steps_b:
+                memo_b[st_key] = stop_res
+                return stop_res
+
+            g_next = g_now - price
+            r_abs = cur_r + r_done
+            p_trig = (
+                (1.0 if (r_abs == 0 and first_guar) else base_p)
+                if (consumes_slot and r_abs < per_cap and b_done < rem_total)
+                else 0.0
+            )
+            ev_hit_next = _eval_hit_state(g_next)
+            if p_trig > 0.0:
+                hit_ev = p_trig * (ev_hit_next - burn_losses[b_done + 1]) + (1.0 - p_trig) * (ev_hit_next - burn_losses[b_done])
+                hit_burns = p_trig * float(b_done + 1) + (1.0 - p_trig) * float(b_done)
+            else:
+                hit_ev = ev_hit_next - burn_losses[b_done]
+                hit_burns = float(b_done)
+
+            miss_ev = 0.0
+            miss_hp = 0.0
+            miss_burns = 0.0
+            miss_max_b = k_bought + 1
+            if p_trig > 0.0:
+                m_rst = _solve_b(k_bought + 1, shelf_rem, r_done + 1, b_done + 1)
+                miss_ev += p_trig * m_rst[0]
+                miss_hp += p_trig * m_rst[2]
+                miss_burns += p_trig * m_rst[3]
+                if m_rst[4] > miss_max_b:
+                    miss_max_b = m_rst[4]
+            if p_trig < 1.0:
+                m_no = _solve_b(k_bought + 1, shelf_rem - 1, r_done, b_done)
+                miss_ev += (1.0 - p_trig) * m_no[0]
+                miss_hp += (1.0 - p_trig) * m_no[2]
+                miss_burns += (1.0 - p_trig) * m_no[3]
+                if m_no[4] > miss_max_b:
+                    miss_max_b = m_no[4]
+
+            drink_ev = 0.5 * hit_ev + 0.5 * miss_ev + stat_ev_g
+            drink_hp = 0.5 + 0.5 * miss_hp
+            drink_burns = 0.5 * hit_burns + 0.5 * miss_burns
+            drink_res = (drink_ev, True, drink_hp, drink_burns, miss_max_b)
+
+            if k_bought == 0:
+                eff_drink_ev = drink_ev - w1_keep_drink_ev
+                chosen = (eff_drink_ev, True, drink_hp, drink_burns, miss_max_b) if eff_drink_ev > stop_ev + 0.5 else stop_res
+            else:
+                chosen = drink_res if drink_ev > stop_ev + 0.1 else stop_res
+            memo_b[st_key] = chosen
+            return chosen
+
+        res_b = _solve_b(0, init_stock, 0, 0)
+        cand_variants: list[dict] = []
+        if res_b[1]:
+            ev_b = round(res_b[0], 1)
+            max_b_bottles = max(1, int(res_b[4]))
+            hit_p_b = float(res_b[2])
+            exp_burns_b = float(res_b[3])
+            hit_pct_b = int(round(hit_p_b * 100.0))
+            if max_b_bottles > 1 and consumes_slot:
+                compact_b = f"🛒先赌{g_name}(追补≤{max_b_bottles}·{hit_pct_b}%)｜中➔重打工/未中➔轻打工{wh_bench_sfx}"
+                reason_b = f"先赌重打工(中停➔重/未中补货续赌≤{max_b_bottles})"
+            else:
+                compact_b = f"🛒先赌{g_name}({hit_pct_b}%)｜中➔重打工/未中➔轻打工{wh_bench_sfx}"
+                reason_b = "先赌重打工(中➔重打工/未中➔轻打工)"
+            buys_b = [{
+                "id": gamble_id,
+                "count": 1,
+                "cat": "stamina",
+                "price": price,
+                "is_gamble": True,
+                "gamble_work_option": True,
+                "gamble_work_option_first": True,
+                "max_gamble_bottles": max_b_bottles,
+                "reason": reason_b,
+            }]
+            cand_variants.append({
+                "act": (8, 20),
+                "total_ev": ev_b,
+                "compact": compact_b,
+                "shop_buys": buys_b,
+                "is_gamble_option": True,
+                "gamble_work_meta": {
+                    "item_id": gamble_id,
+                    "item_name": g_name,
+                    "hit_act": (8, 20),
+                    "miss_act": (8, 19),
+                    "max_gamble_bottles": max_b_bottles,
+                    "hit_prob": round(hit_p_b, 4),
+                    "exp_burns": round(exp_burns_b, 2),
+                    "clear_arashi_slots_first": False,
+                    "arashi_rem_slots": rem_total,
+                    "w1_keep_drink_ev": round(w1_keep_drink_ev, 2),
+                    "path_mode": "gamble_restock_chain" if (max_b_bottles > 1 and consumes_slot) else "gamble_single",
+                },
+            })
+
+        # ---- 路径 A：带 1041 且货架可先清满剩余岚山槽 → 零槽损赌怪味饮料+ → 中重 / 未中轻 ----
+        if consumes_slot and rem_total > 0 and dp.is_bliz_dp:
+            is_w1_early = bool(store_persists_after_sun and has_pending_blizzard_shop_ppa_growth(state))
+            if is_w1_early:
+                drain_res = eval_arashiyama_midweek_early_drain(
+                    state,
+                    store_items,
+                    price,
+                    strategy=strategy,
+                    expected_dppa=(dp.sat_dppa_dp if dp.sat_dppa_dp is not None else calc_blizzard_cycle_expected_dppa(state)),
+                    exclude_item_ids={gamble_id},
+                    allow_w1_weekend=True,
+                )
+            elif not store_persists_after_sun:
+                drain_res = eval_arashiyama_midweek_early_drain(
+                    state,
+                    store_items,
+                    price,
+                    strategy=strategy,
+                    expected_dppa={},
+                    exclude_item_ids={gamble_id},
+                    allow_sunday_clearance=True,
+                )
+            else:
+                drain_res = {"feasible": False}
+
+            if drain_res.get("feasible") and drain_res.get("drain_item_ids"):
+                # 零槽损下赌货架现有 init_stock 瓶（无补货，不烧任何槽）
+                max_steps_a = min(init_stock, (gold // price) if price > 0 else init_stock)
+                memo_a: dict[int, tuple[float, bool, float, int]] = {}
+
+                def _solve_a(k_b: int) -> tuple[float, bool, float, int]:
+                    if k_b in memo_a:
+                        return memo_a[k_b]
+                    g_now_a = gold - k_b * price
+                    stop_a = (_eval_miss_state(g_now_a), False, 0.0, k_b)
+                    if k_b >= max_steps_a or g_now_a < price:
+                        memo_a[k_b] = stop_a
+                        return stop_a
+                    nxt_a = _solve_a(k_b + 1)
+                    d_ev_a = 0.5 * _eval_hit_state(g_now_a - price) + 0.5 * nxt_a[0] + stat_ev_g
+                    d_hp_a = 0.5 + 0.5 * nxt_a[2]
+                    d_max_a = max(k_b + 1, nxt_a[3])
+                    chosen_a = (d_ev_a, True, d_hp_a, d_max_a) if d_ev_a > stop_a[0] + 0.1 else stop_a
+                    memo_a[k_b] = chosen_a
+                    return chosen_a
+
+                res_a = _solve_a(0)
+                if res_a[1]:
+                    early_cost = float(drain_res.get("early_clear_cost", 0.0) or 0.0)
+                    ev_a_raw = res_a[0] - early_cost - w1_keep_drink_ev
+                    if ev_a_raw > base_wl_ev + 0.5:
+                        ev_a = round(ev_a_raw, 1)
+                        hit_p_a = float(res_a[2])
+                        hit_pct_a = int(round(hit_p_a * 100.0))
+                        max_a_bottles = max(1, int(res_a[3]))
+                        drain_buys: list[dict] = []
+                        for d_iid in drain_res["drain_item_ids"]:
+                            sit_d = dp.shelf_by_id_dp.get(int(d_iid))
+                            if not sit_d:
+                                continue
+                            meta_d = get_store_item_meta(int(d_iid), state) or {}
+                            drain_buys.append({
+                                "id": int(d_iid),
+                                "count": max(1, int(sit_d.get("num", 1) or 1)),
+                                "cat": str(meta_d.get("cat") or "stat"),
+                                "price": max(0, int(sit_d.get("price", 0) or 0)),
+                                "arashi_early_drain": True,
+                                "arashiyama_restock_prio": True,
+                                "reason": f"先清{rem_total}岚山槽免占槽",
+                            })
+                        drain_buys.append({
+                            "id": gamble_id,
+                            "count": 1,
+                            "cat": "stamina",
+                            "price": price,
+                            "is_gamble": True,
+                            "gamble_work_option": True,
+                            "after_arashi_drain": True,
+                            "max_gamble_bottles": max_a_bottles,
+                            "reason": "清槽后零槽赌重打工(中➔重/未中➔轻)",
+                        })
+                        compact_a = f"🛒先清{rem_total}岚山槽→零槽赌{g_name}({hit_pct_a}%)｜中➔重打工/未中➔轻打工{wh_bench_sfx}"
+                        cand_variants.append({
+                            "act": (8, 20),
+                            "total_ev": ev_a,
+                            "compact": compact_a,
+                            "shop_buys": drain_buys,
+                            "is_gamble_option": True,
+                            "gamble_work_meta": {
+                                "item_id": gamble_id,
+                                "item_name": g_name,
+                                "hit_act": (8, 20),
+                                "miss_act": (8, 19),
+                                "max_gamble_bottles": max_a_bottles,
+                                "hit_prob": round(hit_p_a, 4),
+                                "exp_burns": 0.0,
+                                "clear_arashi_slots_first": True,
+                                "arashi_rem_slots": rem_total,
+                                "early_clear_cost": round(early_cost, 2),
+                                "w1_keep_drink_ev": round(w1_keep_drink_ev, 2),
+                                "path_mode": "drain_then_gamble",
+                            },
+                        })
+
+        for cv in cand_variants:
+            if best_opt is None or cv["total_ev"] > best_opt["total_ev"] + 0.05:
+                best_opt = cv
+
+    return best_opt
 
 def _get_lifted_train_non_ps(dp: _WeekendDpCtx, t_item_in: dict, ps_before_train: int) -> float:
     """
@@ -1542,6 +2054,57 @@ def _append_sunday_work_routes(
                         post_h_parts = [x for x in ((pot_post_h["str"], inv_post_h["str"]) if ord_post_h == "pot_first" else (inv_post_h["str"], pot_post_h["str"])) if x]
                         post_s_h = f" + 下周一🛒{'+'.join(post_h_parts)}" if post_h_parts else ""
                         best_compact_h = f"①周六 {sat_str} ➔ ②周日 {sun_wh_short_eff}{post_s_h}"
+                # 兜底（刀 1 对称修复）：40 <= ps_sun_start < 70 时若 plan_shop_inv_and_pot 未买足药跨过 45 线，显式尝试最省稳药兜底
+                if best_ev_h <= -1e8 and not (wh_urgent or gold_task_sun_wh_active):
+                    need_sun_wh_ps = sun_wh_ps_floor_store + 25 - max(0, int(regen_ps_bonus or 0))
+                    if ps_sun_start < need_sun_wh_ps <= cap_eff:
+                        resc_cands_sw = []
+                        r_ns = _find_cheapest_safe_rescue_potions(
+                            dp, ps_sun_start, need_sun_wh_ps, gold_sun_start,
+                            reason_prefix="周日重打工补体", exclude_arashi_slot=True, exclude_item_counts=exclude_item_counts,
+                        )
+                        if r_ns is not None:
+                            resc_cands_sw.append(r_ns)
+                        r_any = _find_cheapest_safe_rescue_potions(
+                            dp, ps_sun_start, need_sun_wh_ps, gold_sun_start,
+                            reason_prefix="周日重打工补体", exclude_arashi_slot=False, exclude_item_counts=exclude_item_counts,
+                        )
+                        if r_any is not None and (r_ns is None or r_any["counts"] != r_ns["counts"]):
+                            resc_cands_sw.append(r_any)
+                        for r_cand in resc_cands_sw:
+                            ps_b_sw = min(cap_eff, ps_sun_start + r_cand["ps_gain"])
+                            end_p_sw = min(cap_eff, max(0, ps_b_sw - 25) + max(0, int(regen_ps_bonus or 0)))
+                            if end_p_sw < sun_wh_ps_floor_store:
+                                continue
+                            g_after_r = gold_sun_start - r_cand["cost"]
+                            inv_r = plan_shop_investments(
+                                g_after_r + sun_wh_g_eff if store_persists_after_sun else g_after_r,
+                                extra_gold_after=0 if store_persists_after_sun else sun_wh_g_eff,
+                                note_egg_bought=note_egg_bought,
+                            )
+                            tot_w_r = base_w_gain + inv_r["w_gain"]
+                            slot_opp_r = _calc_w1_sun_pre_drink_slot_opp(
+                                dp, r_cand["items"], extra_budget_adj=float(gold_sun_start - dp.gold - inv_r["cost"])
+                            )
+                            pot_ev_r = dp.v_ps_delta(ps_sun_start, ps_b_sw, extra_w_gain=tot_w_r, cap_override=cap_eff) + float(r_cand.get("stat_ev", 0.0) or 0.0) - slot_opp_r
+                            sun_wh_dir_r = _calc_wh_dir_ev(0, wh_urgent, extra_w_gain=tot_w_r, start_ps=ps_b_sw, cap_override=cap_eff, rem_slots_offset=-1)
+                            rem_g_r = g_after_r + sun_wh_g_eff - inv_r["cost"]
+                            ev_r = round(
+                                sat_ev + pot_ev_r + inv_r["ev"] + sun_wh_dir_r + keep_gold_ev(rem_g_r, note_egg_bought=note_egg_bought, end_ps=end_p_sw),
+                                1,
+                            )
+                            if ev_r > best_ev_h:
+                                best_ev_h = ev_r
+                                pre_sr = f"🛒{r_cand['str']} + "
+                                post_sr = (
+                                    f" + 下周一🛒{inv_r['str']}"
+                                    if (store_persists_after_sun and inv_r["cost"] > g_after_r and inv_r["str"])
+                                    else (f"🛒{inv_r['str']} + " if inv_r["str"] else "")
+                                )
+                                if post_sr.startswith(" + "):
+                                    best_compact_h = f"①周六 {sat_str} ➔ ②周日 {pre_sr}{sun_wh_short_eff}{post_sr}"
+                                else:
+                                    best_compact_h = f"①周六 {sat_str} ➔ ②周日 {pre_sr}{post_sr}{sun_wh_short_eff}"
             if pot_pre_wh is not None:
                 ps_boosted = min(cap_eff, ps_sun_start + pot_pre_wh["ps_gain"])
                 gold_after_pot = gold_sun_start - pot_pre_wh["cost"]
@@ -2214,6 +2777,52 @@ def _eval_sat_work_sun_heavy_b5(
                     post_b5_parts = [x for x in ((pot_post_b5["str"], inv_post_b5["str"]) if ord_post_b5 == "pot_first" else (inv_post_b5["str"], pot_post_b5["str"])) if x]
                     post_s_b5 = f" + 下周一🛒{'+'.join(post_b5_parts)}" if post_b5_parts else ""
                     best_compact_b5 = f"①周六 {w_lbl} ➔ ②周日 {sun_wh_b5_short}{post_s_b5}"
+            # 兜底（刀 1 对称修复）：40 <= ps_after_w < 70 时若常规选药未跨过 45 线，显式尝试最省稳药兜底
+            if best_ev_b5 <= -1e8 and not gold_task_sun_wh_active:
+                need_b5_resc = sun_wh_ps_floor_b5 + 25
+                if ps_after_w < need_b5_resc <= ps_cap:
+                    resc_cands_b5 = []
+                    r_b5_ns = _find_cheapest_safe_rescue_potions(
+                        dp, ps_after_w, need_b5_resc, gold_after_w,
+                        reason_prefix="周日重打工补体", exclude_arashi_slot=True, exclude_item_counts=sat_wh_pre_counts,
+                    )
+                    if r_b5_ns is not None:
+                        resc_cands_b5.append(r_b5_ns)
+                    r_b5_any = _find_cheapest_safe_rescue_potions(
+                        dp, ps_after_w, need_b5_resc, gold_after_w,
+                        reason_prefix="周日重打工补体", exclude_arashi_slot=False, exclude_item_counts=sat_wh_pre_counts,
+                    )
+                    if r_b5_any is not None and (r_b5_ns is None or r_b5_any["counts"] != r_b5_ns["counts"]):
+                        resc_cands_b5.append(r_b5_any)
+                    for r_b5 in resc_cands_b5:
+                        ps_b_r = min(ps_cap, ps_after_w + r_b5["ps_gain"])
+                        end_p_r = max(0, ps_b_r - 25)
+                        if end_p_r < sun_wh_ps_floor_b5:
+                            continue
+                        g_after_b5r = gold_after_w - r_b5["cost"]
+                        inv_b5r = plan_shop_investments(
+                            g_after_b5r + sun_wh_after_work_gold if store_persists_after_sun else g_after_b5r,
+                            extra_gold_after=0 if store_persists_after_sun else sun_wh_after_work_gold,
+                        )
+                        w_b5r = inv_b5r["w_gain"]
+                        w_dir_b5r = _recalc_sat_wh_ev(w_b5r) if w_mode == "heavy" else w_dir_ev_base
+                        slot_opp_b5r = _calc_w1_sun_pre_drink_slot_opp(
+                            dp, r_b5["items"], extra_budget_adj=float(gold_after_w - dp.gold - inv_b5r["cost"])
+                        )
+                        pot_ev_b5r = dp.v_ps_delta(ps_after_w, ps_b_r, extra_w_gain=w_b5r) + float(r_b5.get("stat_ev", 0.0) or 0.0) - slot_opp_b5r
+                        sun_wh_b5r = _calc_wh_dir_ev(0, False, extra_w_gain=w_b5r, start_ps=ps_b_r, cnt_offset=b5_cnt_off, rem_slots_offset=-1)
+                        rem_g_b5r = g_after_b5r + sun_wh_after_work_gold - inv_b5r["cost"]
+                        ev_b5r = round(
+                            w_dir_b5r + pot_ev_b5r + inv_b5r["ev"] + sun_wh_b5r + keep_gold_ev(rem_g_b5r, end_ps=end_p_r),
+                            1,
+                        )
+                        if ev_b5r > best_ev_b5:
+                            best_ev_b5 = ev_b5r
+                            if store_persists_after_sun and inv_b5r["cost"] > g_after_b5r and inv_b5r["str"]:
+                                best_compact_b5 = f"①周六 {w_lbl} ➔ ②周日 🛒{r_b5['str']} + {sun_wh_b5_short} + 下周一🛒{inv_b5r['str']}"
+                            else:
+                                b5r_parts = [x for x in (r_b5["str"], inv_b5r["str"]) if x]
+                                best_compact_b5 = f"①周六 {w_lbl} ➔ ②周日 🛒{'+'.join(b5r_parts)} + {sun_wh_b5_short}"
         if pot_pre_b5 is not None:
             ps_boost_b5 = min(ps_cap, ps_after_w + pot_pre_b5["ps_gain"])
             gold_after_pot_b5 = gold_after_w - pot_pre_b5["cost"]
@@ -3967,6 +4576,8 @@ def _eval_final_step_work(
     # 轻度打工与重度打工（注意：第 2~6 周点完周日建筑会直接进下周一刷新商店，必须用点击打工前的现钱 gold；
     # 唯独第 1 周商店 store_id=8 跨周日保留至 R09，以及雪原大师 ch6 R48 跨日进 R49 决赛前终店仍开放，
     # 打完打工拿到保底工资（含雪原保底小费）即可直接并入跨日终店清仓预算！）
+    wl_base_ev_sun = None
+    wl_base_buys_sun: list[dict] = []
     if next_week_trains > 0 or wl_mates > 0 or is_bliz_ch7_w6_dp or final_store_persists_r49:
         inv_w, pot_w, ord_w = plan_shop_inv_and_pot(
             ps,
@@ -4016,6 +4627,8 @@ def _eval_final_step_work(
                 post_w_s = "+".join(x for x in post_w_parts if x)
                 compact_w = f"{wl_short}" + (f" + 下周一🛒{post_w_s}" if post_w_s else "")
                 buys_w = []
+        wl_base_ev_sun = ev_w
+        wl_base_buys_sun = list(buys_w)
         sun_options.append({
             "act": (8, 19),
             "total_ev": ev_w,
@@ -4046,6 +4659,16 @@ def _eval_final_step_work(
             wh_ps_floor = max(72, sched_ctx["safe_ps_floor"] + 8)
         ps_after_wh = min(ps_cap, max(0, ps - 25) + active_regen_tonight) if active_regen_tonight > 0 else (ps - 25)
         wh_post_delta_eff = min(0, -25 + active_regen_tonight) if active_regen_tonight > 0 else -25
+        # 商店流/扭蛋流在裸打会跌破 wh_ps_floor 时，严禁普通确定性重打工靠 50% 赌狗药期望回体击穿 45 体护栏；
+        # 赌狗药统一交由刀 2 动态期权「中➔重打工 / 未中➔轻打工」零低体风险求解（训练流/急招保持原行为零漂移）。
+        allow_gamble_direct_wh = bool(
+            can_direct_wh_sun
+            and (
+                wh_urgent
+                or (ps_after_wh + rem_regen_after_tonight >= wh_ps_floor)
+                or (arch_key_dp not in ("gacha", "store"))
+            )
+        )
         # 周日先买药(受 ps_cap 截断) ➔ 再重打工(-25体，当晚若有 306/307/308/600007 持续回体自动抵扣)，因第 2~6 周点完周日行动立即切下周一刷新商店；
         # 若当场低体(ps < min_wh_ps_sun)，严禁使用 50% 赌狗药放行重打工，须由稳药（含 0 金白神特制饮料）先把体力抬过安全线。
         # 双序评估「先投资再买药 vs 先买药再投资」，杜绝低现金残局先买属性货饿死救命精力药！
@@ -4053,7 +4676,7 @@ def _eval_final_step_work(
             ps,
             gold,
             post_ps_delta=wh_post_delta_eff,
-            allow_gamble=can_direct_wh_sun,
+            allow_gamble=allow_gamble_direct_wh,
             regen_ps_bonus=rem_regen_after_tonight,
             extra_gold_after=wh_today_gold,
             min_end_ps_floor=(None if wh_urgent else wh_ps_floor),
@@ -4088,26 +4711,65 @@ def _eval_final_step_work(
             pot_txt_wh = f"🛒{shop_pre_wh} + " if shop_pre_wh else ""
             best_compact_wh = f"{pot_txt_wh}{wh_short}{wh_bench_sfx}"
             best_buys_wh = (list(pot_wh["items"]) + list(inv_wh["items"]) if ord_wh == "pot_first" else list(inv_wh["items"]) + list(pot_wh["items"])) + list(stat_wh["items"])
-        elif (not can_direct_wh_sun) and pre_wh_sun_rescue is not None:
-            # 兜底：若 plan_shop_potions 因现金机会成本未买足，仍显式评估「先喝最省稳药跨线 ➔ 重打工」组合
-            ps_boost_sun = min(ps_cap, ps + pre_wh_sun_rescue["ps_gain"])
-            gold_after_pre_sun = gold - pre_wh_sun_rescue["cost"]
-            inv_wh_pre = plan_shop_investments(gold_after_pre_sun, extra_gold_after=wh_today_gold)
-            w_wh_pre = inv_wh_pre["w_gain"]
-            fin_ps_pre_sun = min(ps_cap, max(0, ps_boost_sun + wh_post_delta_eff) + rem_regen_after_tonight)
-            if wh_urgent or fin_ps_pre_sun >= wh_ps_floor:
-                pre_pot_ev_sun = v_ps_delta(ps, ps_boost_sun, extra_w_gain=w_wh_pre) + float(pre_wh_sun_rescue.get("stat_ev", 0.0) or 0.0)
-                wh_dir_ev_pre_sun = _calc_wh_dir_ev(wh_mates, wh_urgent, extra_w_gain=w_wh_pre, start_ps=ps_boost_sun)
-                left_g_pre_sun = gold_after_pre_sun - inv_wh_pre["cost"] + wh_today_gold
-                stat_wh_pre = _plan_r48_final_shop(dp, fctx, gold_after_pre_sun - inv_wh_pre["cost"])
-                left_g_pre_sun -= stat_wh_pre["cost"]
-                best_ev_wh = round(
-                    inv_wh_pre["ev"] + pre_pot_ev_sun + wh_dir_ev_pre_sun + stat_wh_pre["ev"] + keep_gold_ev(left_g_pre_sun, end_ps=fin_ps_pre_sun),
-                    1,
+        elif best_ev_wh is None and ((not can_direct_wh_sun) or arch_key_dp in ("gacha", "store")):
+            # 兜底（刀 1）：ps < min_wh_ps_sun 全流派保底，以及商店流/扭蛋流 40 <= ps < 70（fin_ps_wh < wh_ps_floor）
+            # 若 plan_shop_potions 因现金或岚山槽机会成本未买足药，显式评估「先喝最省稳药跨线 ➔ 重打工」组合（完整扣除岚山槽机会成本）；
+            # 训练流与老剧本 ch5 高体门槛严格保持零漂移。
+            need_wh_pre_ps = max(
+                min_wh_ps_sun,
+                (wh_ps_floor - wh_post_delta_eff - rem_regen_after_tonight) if not wh_urgent else min_wh_ps_sun,
+            )
+            rescue_cands_sun: list[dict] = []
+            if ps < need_wh_pre_ps <= ps_cap:
+                r_sun_ns = _find_cheapest_safe_rescue_potions(
+                    dp, ps, need_wh_pre_ps, gold, reason_prefix="周日重打工补体", exclude_arashi_slot=True
                 )
-                shop_pre_wh2 = " + ".join(x for x in (inv_wh_pre["str"], pre_wh_sun_rescue["str"], stat_wh_pre["str"]) if x)
-                best_compact_wh = f"🛒{shop_pre_wh2} + {wh_short}{wh_bench_sfx}"
-                best_buys_wh = list(inv_wh_pre["items"]) + list(pre_wh_sun_rescue["items"]) + list(stat_wh_pre["items"])
+                if r_sun_ns is not None:
+                    rescue_cands_sun.append(r_sun_ns)
+                r_sun_any = (
+                    pre_wh_sun_rescue
+                    if (not can_direct_wh_sun and pre_wh_sun_rescue is not None and ps + pre_wh_sun_rescue["ps_gain"] >= need_wh_pre_ps)
+                    else _find_cheapest_safe_rescue_potions(
+                        dp, ps, need_wh_pre_ps, gold, reason_prefix="周日重打工补体", exclude_arashi_slot=False
+                    )
+                )
+                if r_sun_any is not None and (r_sun_ns is None or r_sun_any["counts"] != r_sun_ns["counts"]):
+                    rescue_cands_sun.append(r_sun_any)
+            elif (not can_direct_wh_sun) and pre_wh_sun_rescue is not None:
+                rescue_cands_sun.append(pre_wh_sun_rescue)
+            for resc_sun in rescue_cands_sun:
+                ps_boost_sun = min(ps_cap, ps + resc_sun["ps_gain"])
+                gold_after_pre_sun = gold - resc_sun["cost"]
+                inv_wh_pre = plan_shop_investments(gold_after_pre_sun, extra_gold_after=wh_today_gold)
+                w_wh_pre = inv_wh_pre["w_gain"]
+                after_wh_pre_sun = (
+                    min(ps_cap, max(0, ps_boost_sun - 25) + active_regen_tonight)
+                    if active_regen_tonight > 0
+                    else max(0, ps_boost_sun - 25)
+                )
+                fin_ps_pre_sun = min(ps_cap, after_wh_pre_sun + rem_regen_after_tonight)
+                if wh_urgent or fin_ps_pre_sun >= wh_ps_floor:
+                    slot_opp_sun = _calc_w1_sun_pre_drink_slot_opp(
+                        dp, resc_sun["items"], extra_budget_adj=float(-inv_wh_pre["cost"])
+                    )
+                    pre_pot_ev_sun = (
+                        v_ps_delta(ps, ps_boost_sun, extra_w_gain=w_wh_pre)
+                        + float(resc_sun.get("stat_ev", 0.0) or 0.0)
+                        - slot_opp_sun
+                    )
+                    wh_dir_ev_pre_sun = _calc_wh_dir_ev(wh_mates, wh_urgent, extra_w_gain=w_wh_pre, start_ps=ps_boost_sun)
+                    left_g_pre_sun = gold_after_pre_sun - inv_wh_pre["cost"] + wh_today_gold
+                    stat_wh_pre = _plan_r48_final_shop(dp, fctx, gold_after_pre_sun - inv_wh_pre["cost"])
+                    left_g_pre_sun -= stat_wh_pre["cost"]
+                    cand_ev_wh = round(
+                        inv_wh_pre["ev"] + pre_pot_ev_sun + wh_dir_ev_pre_sun + stat_wh_pre["ev"] + keep_gold_ev(left_g_pre_sun, end_ps=fin_ps_pre_sun),
+                        1,
+                    )
+                    if best_ev_wh is None or cand_ev_wh > best_ev_wh:
+                        best_ev_wh = cand_ev_wh
+                        shop_pre_wh2 = " + ".join(x for x in (inv_wh_pre["str"], resc_sun["str"], stat_wh_pre["str"]) if x)
+                        best_compact_wh = f"🛒{shop_pre_wh2} + {wh_short}{wh_bench_sfx}"
+                        best_buys_wh = list(inv_wh_pre["items"]) + list(resc_sun["items"]) + list(stat_wh_pre["items"])
         if final_store_persists_r49 and can_direct_wh_sun:
             stat_wh_post = _plan_r48_final_shop(dp, fctx, gold + wh_today_gold)
             ev_wh_post = round(wh_dir_ev_sun + stat_wh_post["ev"], 1)
@@ -4121,6 +4783,7 @@ def _eval_final_step_work(
             inv_wh_post, pot_wh_post, ord_whp = plan_shop_inv_and_pot(
                 ps_after_wh,
                 bud_wh_post,
+                allow_gamble=allow_gamble_direct_wh,
                 regen_ps_bonus=rem_regen_after_tonight,
                 min_end_ps_floor=(None if wh_urgent else wh_ps_floor),
                 extra_ev_fn=lambda inv_c, _pot_c, _ep: _calc_wh_dir_ev(wh_mates, wh_urgent, extra_w_gain=inv_c["w_gain"], start_ps=ps),
@@ -4155,6 +4818,20 @@ def _eval_final_step_work(
                 "compact": best_compact_wh,
                 "shop_buys": best_buys_wh,
             })
+
+        # 刀 2：周日「先赌怪味饮料+ → 中则重打工 / 未中退轻打工」动态期权（含 1041 岚山补货精确条件树与先清槽零槽损路径）
+        if wl_base_ev_sun is not None:
+            gamble_work_opt = eval_sunday_gamble_work_option(
+                dp,
+                fctx,
+                wh_ps_floor,
+                wh_post_delta_eff,
+                wh_bench_sfx,
+                base_wl_ev=wl_base_ev_sun,
+                base_wl_buys=wl_base_buys_sun,
+            )
+            if gamble_work_opt is not None:
+                sun_options.append(gamble_work_opt)
 
 def _eval_final_step_outing_and_weekday(
     dp: _WeekendDpCtx,
@@ -4567,16 +5244,20 @@ def _solve_final_step_weekend(dp: _WeekendDpCtx) -> dict:
     for opt_item in sun_options:
         act_k = opt_item.get("act", (8, 19))
         if act_k not in act_ev_map or opt_item["total_ev"] > act_ev_map[act_k]["total_ev"]:
-            act_ev_map[act_k] = {
+            entry_m = {
                 "total_ev": opt_item["total_ev"],
                 "net_total_ev": _to_net_ev(dp, opt_item["total_ev"]),
                 "compact": opt_item["compact"],
             }
+            if opt_item.get("gamble_work_meta"):
+                entry_m["gamble_work_option"] = dict(opt_item["gamble_work_meta"])
+            act_ev_map[act_k] = entry_m
     if (1, 13) in act_ev_map:
         act_ev_map[(1, 1)] = act_ev_map[(1, 13)]
     best_act = top_sun.get("act", (8, 19))
     best_ev = top_sun["total_ev"]
     best_compact = top_sun["compact"]
+    top_gamble_work_meta = dict(top_sun["gamble_work_meta"]) if top_sun.get("gamble_work_meta") else None
     recommended_shop_buys = [
         {
             "id": x["id"],
@@ -4596,6 +5277,7 @@ def _solve_final_step_weekend(dp: _WeekendDpCtx) -> dict:
         "best_ev": best_ev,
         "best_compact": best_compact,
         "recommended_shop_buys": recommended_shop_buys,
+        "gamble_work_option": top_gamble_work_meta,
     }
 
 # =============================================================================
@@ -4624,6 +5306,7 @@ def solve_weekend_dp_routes(
         res = _solve_final_step_weekend(dp)
 
     recommended_shop_buys = res["recommended_shop_buys"]
+    gamble_work_option = res.get("gamble_work_option")
     if recommended_shop_buys:
         recommended_shop_buys = order_items_for_arashiyama_restock(
             recommended_shop_buys,
@@ -4631,6 +5314,7 @@ def solve_weekend_dp_routes(
             strategy=strategy,
             avail_gold=dp.gold,
             is_final=dp.is_final_single_weekend,
+            arashi_early_drain=bool((gamble_work_option or {}).get("clear_arashi_slots_first")),
         )
     if not dp.is_final_single_weekend:
         recommended_shop_buys = cap_upgradeable_stamina_buys_for_step(
@@ -4653,6 +5337,7 @@ def solve_weekend_dp_routes(
         "net_best_ev": _to_net_ev(dp, best_ev),
         "best_compact": res["best_compact"],
         "recommended_shop_buys": recommended_shop_buys,
+        "gamble_work_option": gamble_work_option,
         "gasha_continue_action": dp.gasha_continue_action,
         "continue_tier_guides": dp.continue_tier_guides,
     }

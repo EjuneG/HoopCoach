@@ -4375,6 +4375,44 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             base_dir=BASE_DIR,
         )
 
+    def _build_pre_edu_note_sd_kwargs(cid: int) -> dict:
+        """零磁盘 IO 命中内存缓存：组装与作战室 100% 同口径的供需参数（流速/强化/偏科/实盘器材）。"""
+        try:
+            import cap_supply_demand as _csd_hud
+            import equipment_advisor as _eq_hud
+            from note_advisor import get_cached_account_supply_demand_hints as _get_sd_hints
+        except ImportError:
+            from src import cap_supply_demand as _csd_hud
+            from src import equipment_advisor as _eq_hud
+            from src.note_advisor import get_cached_account_supply_demand_hints as _get_sd_hints
+        try:
+            hints = _get_sd_hints(base_dir=BASE_DIR, state=state)
+            pace_tbl = hints.get("pace_prior_tbl") or {}
+            enh_lv = hints.get("enhance_lv")
+            runs_ref = hints.get("runs") or []
+            cobj = note_chars.get(int(cid), {}) if isinstance(note_chars, dict) else {}
+            arch = _csd_hud.infer_char_archetype(cobj, runs=runs_ref, hud_cfg=hud_cfg)
+            focus_st = hud_cfg.get("focus_stat") or None
+            eq_adv = _eq_hud.recommend_equipments_for_character(
+                int(cid),
+                mode="score",
+                focus_stat=focus_st,
+                note_pool=note_pool,
+                pace_prior_tbl=pace_tbl,
+                archetype=arch,
+                enhance_lv=enh_lv,
+            )
+            eq_cards = eq_adv.get("owned_loadout") or eq_adv.get("bis_loadout") or None
+            return {
+                "archetype": arch,
+                "equip_cards": eq_cards,
+                "focus_stat": focus_st,
+                "pace_prior_tbl": pace_tbl,
+                "enhance_lv": enh_lv,
+            }
+        except Exception:
+            return {}
+
     def _note_pool_brief_sig(pool_obj: Optional[dict]) -> tuple:
         if not isinstance(pool_obj, dict):
             return ()
@@ -4431,6 +4469,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             note_pool,
                             plan_mode=hud_cfg.get("skill_mode", "score"),
                             borrow_quota=_load_cur_borrow_quota(),
+                            **_build_pre_edu_note_sd_kwargs(req_cid),
                         )
                         if adv_fresh:
                             hud.render_note_selection(adv_fresh, "", "")
@@ -4813,6 +4852,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         note_pool,
                         plan_mode=hud_cfg.get("skill_mode", "score"),
                         borrow_quota=_load_cur_borrow_quota(),
+                        **_build_pre_edu_note_sd_kwargs(req_cid),
                     )
 
                     def _apply_if_still_current():
@@ -5004,6 +5044,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 note_pool,
                 plan_mode=hud_cfg.get("skill_mode", "score"),
                 borrow_quota=_load_cur_borrow_quota(),
+                **_build_pre_edu_note_sd_kwargs(pre_cid),
             )
             print("\n" + format_character_note_advice_terminal(adv_note))
             if hud:
@@ -5156,6 +5197,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         note_pool,
                         plan_mode=hud_cfg.get("skill_mode", "score"),
                         borrow_quota=_load_cur_borrow_quota(),
+                        **_build_pre_edu_note_sd_kwargs(cur_pre_edu_cid),
                     )
                     if hud and adv_sw:
                         hud.render_note_selection(adv_sw, "👤已切号", "")
@@ -5462,6 +5504,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         note_pool,
                         plan_mode=hud_cfg.get("skill_mode", "score"),
                         borrow_quota=_load_cur_borrow_quota(),
+                        **_build_pre_edu_note_sd_kwargs(pre_cid),
                     )
                     if adv_note:
                         print("\n" + format_character_note_advice_terminal(adv_note))
@@ -5786,6 +5829,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             note_pool,
                             plan_mode=hud_cfg.get("skill_mode", "score"),
                             borrow_quota=_load_cur_borrow_quota(),
+                            **_build_pre_edu_note_sd_kwargs(cur_pre_edu_cid),
                         )
                         print("\n" + format_character_note_advice_terminal(adv_note))
                         if hud and adv_note and compute_active_hud_view_mode(state) == "initactor":

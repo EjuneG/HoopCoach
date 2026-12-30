@@ -240,14 +240,13 @@ export async function loadPlanner(opts = {}) {
       char_id: String(targetCid),
       focus: state.plannerFocus,
       borrow_scope: state.plannerBorrowScope || "auto",
+      equip_tab: state.plannerEquipTab === "bis" ? "bis" : "owned",
     });
     if (state.plannerPlanMode === "score" || state.plannerPlanMode === "combat") {
       qs.set("plan_mode", state.plannerPlanMode);
-      if (state.plannerPlanMode === "combat") {
-        qs.set("equip_mode", state.plannerPvpMode === "pvp_31" ? "pvp_31" : "pvp_22");
-        if (state.plannerTargetPos) qs.set("target_pos", state.plannerTargetPos);
-      } else {
-        qs.set("equip_mode", "score");
+      qs.set("equip_mode", "score");
+      if (state.plannerPlanMode === "combat" && state.plannerTargetPos) {
+        qs.set("target_pos", state.plannerTargetPos);
       }
     }
     const data = await apiGet("/api/planner?" + qs.toString());
@@ -255,11 +254,7 @@ export async function loadPlanner(opts = {}) {
     state.plannerData = data;
     const effPlanMode = data.plan_mode === "combat" ? "combat" : "score";
     state.plannerPlanMode = effPlanMode;
-    const eqMode = (data.equipments && data.equipments.mode) || (effPlanMode === "combat" ? state.plannerPvpMode : "score");
-    state.plannerMode = eqMode;
-    if (eqMode === "pvp_22" || eqMode === "pvp_31") {
-      state.plannerPvpMode = eqMode;
-    }
+    state.plannerMode = (data.equipments && data.equipments.mode) || "score";
     if (effPlanMode !== "combat") {
       state.plannerTargetPos = "";
     }
@@ -318,33 +313,12 @@ function syncPlannerSubControls({ modeOverride = null, immediate = false } = {})
     }
     setInlineReveal(posWrap, isCombat, { immediate: skipAnim });
   }
-
-  const pvpWrap = $("planner-pvp-seg-wrap");
-  const pvpSeg = $("planner-pvp-seg");
-  if (pvpSeg) {
-    const wasOpen = Boolean(pvpWrap && pvpWrap.classList.contains("is-open"));
-    if (isCombat) {
-      const activePvp = state.plannerPvpMode === "pvp_31" ? "pvp_31" : "pvp_22";
-      pvpSeg.querySelectorAll(".seg-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.pmode === activePvp);
-      });
-    }
-    setInlineReveal(pvpWrap, isCombat, {
-      immediate: skipAnim,
-      onOpen: () => {
-        const hasPill = Boolean(pvpSeg.querySelector(":scope > .slide-indicator.is-ready"));
-        if (!wasOpen || !hasPill) {
-          syncSlidingPill(pvpSeg, ".active", { immediate: true });
-        }
-      },
-    });
-  }
 }
 
 function renderPlannerBannerFromState(opts = {}) {
   const p = state.plannerData;
   if (!p) return;
-  const pvpNote = (p.equipments && (p.equipments.owned_pvp_note || p.equipments.wish_headline)) || "";
+  const pvpNote = (p.equipments && p.equipments.wish_headline) || "";
   renderPlannerBanner(p.character, {
     offenseProfile: p.offense_profile || null,
     skillMode: p.plan_mode === "combat" ? "combat" : "score",
@@ -436,11 +410,9 @@ function _ensurePlannerBannerShell(host) {
 
         // 1. 零延迟乐观过渡：滑块、条件子控件与内容柔光同步起动
         state.plannerPlanMode = nextMode;
+        state.plannerMode = "score";
         if (nextMode === "score") {
           state.plannerTargetPos = "";
-          state.plannerMode = "score";
-        } else {
-          state.plannerMode = state.plannerPvpMode === "pvp_31" ? "pvp_31" : "pvp_22";
         }
         seg.querySelectorAll("button[data-smode]").forEach((b) => {
           b.classList.toggle("active", b.dataset.smode === nextMode);
@@ -978,6 +950,25 @@ export function renderPlannerNotes(opts = {}) {
     return `<div class="combo-ledger">较评分最优：${parts.join(" · ")} → 实战净 <strong class="${netCls}">${fmtSigned(d.net_delta)}</strong></div>`;
   };
 
+  const renderCapSavedBadge = (cb, idx) => {
+    if (isGenericFallback) return "";
+    const parts = [];
+    const saved = Math.round(Number(cb.cap_saved_rank || 0));
+    if (saved >= 15) {
+      const detail = Array.isArray(cb.dim_saved_detail)
+        ? cb.dim_saved_detail.map((d) => `${d.stat_name} +${Math.round(Number(d.saved || 0))}`).join(" · ")
+        : "";
+      const tip = detail ? `供需截断上限救回明细：${detail}` : "对口上限词条在当前配装与流速下的预期终局 Rank 救回";
+      parts.push(`<span class="badge badge-cap-saved" title="${esc(tip)}">顶救+${saved}</span>`);
+    }
+    if (idx === 0 && cb.snow_exp_count > 0 && Number(cb.snow_floor || 0) > 0) {
+      const floorText = `${Number(cb.snow_floor)}雪保底`;
+      const tip = cb.snow_policy_label ? `踏雪强化自适应：${cb.snow_policy_label}` : "踏雪强化自适应保底档位";
+      parts.push(`<span class="badge badge-quiet" title="${esc(tip)}">${esc(floorText)}</span>`);
+    }
+    return parts.join("");
+  };
+
   const bannerHtml = isGenericFallback
     ? '<div class="panel-sub" style="margin-bottom:8px">◆ 暂未同步个人笔记池，以下基于全角色关系矩阵给出通用最高契合双搭档参考（优先挑选带对应主属性上限词条的高分笔记）</div>'
     : (isCrossPos
@@ -992,6 +983,7 @@ export function renderPlannerNotes(opts = {}) {
             <span class="badge ${idx === 0 ? "badge-green" : "badge-blue"}">#${idx + 1} 契合 ${cb.total_compat} (${esc(cb.rank_name)})</span>
             <span class="badge badge-quiet">${cb.learn_times}次学 · 期望 ${cb.expected_triggers} 词条</span>
             ${renderSpBadge(cb)}
+            ${renderCapSavedBadge(cb, idx)}
             ${renderPosOutcomeBadge(cb)}
           </div>
           <div class="combo-head-right">
@@ -1034,16 +1026,8 @@ export function renderPlannerEquips(opts = {}) {
     pat = eq.bis_pattern || {};
     ownedEmptyFallback = true;
   } else if (!isOwned) {
-    if (state.plannerMode === "pvp_22") {
-      list = eq.pvp_22_loadout || eq.bis_loadout || [];
-      pat = eq.pvp_22_pattern || {};
-    } else if (state.plannerMode === "pvp_31") {
-      list = eq.pvp_31_loadout || eq.bis_loadout || [];
-      pat = eq.pvp_31_pattern || {};
-    } else {
-      list = eq.bis_loadout || [];
-      pat = eq.bis_pattern || {};
-    }
+    list = eq.bis_loadout || [];
+    pat = eq.bis_pattern || {};
   }
 
   const host = $("planner-equips-body");
@@ -1051,7 +1035,17 @@ export function renderPlannerEquips(opts = {}) {
   const fallbackHint = ownedEmptyFallback
     ? '<div class="panel-sub" style="margin-bottom:8px">◆ 暂未同步个人自有器材池，以下自动展示全图鉴通用毕业 5 卡方案作为参考</div>'
     : "";
-  const patHtml = pat && pat.tag ? `<div style="margin-bottom:10px"><span class="badge badge-blue">${esc(pat.tag)}</span></div>` : "";
+  const activeCapCheck = (!isOwned || ownedEmptyFallback) ? (eq.bis_cap_check || eq.cap_check || {}) : (eq.cap_check || {});
+  const capWarnShort = String(activeCapCheck.cap_warning_short || eq.cap_warning_short || "");
+  const capWarnTip = capWarnShort && Array.isArray(activeCapCheck.overflow_dims) && activeCapCheck.overflow_dims.length
+    ? `${activeCapCheck.overflow_dims.slice(0, 2).map((d) => `${d.stat_name}残余撞顶约${Math.round(Number(d.ov_after_notes || 0))}`).join(" · ")}`
+    : "当前配装在现有笔记池下存在高撞顶风险";
+  const capWarnBadge = capWarnShort
+    ? ` <span class="badge badge-cap-warn" title="${esc(capWarnTip)}">${esc(capWarnShort)}</span>`
+    : "";
+  const patHtml = (pat && pat.tag) || capWarnBadge
+    ? `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">${pat && pat.tag ? `<span class="badge badge-blue">${esc(pat.tag)}</span>` : ""}${capWarnBadge}</div>`
+    : "";
   swapContentSmoothly(host, () => {
     host.innerHTML = fallbackHint + patHtml + `<div class="equip-loadout-list">${list.map((it) => {
       const bFriends = Array.isArray(it.borrow_friends) ? it.borrow_friends.filter(Boolean) : [];

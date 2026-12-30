@@ -7031,14 +7031,45 @@ class LQSNCoachDesktopApp:
                     if cur_log_dir
                     else None
                 )
+                pre_cid = int(state["pre_edu_char_id"])
+                sd_kwargs: dict = {}
+                try:
+                    import cap_supply_demand as _csd_win
+                    import equipment_advisor as _eq_win
+                    sd_hints = lc.get_cached_account_supply_demand_hints(base_dir=pc.BASE_DIR, state=state)
+                    pace_tbl = sd_hints.get("pace_prior_tbl") or {}
+                    enh_lv = sd_hints.get("enhance_lv")
+                    runs_ref = sd_hints.get("runs") or []
+                    cobj = chars.get(pre_cid, {}) if isinstance(chars, dict) else {}
+                    arch = _csd_win.infer_char_archetype(cobj, runs=runs_ref, hud_cfg=self.hud_cfg)
+                    focus_st = self.hud_cfg.get("focus_stat") or None
+                    eq_adv = _eq_win.recommend_equipments_for_character(
+                        pre_cid,
+                        mode="score",
+                        focus_stat=focus_st,
+                        note_pool=pool,
+                        pace_prior_tbl=pace_tbl,
+                        archetype=arch,
+                        enhance_lv=enh_lv,
+                    )
+                    sd_kwargs = {
+                        "archetype": arch,
+                        "equip_cards": eq_adv.get("owned_loadout") or eq_adv.get("bis_loadout") or None,
+                        "focus_stat": focus_st,
+                        "pace_prior_tbl": pace_tbl,
+                        "enhance_lv": enh_lv,
+                    }
+                except Exception:
+                    sd_kwargs = {}
                 adv = lc.recommend_notes_for_character(
-                    int(state["pre_edu_char_id"]),
+                    pre_cid,
                     chars,
                     rules,
                     rel_scores,
                     pool,
                     plan_mode=self.hud_cfg.get("skill_mode", "score"),
                     borrow_quota=borrow_quota,
+                    **sd_kwargs,
                 )
                 if adv:
                     self.hud.render_note_selection(adv, "", "")

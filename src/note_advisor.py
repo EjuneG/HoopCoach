@@ -31,7 +31,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
@@ -40,11 +40,13 @@ if _SRC_DIR not in sys.path:
 from platform_compat import BASE_DIR, resolve_game_dirs
 try:
     from edu_log_parser import extract_role_identity_from_log_file
+    import cap_supply_demand as _csd
     import game_constants
     import profile_store
     import storage_io
 except ImportError:  # pragma: no cover
     from src.edu_log_parser import extract_role_identity_from_log_file
+    from src import cap_supply_demand as _csd
     from src import game_constants, profile_store, storage_io
 
 try:
@@ -86,8 +88,73 @@ def get_note_overrides_file(*, ensure_parent: bool = False) -> str:
 _get_note_overrides_file = get_note_overrides_file
 
 
+_ACCOUNT_SD_HINTS_LOCK = threading.Lock()
+_ACCOUNT_SD_HINTS_CACHE: dict[str, tuple[tuple[str, float, int], dict]] = {}
+
+
+def get_cached_account_supply_demand_hints(
+    base_dir: Optional[str] = None,
+    state: Optional[dict] = None,
+) -> dict:
+    """
+    轻量按文件 mtime+size 缓存当前账号 detailed_runs.json 的供需先验：
+    返回 {"pace_prior_tbl": dict, "enhance_lv": Optional[int], "runs": list[dict]}。
+    热路径命中纯内存字典（<0.01ms），切号时由 invalidate_profile_caches() 清空。
+    """
+    bdir = base_dir if base_dir is not None else (BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None)
+    runs_path = profile_store.get_detailed_runs_path(base_dir=bdir)
+    try:
+        st = os.stat(runs_path)
+        sig = (runs_path, float(st.st_mtime), int(st.st_size))
+    except OSError:
+        sig = (runs_path, -1.0, -1)
+
+    with _ACCOUNT_SD_HINTS_LOCK:
+        hit = _ACCOUNT_SD_HINTS_CACHE.get(runs_path)
+        if hit is not None and hit[0] == sig:
+            cached = hit[1]
+        else:
+            cached = None
+
+    if cached is None:
+        raw_runs: list[dict] = []
+        if sig[1] >= 0.0:
+            try:
+                with open(runs_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, list):
+                    raw_runs = [r for r in loaded if isinstance(r, dict)]
+            except Exception:
+                raw_runs = []
+        try:
+            pace_tbl = _csd.build_pace_prior_table_lite(raw_runs)
+        except Exception:
+            pace_tbl = {}
+        enh_lv = _csd.infer_account_enhance_lv(runs=raw_runs)
+        cached = {
+            "pace_prior_tbl": pace_tbl,
+            "enhance_lv": enh_lv,
+            "runs": raw_runs,
+        }
+        with _ACCOUNT_SD_HINTS_LOCK:
+            _ACCOUNT_SD_HINTS_CACHE[runs_path] = (sig, cached)
+
+    eff_enh = cached["enhance_lv"]
+    if isinstance(state, dict):
+        st_enh = _csd.infer_account_enhance_lv(runs=None, state=state)
+        if st_enh is not None and (eff_enh is None or st_enh > eff_enh):
+            eff_enh = st_enh
+    return {
+        "pace_prior_tbl": cached["pace_prior_tbl"],
+        "enhance_lv": eff_enh,
+        "runs": cached["runs"],
+    }
+
+
 def invalidate_profile_caches(_old_id: str = "", _new_id: str = "") -> None:
-    """切号时供上层统一调用的缓存失效钩子（笔记池本身按磁盘直读，无跨账号内存快照）。"""
+    """切号时供上层统一调用的缓存失效钩子（清空账号供需先验内存缓存）。"""
+    with _ACCOUNT_SD_HINTS_LOCK:
+        _ACCOUNT_SD_HINTS_CACHE.clear()
     return None
 GEMINI_API_BIN = os.path.expanduser("~/.local/bin/gemini-api")
 
@@ -776,10 +843,10 @@ def format_harmony_targets(note: dict, chars: dict, active_core_id: Optional[int
 
 SUPERPOWER_ENTRY_IDS = (314, 315, 316, 317)
 # 雪原新剧本同类顶级词条『雪原的历练』（实机气泡实锤：触发时大幅提高属性，有一定概率获得或升级技能踏雪游龙）
-# 2026-12-24/25 实机日志验真：5 阶金 entry_id=319、6 阶红 entry_id=320 (entry_type=104)；
-# 其余 4/7 阶严禁盲猜 ID，未实锤前统一由 entry_type=104 与名称锚定双轨兜底识别
+# 实机日志验真：5 阶金 entry_id=319、6 阶红 entry_id=320、7 阶彩 entry_id=321 (entry_type=104)；
+# 其余未实锤品阶由 entry_type=104 与名称锚定双轨兜底识别
 SNOW_EXP_NAME = "雪原的历练"
-SNOW_EXP_ENTRY_IDS: tuple[int, ...] = (319, 320)
+SNOW_EXP_ENTRY_IDS: tuple[int, ...] = (319, 320, 321)
 # 仅 6 阶红及以上雪原笔记才带技能词条并享有「雪原绝对优先」待遇；5 阶金及以下无技能，不压老彩超能力
 SNOW_EXP_MIN_PRIORITY_RANK = 6
 # 实机配表（inheritance_rules.json）单次触发全六维总计原始均值（per_stat_avg × 6）：
@@ -4599,6 +4666,21 @@ def scan_notes_scrolling(
     }
 
 
+def _calc_compat_tier_offset(total_compat: int) -> tuple[float, str]:
+    """统一终局 Rank 量纲下的契合度档位偏置（30→40 档综合差约 +45 Rank，40~59 锁平，60 隐藏档再阶跃）。"""
+    if total_compat >= 60:
+        return 44.0 + (total_compat - 60) * 0.15, "🔥60隐藏满档(5~11条)"
+    if total_compat >= 40:
+        note = "⚡40档词条已满(=极收益)" if total_compat < 45 else "⚡满档收益"
+        return 34.0 + (total_compat - 40) * 0.15, note
+    if total_compat >= 30:
+        return 5.0 + (total_compat - 30) * 1.0, f"差{40 - total_compat}分进40满词条档"
+    if total_compat >= 15:
+        note = f"差{30 - total_compat}分满5次学习" if total_compat >= 24 else ""
+        return 1.5 + (total_compat - 15) * 0.23, note
+    return total_compat * 0.10, ""
+
+
 def evaluate_compatibility(
     core_id: int,
     note1: dict,
@@ -4609,6 +4691,15 @@ def evaluate_compatibility(
     plan_mode: str = "score",
     target_pos: str = "",
     native_pos: str = "",
+    *,
+    archetype: Optional[str] = None,
+    equip_cards: Optional[list] = None,
+    focus_stat: Any = None,
+    pace_prior_tbl: Optional[dict] = None,
+    enhance_lv: Optional[int] = None,
+    chapter: int = 6,
+    char_obj: Optional[dict] = None,
+    _sd_ctx: Optional[dict] = None,
 ) -> dict:
     """
     精确计算主力球员 core_id 携带 note1 + note2 时的：
@@ -4616,9 +4707,9 @@ def evaluate_compatibility(
     - 契合度词条加成 (1★+2 / 2★+5 / 3★+10)
     - 总相性分、相性等级 (无/差/一般/良/优/极)、开局传承学习次数 (1~5次)
     - 单次触发词条数区间 (min~max) 与全场期望触发总词条数
-    - 综合传承期望评分 (eval_score)：
-      * plan_mode="score"：纯评分模式，严守 0.000 零漂移（不计位置适性）
-      * plan_mode="combat"：实战模式，将位置适性（金+5%/彩+10% 或跨位解锁）按同源属性标尺并入动态权衡
+    - 统一终局评价分（Rank）供需上限截断期望评分 (eval_score)：
+      * plan_mode="score"：纯评分模式，严守位置适性/实战技能零漂移
+      * plan_mode="combat"：实战模式，按角色属性画像重加权六维收益并叠加位置适性与 #601 技能协同
     """
     a1 = int(note1["actor_id"])
     a2 = int(note2["actor_id"])
@@ -4671,7 +4762,7 @@ def evaluate_compatibility(
     avg_trig = (int(cur_trig["min_triggered_entries"]) + int(cur_trig["max_triggered_entries"])) / 2.0
     expected_total_triggers = learn_times * avg_trig
 
-    # 计算目标角色的核心属性与上限命中加分
+    # 统计目标角色推荐属性与全部上限/基础属性词条（供展示与供需截断核共用）
     rec_set = set(int(x) for x in (rec_stats or []))
     matched_cap_gain = 0
     total_cap_gain = 0
@@ -4688,31 +4779,9 @@ def evaluate_compatibility(
                 matched_stat_gain += val
 
     avg_note_score = (int(note1["score"]) + int(note2["score"])) / 2.0
-    # 综合评分（实证校准）：
-    # - 30分（优）：学习次数达 5 次封顶（单次 4~9 词条）
-    # - 40分（优高段）与 45~59分（极）：同为 5 次学习 × 单次 5~10 词条！45分『极』仅为视觉档位，无额外触发词条，
-    #   故 40~59 区间锁平阶跃奖励（仅留 0.15/分微弱平局决胜），严防 55 分低质种马反超 42~46 分三金上限神种马！
-    # - 60分（隐藏极高段）：单次词条上限跃升至 5~11 条，给予真实阶跃加分。
-    if total_compat >= 60:
-        tier_bonus = 64.0 + (total_compat - 60) * 0.15
-        compat_tier_note = "🔥60隐藏满档(5~11条)"
-    elif total_compat >= 40:
-        tier_bonus = 54.0 + (total_compat - 40) * 0.15
-        compat_tier_note = "⚡40档词条已满(=极收益)" if total_compat < 45 else "⚡满档收益"
-    elif total_compat >= 30:
-        tier_bonus = 30.0 + (total_compat - 30) * 1.8
-        compat_tier_note = f"差{40 - total_compat}分进40满词条档"
-    elif total_compat >= 15:
-        tier_bonus = 10.0 + (total_compat - 15) * 1.1
-        compat_tier_note = f"差{30 - total_compat}分满5次学习" if total_compat >= 24 else ""
-    else:
-        tier_bonus = total_compat * 0.6
-        compat_tier_note = ""
+    tier_offset, compat_tier_note = _calc_compat_tier_offset(total_compat)
 
-    # 经理的超能力 (entry_id 314~317) 双乘区实证期望：
-    # 实机 248 轮次暴露实锤高星同时拉升单次数值与触发概率（彩 1★56%×228≈128 / 2★63%×255≈161 / 3★75%×285≈214）；
-    # 30~39 契合档单本实测非 501 触发条数约为 40 满档的 88%（10.17 vs 11.50），据此折算单轮期望并纳入综合评分，
-    # 令「30+契合 双彩3★」能够合理反超「40契合 双彩1★」，同时保持 40 满档在同星/高星下的优势。
+    # 顶级剧本因子（东部『经理的超能力』 & 雪原『雪原的历练』）双乘区实证期望
     sp1 = get_note_superpower_info(note1)
     sp2 = get_note_superpower_info(note2)
     if total_compat >= 60:
@@ -4724,7 +4793,6 @@ def evaluate_compatibility(
     else:
         compat_sp_mult = (avg_trig / 7.5) * (learn_times / 5.0)
     sp_ev_per_round = (sp1["ev_per_round"] + sp2["ev_per_round"]) * compat_sp_mult
-    sp_score_bonus = sp_ev_per_round * SUPERPOWER_EVAL_WEIGHT
     prio_snow1 = _is_priority_snow_note(note1, sp1.get("kind", ""), core_id=core_id)
     prio_snow2 = _is_priority_snow_note(note2, sp2.get("kind", ""), core_id=core_id)
     snow_exp_count = int(prio_snow1) + int(prio_snow2)
@@ -4733,15 +4801,42 @@ def evaluate_compatibility(
         + (SNOW_COMBAT_STAR_BONUS.get(int(sp2.get("star") or 0), 0.0) if prio_snow2 else 0.0)
     )
 
-    base_eval_score = (
-        expected_total_triggers * 8.0
-        + tier_bonus
-        + avg_note_score * 0.35
-        + matched_cap_gain * 0.12
-        + total_cap_gain * 0.05
-        + matched_stat_gain * 0.10
-        + sp_score_bonus
+    # 供需上限截断核（统一终局 Rank 量纲）
+    if _sd_ctx is not None:
+        sd_ctx = _sd_ctx
+    else:
+        cobj = char_obj if isinstance(char_obj, dict) else _get_cached_chars_by_id().get(int(core_id), {})
+        sd_ctx = _csd.build_supply_demand_context(
+            cobj,
+            rec_stats=rec_stats,
+            archetype=archetype,
+            equip_cards=equip_cards,
+            pace_prior_tbl=pace_prior_tbl,
+            focus_stat_id=focus_stat,
+            chapter=chapter,
+            enhance_lv=enhance_lv,
+        )
+    cap_t1, stat_t1 = _csd.extract_note_cap_stat_tuples(note1)
+    cap_t2, stat_t2 = _csd.extract_note_cap_stat_tuples(note2)
+    sd_ev = _csd.calc_note_cap_and_stat_ev(
+        sd_ctx,
+        cap_t1,
+        stat_t1,
+        cap_t2,
+        stat_t2,
+        total_compat=total_compat,
+        expected_triggers=expected_total_triggers,
+        sp_ev_per_round=sp_ev_per_round,
     )
+    snow_policy = sd_ctx["snow_policy"]
+    second_snow_bonus = float(snow_policy["second_snow_bonus"]) if snow_exp_count >= 2 else 0.0
+    compat_base_rank = expected_total_triggers * 2.15 + tier_offset
+    sp_score_bonus = float(sd_ev["sp_rank"])
+    cap_saved_rank = float(sd_ev["cap_saved_rank"])
+    stat_rank = float(sd_ev["stat_rank"])
+    score_prior_rank = avg_note_score * 0.05
+    note_non_cap_rank = compat_base_rank + stat_rank + sp_score_bonus + second_snow_bonus + score_prior_rank
+    base_eval_score = note_non_cap_rank + cap_saved_rank
 
     norm_mode = "combat" if str(plan_mode or "").strip().lower() == "combat" else "score"
     eff_native_pos = normalize_pos_code(native_pos)
@@ -4766,8 +4861,8 @@ def evaluate_compatibility(
     p2_eff = min(0.95, pa2["trig_prob"] * compat_pos_mult) if pa2["has_apt"] else 0.0
     apt_outcome = calc_position_aptitude_outcome(p1_eff, p2_eff, is_cross_pos=is_cross_pos)
 
-    # 实战模式新增两项实证维：① 推荐属性 + 角色专属被动/绝技联动属性重加权；② #601 笔记技能词条 × 角色画像/专属被动协同
-    # 评分模式（plan_mode="score"）严守 0.000 零漂移，均保持 0.0。
+    # 实战模式：按角色属性画像重加权六维面板收益 (0.35 + 1.0 * cw) + 位置适性(*0.55) + #601 技能协同(*2.2)
+    # 评分模式（plan_mode="score"）严守位置适性/技能零漂移，均保持 0.0。
     attr_profile = get_char_combat_attr_profile(core_id, rec_stats=rec_stats) if norm_mode == "combat" else None
     skill_duplicate = False
     if norm_mode == "combat" and attr_profile is not None:
@@ -4775,7 +4870,18 @@ def evaluate_compatibility(
         ca2 = calc_note_combat_attr_bonus(note2, attr_profile)
         sk1 = evaluate_note_skill_synergy(note1, core_id, attr_profile)
         sk2 = evaluate_note_skill_synergy(note2, core_id, attr_profile)
-        combat_attr_bonus = round(float(ca1["eval_bonus"]) + float(ca2["eval_bonus"]), 1)
+        weights_map = attr_profile.get("weights") or {}
+        reweight_delta = 0.0
+        for pid in _csd.STAT_IDS:
+            cw = float(weights_map.get(pid, 0.10))
+            w_combat = 0.35 + 1.0 * cw
+            dim_gain = (
+                sd_ev["cap_saved_by_dim"][pid]
+                + sd_ev["stat_rank_by_dim"][pid]
+                + sd_ev["sp_rank_by_dim"][pid]
+            )
+            reweight_delta += dim_gain * (w_combat - 1.0)
+        combat_attr_bonus = round(reweight_delta + float(ca1["white_tilt"]) + float(ca2["white_tilt"]), 1)
         b_sk1 = float(sk1["eval_bonus"])
         b_sk2 = float(sk2["eval_bonus"])
         p1_sk = sk1.get("primary_skill") or {}
@@ -4789,33 +4895,35 @@ def evaluate_compatibility(
             )
         ):
             skill_duplicate = True
-            # 同一技能整局仅能学习一次，双本携带同名 #601 词条仅将出现率由 ~83% 抬至 ~97%，次本按 0.20× 边际递减计价
+            # 同一技能整局仅能学习一次，双本携带同名 #601 词条次本按 0.20× 边际递减计价
             if b_sk1 > 0.0 and b_sk2 > 0.0:
                 hi_b, lo_b = (b_sk1, b_sk2) if b_sk1 >= b_sk2 else (b_sk2, b_sk1)
-                skill_eval_bonus = round(hi_b + lo_b * 0.20, 1)
+                raw_sk_total = hi_b + lo_b * 0.20
             else:
-                skill_eval_bonus = round(min(b_sk1, b_sk2) if (b_sk1 < 0.0 and b_sk2 < 0.0) else (b_sk1 + b_sk2), 1)
+                raw_sk_total = min(b_sk1, b_sk2) if (b_sk1 < 0.0 and b_sk2 < 0.0) else (b_sk1 + b_sk2)
         else:
-            skill_eval_bonus = round(b_sk1 + b_sk2, 1)
+            raw_sk_total = b_sk1 + b_sk2
+        skill_eval_bonus = round(raw_sk_total * 2.2, 1)
     else:
-        ca1 = {"eval_bonus": 0.0, "tags": []}
-        ca2 = {"eval_bonus": 0.0, "tags": []}
+        ca1 = {"eval_bonus": 0.0, "white_tilt": 0.0, "tags": []}
+        ca2 = {"eval_bonus": 0.0, "white_tilt": 0.0, "tags": []}
         sk1 = {"known": False, "skills": [], "eval_bonus": 0.0, "primary_skill": None, "passive_synergy": False, "tag": ""}
         sk2 = {"known": False, "skills": [], "eval_bonus": 0.0, "primary_skill": None, "passive_synergy": False, "tag": ""}
         combat_attr_bonus = 0.0
         skill_eval_bonus = 0.0
 
-    apt_eval_bonus = apt_outcome["apt_eval_bonus"] if (norm_mode == "combat" and eff_target_pos) else 0.0
+    apt_eval_bonus = round(apt_outcome["apt_eval_bonus"] * 0.55, 1) if (norm_mode == "combat" and eff_target_pos) else 0.0
     snow_combat_bonus = round(snow_raw_bonus * compat_sp_mult, 1) if norm_mode == "combat" else 0.0
+    base_eval_r = round(base_eval_score, 1)
     raw_combat_total = (
-        base_eval_score
-        + (apt_outcome["apt_eval_bonus"] if eff_target_pos else 0.0)
+        base_eval_r
+        + apt_eval_bonus
         + combat_attr_bonus
         + skill_eval_bonus
         + snow_combat_bonus
     )
-    combat_eval_score = raw_combat_total
-    eval_score = combat_eval_score if norm_mode == "combat" else base_eval_score
+    combat_eval_score = round(raw_combat_total, 1)
+    eval_score = combat_eval_score if norm_mode == "combat" else base_eval_r
 
     return {
         "core_id": core_id,
@@ -4844,6 +4952,15 @@ def evaluate_compatibility(
         "avg_note_score": round(avg_note_score, 1),
         "matched_cap_gain": matched_cap_gain,
         "total_cap_gain": total_cap_gain,
+        "cap_saved_rank": round(cap_saved_rank, 1),
+        "residual_overflow": round(float(sd_ev["residual_overflow"]), 1),
+        "dim_saved_detail": sd_ev["dim_saved_detail"],
+        "note_non_cap_rank": round(note_non_cap_rank, 1),
+        "note_delta_h_by_dim": {int(k): round(float(v), 1) for k, v in sd_ev["delta_h_by_dim"].items()},
+        "snow_policy_tier": str(snow_policy.get("tier") or ""),
+        "snow_policy_label": str(snow_policy.get("label") or ""),
+        "snow_floor": int(snow_policy.get("min_snow_floor") or 0),
+        "second_snow_bonus": round(second_snow_bonus, 1),
         "sp_star_1": sp1["star"],
         "sp_star_2": sp2["star"],
         "sp_known_1": sp1["known"],
@@ -4870,15 +4987,15 @@ def evaluate_compatibility(
         "p_gold": apt_outcome["p_gold"],
         "p_rainbow": apt_outcome["p_rainbow"],
         "expected_apt_pct": apt_outcome["expected_apt_pct"],
-        "apt_eval_bonus": round(apt_eval_bonus, 1),
-        "combat_attr_bonus": round(combat_attr_bonus, 1),
+        "apt_eval_bonus": apt_eval_bonus,
+        "combat_attr_bonus": combat_attr_bonus,
         "combat_attr_bonus_1": round(float(ca1["eval_bonus"]), 1),
         "combat_attr_bonus_2": round(float(ca2["eval_bonus"]), 1),
         "combat_attr_tags_1": list(ca1.get("tags") or []),
         "combat_attr_tags_2": list(ca2.get("tags") or []),
-        "skill_eval_bonus": round(skill_eval_bonus, 1),
-        "skill_eval_bonus_1": round(float(sk1["eval_bonus"]), 1),
-        "skill_eval_bonus_2": round(float(sk2["eval_bonus"]), 1),
+        "skill_eval_bonus": skill_eval_bonus,
+        "skill_eval_bonus_1": round(float(sk1["eval_bonus"]) * 2.2, 1),
+        "skill_eval_bonus_2": round(float(sk2["eval_bonus"]) * 2.2, 1),
         "skill_known_1": bool(sk1["known"]),
         "skill_known_2": bool(sk2["known"]),
         "skill_primary_1": sk1["primary_skill"],
@@ -4886,9 +5003,9 @@ def evaluate_compatibility(
         "skill_passive_synergy_1": bool(sk1["passive_synergy"]),
         "skill_passive_synergy_2": bool(sk2["passive_synergy"]),
         "skill_duplicate": bool(skill_duplicate),
-        "base_eval_score": round(base_eval_score, 1),
-        "combat_eval_score": round(combat_eval_score, 1),
-        "eval_score": round(eval_score, 1),
+        "base_eval_score": base_eval_r,
+        "combat_eval_score": combat_eval_score,
+        "eval_score": eval_score,
     }
 
 
@@ -5063,23 +5180,17 @@ def _build_note_eval_shared_cache(rules: dict, notes: Optional[list] = None) -> 
         avg_trig = (trig_min + trig_max) / 2.0
         expected_total_triggers = learn_times * avg_trig
 
+        tier_bonus, _ = _calc_compat_tier_offset(total_compat)
         if total_compat >= 60:
-            tier_bonus = 64.0 + (total_compat - 60) * 0.15
             compat_sp_mult = 1.05
             compat_pos_mult = 1.10
         elif total_compat >= 40:
-            tier_bonus = 54.0 + (total_compat - 40) * 0.15
             compat_sp_mult = 1.00
             compat_pos_mult = 1.06
         elif total_compat >= 30:
-            tier_bonus = 30.0 + (total_compat - 30) * 1.8
             compat_sp_mult = 0.88
             compat_pos_mult = 1.00
         else:
-            if total_compat >= 15:
-                tier_bonus = 10.0 + (total_compat - 15) * 1.1
-            else:
-                tier_bonus = total_compat * 0.6
             compat_sp_mult = (avg_trig / 7.5) * (learn_times / 5.0)
             compat_pos_mult = max(0.30, min(1.00, (avg_trig / 7.0) * (learn_times / 5.0)))
 
@@ -5087,9 +5198,9 @@ def _build_note_eval_shared_cache(rules: dict, notes: Optional[list] = None) -> 
         compat_metrics_cache[total_compat] = res
         return res
 
-    note_base_cache: dict[int, tuple[int, int, float, str, int, int, tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]] = {}
+    note_base_cache: dict[int, tuple] = {}
 
-    def _get_note_base(n: dict) -> tuple[int, int, float, str, int, int, tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+    def _get_note_base(n: dict) -> tuple:
         nid = id(n)
         cached = note_base_cache.get(nid)
         if cached is not None:
@@ -5100,16 +5211,9 @@ def _build_note_eval_shared_cache(rules: dict, notes: Optional[list] = None) -> 
         sp_ev = float(sp_info["ev_per_round"])
         sp_kind = str(sp_info.get("kind") or "")
         sp_star = int(sp_info.get("star") or 0)
-        cap_raw = n.get("cap_bonuses")
-        if cap_raw:
-            cap_items = tuple((int(k), int(v)) for k, v in cap_raw.items())
-            t_cap = sum(v for _, v in cap_items)
-        else:
-            cap_items = ()
-            t_cap = 0
-        stat_raw = n.get("stat_bonuses")
-        stat_items = tuple((int(k), int(v)) for k, v in stat_raw.items()) if stat_raw else ()
-        res = (aid, sc, sp_ev, sp_kind, sp_star, t_cap, cap_items, stat_items)
+        cap_star_items, stat_star_items = _csd.extract_note_cap_stat_tuples(n)
+        t_cap = sum(v for _, v, _ in cap_star_items)
+        res = (aid, sc, sp_ev, sp_kind, sp_star, t_cap, cap_star_items, stat_star_items)
         note_base_cache[nid] = res
         return res
 
@@ -5146,6 +5250,10 @@ def _build_note_eval_shared_cache(rules: dict, notes: Optional[list] = None) -> 
         "get_pos_apt": _get_pos_apt,
         "get_apt_outcome": _get_apt_outcome,
     }
+
+
+# 公开别名，供 equipment_advisor.recommend_joint_plan 等外部协作模块安全复用共享缓存
+build_note_eval_shared_cache = _build_note_eval_shared_cache
 
 
 _VALID_BORROW_SCOPES = ("auto", "all", "friend", "guild")
@@ -5337,6 +5445,14 @@ def recommend_notes_for_character(
     _shared_cache: Optional[dict] = None,
     borrow_quota: Optional[dict] = None,
     borrow_scope: str = "auto",
+    *,
+    archetype: Optional[str] = None,
+    equip_cards: Optional[list] = None,
+    focus_stat: Any = None,
+    pace_prior_tbl: Optional[dict] = None,
+    enhance_lv: Optional[int] = None,
+    chapter: int = 6,
+    _sd_ctx: Optional[dict] = None,
 ) -> dict:
     """为指定球员生成「1自备+1借用（支持按当前可借好友/协会渠道筛选）」、「2纯自备」及「助战列表定向淘金」三大最优方案。"""
     char_obj = chars.get(int(core_id), {"id": core_id, "short_name": f"球员{core_id}", "recommend_base_attr": []})
@@ -5348,6 +5464,20 @@ def recommend_notes_for_character(
     if not eff_target_pos:
         eff_target_pos = native_pos
     is_cross_pos = bool(norm_mode == "combat" and eff_target_pos and native_pos and eff_target_pos != native_pos)
+
+    sd_ctx = _sd_ctx if _sd_ctx is not None else _csd.build_supply_demand_context(
+        char_obj,
+        rec_stats=rec_stats,
+        archetype=archetype,
+        equip_cards=equip_cards,
+        pace_prior_tbl=pace_prior_tbl,
+        focus_stat_id=focus_stat,
+        chapter=chapter,
+        enhance_lv=enhance_lv,
+    )
+    snow_policy = sd_ctx["snow_policy"]
+    snow_floor = int(snow_policy.get("min_snow_floor") or 0)
+    second_snow_bonus_val = float(snow_policy.get("second_snow_bonus") or 0.0)
 
     shared_cache = _shared_cache if _shared_cache is not None else _build_note_eval_shared_cache(rules)
     get_compat_metrics = shared_cache["get_compat_metrics"]
@@ -5479,17 +5609,17 @@ def recommend_notes_for_character(
         cached = core_note_cache.get(nid)
         if cached is not None:
             return cached
-        aid, sc, sp_ev, sp_kind, sp_star, t_cap, cap_items, stat_items = get_note_base(n)
+        aid, sc, sp_ev, sp_kind, sp_star, t_cap, cap_star_items, stat_star_items = get_note_base(n)
         r_val = 0 if aid == core_id else int(rel_map.get(aid, 0))
         h_bonus = calc_harmony_bonus(get_note_harmony_stars(n, core_id))
         m_cap = 0
-        if cap_items and rec_set:
-            for k, val in cap_items:
+        if cap_star_items and rec_set:
+            for k, val, _st in cap_star_items:
                 if k in rec_set:
                     m_cap += val
         m_stat = 0
-        if stat_items and rec_set:
-            for k, val in stat_items:
+        if stat_star_items and rec_set:
+            for k, val, _st in stat_star_items:
                 if k in rec_set:
                     m_stat += val
         if norm_mode == "combat":
@@ -5503,7 +5633,9 @@ def recommend_notes_for_character(
             else:
                 p_bkt = 0
             if eval_attr_prof is not None:
-                ca_b = float(calc_note_combat_attr_bonus(n, eval_attr_prof)["eval_bonus"])
+                ca_res = calc_note_combat_attr_bonus(n, eval_attr_prof)
+                ca_wt = float(ca_res["white_tilt"])
+                ca_b = float(ca_res["eval_bonus"])
                 sk_res = evaluate_note_skill_synergy(n, core_id, eval_attr_prof)
                 sk_b = float(sk_res["eval_bonus"])
                 p_sk = sk_res.get("primary_skill") or {}
@@ -5511,6 +5643,7 @@ def recommend_notes_for_character(
                 sk_id = int(p_sk.get("skill_id") or 0) if sk_has else 0
                 sk_name = p_sk.get("name") or "" if sk_has else ""
             else:
+                ca_wt = 0.0
                 ca_b = 0.0
                 sk_b = 0.0
                 sk_has = False
@@ -5518,52 +5651,73 @@ def recommend_notes_for_character(
                 sk_name = ""
             res = (
                 n, aid, r_val, h_bonus, sc, t_cap, m_cap, m_stat, sp_ev, sp_kind, sp_star,
-                pa_has, pa_trig, p_bkt, ca_b, sk_b, sk_has, sk_id, sk_name,
+                cap_star_items, stat_star_items,
+                pa_has, pa_trig, p_bkt, ca_wt, sk_b, sk_has, sk_id, sk_name, ca_b,
             )
         else:
-            res = (n, aid, r_val, h_bonus, sc, t_cap, m_cap, m_stat, sp_ev, sp_kind, sp_star)
+            res = (
+                n, aid, r_val, h_bonus, sc, t_cap, m_cap, m_stat, sp_ev, sp_kind, sp_star,
+                cap_star_items, stat_star_items,
+            )
         core_note_cache[nid] = res
         return res
 
     def _prune_by_actor_star(notes: list, keep_per_bucket: int = 4) -> list:
         if len(notes) <= 12:
             return notes
-        buckets: dict[tuple, list[tuple[float, int, dict]]] = {}
+        buckets: dict[tuple, list[tuple[float, float, int, int, dict]]] = {}
         same_prof = (combat_attr_prof is eval_attr_prof)
         for n in notes:
             info = _get_core_note_info(n)
             aid = info[1]
             h_bonus = info[3]
             sc = info[4]
-            t_cap = info[5]
-            m_cap = info[6]
-            m_stat = info[7]
             sp_ev = info[8]
             sp_kind = info[9]
             sp_star = info[10]
+            cap_star_items = info[11]
+            stat_star_items = info[12]
             is_snow = 1 if _is_priority_snow_note(n, sp_kind, core_id=core_id) else 0
-            q_val = sc * 0.175 + m_cap * 0.12 + t_cap * 0.05 + m_stat * 0.10 + sp_ev * SUPERPOWER_EVAL_WEIGHT
+            cap_ev, top_cap_dim = _csd.calc_single_note_cap_marginal_ev(sd_ctx, cap_star_items)
+            stat_ev = sum(
+                val * (1.0 + _csd.NOTE_SETTLE_ROUNDS_AVG * _csd.NOTE_CAP_STAR_TRIG_PROB.get(st, 0.688)) * 0.5
+                for _pid, val, st in stat_star_items
+            )
+            q_val = sc * 0.025 + cap_ev + stat_ev + sp_ev * _csd.NOTE_SETTLE_ROUNDS_AVG * 0.5 * 0.85
             if norm_mode == "combat":
                 if is_snow:
                     q_val += SNOW_COMBAT_STAR_BONUS.get(sp_star, 0.0)
                 if combat_attr_prof is not None:
                     if same_prof:
-                        q_val += info[14] + info[15]
+                        q_val += info[21] + info[17] * 2.2
                     else:
                         q_val += float(calc_note_combat_attr_bonus(n, combat_attr_prof)["eval_bonus"])
-                        q_val += float(evaluate_note_skill_synergy(n, core_id, combat_attr_prof)["eval_bonus"])
-            # 将 is_snow 纳入分桶键，保证同角色红/彩雪原笔记拥有独立保留名额，不被老彩超能力挤出候选池
+                        q_val += float(evaluate_note_skill_synergy(n, core_id, combat_attr_prof)["eval_bonus"]) * 2.2
+            # 将 is_snow 纳入分桶键，保证同角色红/彩雪原笔记独立保留；桶内额外保护高上限救回卡防误杀
             if use_pos_bucket:
-                bkey = (aid, h_bonus, info[13], is_snow)
+                bkey = (aid, h_bonus, info[15], is_snow)
             else:
                 bkey = (aid, h_bonus, is_snow)
-            buckets.setdefault(bkey, []).append((q_val, sc, n))
+            buckets.setdefault(bkey, []).append((q_val, cap_ev, top_cap_dim, sc, n))
         pruned: list = []
         for items in buckets.values():
-            if len(items) > keep_per_bucket:
-                items.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                items = items[:keep_per_bucket]
-            pruned.extend(x[2] for x in items)
+            if len(items) <= keep_per_bucket:
+                pruned.extend(x[4] for x in items)
+                continue
+            items_by_q = sorted(items, key=lambda x: (x[0], x[3]), reverse=True)
+            chosen: list = list(items_by_q[:keep_per_bucket])
+            chosen_ids = {id(x[4]) for x in chosen}
+            # 对桶内按高压维度上限救回最高的卡额外保留最多 2 名，严防高压/偏科上限笔记被剪枝误杀
+            cap_specialists = sorted((x for x in items if x[1] >= 25.0), key=lambda x: (x[1], x[0], x[3]), reverse=True)
+            added_cap = 0
+            for x in cap_specialists:
+                if id(x[4]) not in chosen_ids:
+                    chosen.append(x)
+                    chosen_ids.add(id(x[4]))
+                    added_cap += 1
+                    if added_cap >= 2:
+                        break
+            pruned.extend(x[4] for x in chosen)
         return pruned
 
     own_cand = _prune_by_actor_star(own_list, keep_per_bucket=4)
@@ -5590,27 +5744,40 @@ def recommend_notes_for_character(
             total_compat = p1[2] + p2[2] + p1[3] + p2[3]
             exp_trig, tier_bonus, sp_mult, _ = get_compat_metrics(total_compat)
             avg_sc = (p1[4] + p2[4]) / 2.0
-            sp_score_bonus = (p1[8] + p2[8]) * sp_mult * SUPERPOWER_EVAL_WEIGHT
+            sp_ev_r = (p1[8] + p2[8]) * sp_mult
             snow_cnt = (
                 int(_is_priority_snow_note(p1[0], p1[9], core_id=core_id))
                 + int(_is_priority_snow_note(p2[0], p2[9], core_id=core_id))
             )
-            base_ev = (
-                exp_trig * 8.0
-                + tier_bonus
-                + avg_sc * 0.35
-                + (p1[6] + p2[6]) * 0.12
-                + (p1[5] + p2[5]) * 0.05
-                + (p1[7] + p2[7]) * 0.10
-                + sp_score_bonus
+            snow_tier = min(snow_cnt, snow_floor)
+            sec_snow = second_snow_bonus_val if snow_cnt >= 2 else 0.0
+            sd_ev = _csd.calc_note_cap_and_stat_ev(
+                sd_ctx,
+                p1[11],
+                p1[12],
+                p2[11],
+                p2[12],
+                total_compat=total_compat,
+                expected_triggers=exp_trig,
+                sp_ev_per_round=sp_ev_r,
             )
-            scored.append((-snow_cnt, -round(base_ev, 1), -total_compat, -round(avg_sc, 1), idx, p1[0], p2[0]))
+            base_ev = (
+                exp_trig * 2.15
+                + tier_bonus
+                + float(sd_ev["cap_saved_rank"])
+                + float(sd_ev["stat_rank"])
+                + float(sd_ev["sp_rank"])
+                + sec_snow
+                + avg_sc * 0.05
+            )
+            scored.append((-snow_tier, -round(base_ev, 1), -total_compat, -round(avg_sc, 1), idx, p1[0], p2[0]))
         scored.sort()
         selected: list[dict] = []
         for _, _, _, _, _, n1, n2 in scored[:top_k]:
             ev = evaluate_compatibility(
                 core_id, n1, n2, rel_scores, rules, rec_stats,
                 plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
+                _sd_ctx=sd_ctx,
             )
             ev["is_max_rainbow_alt"] = False
             ev["delta_vs_score_top1"] = None
@@ -5620,71 +5787,100 @@ def recommend_notes_for_character(
     def _select_and_materialize_combat(pair_infos: list[tuple[tuple, tuple]], top_k: int = 5) -> list[dict]:
         if not pair_infos:
             return []
-        # 元素：(combat_ev_r, base_ev_r, total_compat, avg_note_score_r, pos_apt_count, p_rainbow, combat_ev_r, n1, n2, snow_cnt, can_unlock_pos)
+        # 元素：(combat_ev_r, base_ev_r, total_compat, avg_note_score_r, pos_apt_count, p_rainbow, combat_ev_r, n1, n2, snow_tier, can_unlock_pos)
         records: list[tuple[float, float, int, float, int, float, float, dict, dict, int, bool]] = []
         has_target_pos = bool(eff_target_pos)
+        weights_map = (eval_attr_prof.get("weights") or {}) if eval_attr_prof is not None else {}
         for p1, p2 in pair_infos:
             total_compat = p1[2] + p2[2] + p1[3] + p2[3]
             exp_trig, tier_bonus, sp_mult, pos_mult = get_compat_metrics(total_compat)
             avg_sc = (p1[4] + p2[4]) / 2.0
-            sp_score_bonus = (p1[8] + p2[8]) * sp_mult * SUPERPOWER_EVAL_WEIGHT
+            sp_ev_r = (p1[8] + p2[8]) * sp_mult
             prio_s1 = _is_priority_snow_note(p1[0], p1[9], core_id=core_id)
             prio_s2 = _is_priority_snow_note(p2[0], p2[9], core_id=core_id)
             snow_cnt = int(prio_s1) + int(prio_s2)
+            snow_tier = min(snow_cnt, snow_floor)
+            sec_snow = second_snow_bonus_val if snow_cnt >= 2 else 0.0
             snow_raw_b = (
                 (SNOW_COMBAT_STAR_BONUS.get(p1[10], 0.0) if prio_s1 else 0.0)
                 + (SNOW_COMBAT_STAR_BONUS.get(p2[10], 0.0) if prio_s2 else 0.0)
             )
             snow_combat_b = round(snow_raw_b * sp_mult, 1)
-            base_ev = (
-                exp_trig * 8.0
-                + tier_bonus
-                + avg_sc * 0.35
-                + (p1[6] + p2[6]) * 0.12
-                + (p1[5] + p2[5]) * 0.05
-                + (p1[7] + p2[7]) * 0.10
-                + sp_score_bonus
+            sd_ev = _csd.calc_note_cap_and_stat_ev(
+                sd_ctx,
+                p1[11],
+                p1[12],
+                p2[11],
+                p2[12],
+                total_compat=total_compat,
+                expected_triggers=exp_trig,
+                sp_ev_per_round=sp_ev_r,
             )
-            pa_has1, pa_trig1 = p1[11], p1[12]
-            pa_has2, pa_trig2 = p2[11], p2[12]
+            base_ev = (
+                exp_trig * 2.15
+                + tier_bonus
+                + float(sd_ev["cap_saved_rank"])
+                + float(sd_ev["stat_rank"])
+                + float(sd_ev["sp_rank"])
+                + sec_snow
+                + avg_sc * 0.05
+            )
+            base_ev_r = round(base_ev, 1)
+            pa_has1, pa_trig1 = p1[13], p1[14]
+            pa_has2, pa_trig2 = p2[13], p2[14]
             pos_apt_cnt = int(pa_has1) + int(pa_has2)
             can_unlock_pos = (not is_cross_pos) or (pos_apt_cnt > 0)
             p1_eff = min(0.95, pa_trig1 * pos_mult) if pa_has1 else 0.0
             p2_eff = min(0.95, pa_trig2 * pos_mult) if pa_has2 else 0.0
             apt_out = get_apt_outcome(p1_eff, p2_eff, is_cross_pos)
-            combat_attr_bonus = round(p1[14] + p2[14], 1)
+            apt_eval_b = round(apt_out["apt_eval_bonus"] * 0.55, 1) if has_target_pos else 0.0
 
-            sk1_b, sk2_b = p1[15], p2[15]
+            if eval_attr_prof is not None:
+                reweight_delta = 0.0
+                for pid in _csd.STAT_IDS:
+                    cw = float(weights_map.get(pid, 0.10))
+                    w_combat = 0.35 + 1.0 * cw
+                    dim_gain = (
+                        sd_ev["cap_saved_by_dim"][pid]
+                        + sd_ev["stat_rank_by_dim"][pid]
+                        + sd_ev["sp_rank_by_dim"][pid]
+                    )
+                    reweight_delta += dim_gain * (w_combat - 1.0)
+                combat_attr_bonus = round(reweight_delta + p1[16] + p2[16], 1)
+            else:
+                combat_attr_bonus = 0.0
+
+            sk1_b, sk2_b = p1[17], p2[17]
             if (
-                p1[16]
-                and p2[16]
-                and ((p1[17] > 0 and p1[17] == p2[17]) or (p1[18] and p1[18] == p2[18]))
+                p1[18]
+                and p2[18]
+                and ((p1[19] > 0 and p1[19] == p2[19]) or (p1[20] and p1[20] == p2[20]))
             ):
                 if sk1_b > 0.0 and sk2_b > 0.0:
                     hi_b, lo_b = (sk1_b, sk2_b) if sk1_b >= sk2_b else (sk2_b, sk1_b)
-                    skill_eval_bonus = round(hi_b + lo_b * 0.20, 1)
+                    raw_sk_total = hi_b + lo_b * 0.20
                 else:
-                    skill_eval_bonus = round(min(sk1_b, sk2_b) if (sk1_b < 0.0 and sk2_b < 0.0) else (sk1_b + sk2_b), 1)
+                    raw_sk_total = min(sk1_b, sk2_b) if (sk1_b < 0.0 and sk2_b < 0.0) else (sk1_b + sk2_b)
             else:
-                skill_eval_bonus = round(sk1_b + sk2_b, 1)
+                raw_sk_total = sk1_b + sk2_b
+            skill_eval_bonus = round(raw_sk_total * 2.2, 1)
 
-            raw_combat = (
-                base_ev
-                + (apt_out["apt_eval_bonus"] if has_target_pos else 0.0)
+            combat_ev_r = round(
+                base_ev_r
+                + apt_eval_b
                 + combat_attr_bonus
                 + skill_eval_bonus
-                + snow_combat_b
+                + snow_combat_b,
+                1,
             )
-            base_ev_r = round(base_ev, 1)
-            combat_ev_r = round(raw_combat, 1)
             avg_sc_r = round(avg_sc, 1)
             records.append((
                 combat_ev_r, base_ev_r, total_compat, avg_sc_r,
                 pos_apt_cnt, apt_out["p_rainbow"], combat_ev_r,
-                p1[0], p2[0], snow_cnt, can_unlock_pos,
+                p1[0], p2[0], snow_tier, can_unlock_pos,
             ))
 
-        # 先求 score_top1（尊重雪原绝对优先），再按「跨位解锁护栏 > 雪原数量 > 实战综合分」稳定排序
+        # 先求 score_top1（尊重自适应 snow_tier），再按「跨位解锁护栏 > 自适应雪原保底 > 实战综合分」稳定排序
         score_top1_rec = max(records, key=lambda x: (x[9], x[1], x[2], x[3]))
         records.sort(key=lambda x: (-int(x[10]), -x[9], -x[0], -x[2], -x[3]))
         sel_recs = list(records[:top_k])
@@ -5717,6 +5913,7 @@ def recommend_notes_for_character(
         score_top1 = evaluate_compatibility(
             core_id, score_top1_rec[7], score_top1_rec[8], rel_scores, rules, rec_stats,
             plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
+            _sd_ctx=sd_ctx,
         )
         score_top1_key = _combo_pair_key(score_top1)
 
@@ -5728,6 +5925,7 @@ def recommend_notes_for_character(
                 ev = evaluate_compatibility(
                     core_id, r[7], r[8], rel_scores, rules, rec_stats,
                     plan_mode=norm_mode, target_pos=eff_target_pos, native_pos=native_pos,
+                    _sd_ctx=sd_ctx,
                 )
             cur_key = _combo_pair_key(ev)
             ev["is_max_rainbow_alt"] = bool(rainbow_alt_key is not None and cur_key == rainbow_alt_key)
@@ -5834,7 +6032,7 @@ def recommend_notes_for_character(
             r2, cid2, cinfo2 = top_partners[j]
             tc = r1 + r2
             exp_trig, tier_bonus, _, _ = get_compat_metrics(tc)
-            ev_r = round(exp_trig * 8.0 + tier_bonus, 1)
+            ev_r = round(exp_trig * 2.15 + tier_bonus, 1)
             generic_rank_items.append((-tc, -ev_r, cid1, cid2, cinfo1, cinfo2))
     generic_rank_items.sort()
     generic_combos = []
@@ -5857,8 +6055,11 @@ def recommend_notes_for_character(
             "cap_bonuses": {},
             "stat_bonuses": {},
         }
-        generic_combos.append(evaluate_compatibility(core_id, v_n1, v_n2, rel_scores, rules, rec_stats))
+        generic_combos.append(
+            evaluate_compatibility(core_id, v_n1, v_n2, rel_scores, rules, rec_stats, _sd_ctx=sd_ctx)
+        )
 
+    ov_summary = _csd.calc_equip_cap_overflow_summary(sd_ctx)
     return {
         "character": char_obj,
         "rec_stats": rec_stats,
@@ -5872,6 +6073,19 @@ def recommend_notes_for_character(
         "native_pos": native_pos,
         "target_pos": eff_target_pos,
         "is_cross_pos": is_cross_pos,
+        "supply_demand_meta": {
+            "chapter": sd_ctx["chapter"],
+            "archetype": sd_ctx["archetype"],
+            "raw_total": sd_ctx["raw_total"],
+            "pace_source": sd_ctx["pace_source"],
+            "enhance_lv": sd_ctx["enhance_lv"],
+            "snow_policy_tier": str(snow_policy.get("tier") or ""),
+            "snow_policy_label": str(snow_policy.get("label") or ""),
+            "snow_floor": snow_floor,
+            "focus_stat_id": sd_ctx["focus_stat_id"],
+            "focus_stat_name": sd_ctx["focus_stat_name"],
+            "overflow_dims": [d["stat_name"] for d in ov_summary["overflow_dims"][:3]],
+        },
         "borrow_combos": borrow_top,
         "pure_own_combos": pure_own_top,
         "own_disambig_tags": own_disambig_map,
@@ -5880,6 +6094,171 @@ def recommend_notes_for_character(
         "scout_targets": scout_targets,
         "auto_breeders": auto_breeders,
         "revision_warning": NOTE_REVISION_WARNING,
+    }
+
+
+def recommend_joint_plan(
+    core_id: int,
+    *,
+    note_pool: Optional[dict] = None,
+    chars: Optional[dict] = None,
+    rules: Optional[dict] = None,
+    rel_scores: Optional[dict] = None,
+    plan_mode: str = "score",
+    equip_mode: str = "score",
+    target_pos: str = "",
+    focus_stat: Any = None,
+    borrow_quota: Optional[dict] = None,
+    borrow_scope: str = "auto",
+    pace_prior_tbl: Optional[dict] = None,
+    archetype: Optional[str] = None,
+    enhance_lv: Optional[int] = None,
+    chapter: int = 6,
+    runs: Optional[list] = None,
+    hud_cfg: Optional[dict] = None,
+    force_reload: bool = False,
+    candidate_loadouts: Optional[dict[str, list[dict]]] = None,
+) -> dict:
+    """
+    器材 × 笔记守恒联合寻优统一入口（遵循严格单向 DAG：note_advisor -> equipment_advisor -> cap_supply_demand）：
+      Joint_Net = equip_base_power + note_non_cap_rank - residual_overflow(H_equip + ΔH_notes)
+    严守联合寻优守恒铁律（绝不同时加 cap_saved_rank 又减 residual_overflow）。
+    """
+    try:
+        import equipment_advisor as eq_adv
+    except ImportError:  # pragma: no cover
+        from src import equipment_advisor as eq_adv
+
+    if chars is None or rules is None or rel_scores is None:
+        st_chars, st_rules, st_rels = load_static_db()[:3]
+        chars = chars if chars is not None else st_chars
+        rules = rules if rules is not None else st_rules
+        rel_scores = rel_scores if rel_scores is not None else st_rels
+    eff_note_pool = note_pool if note_pool is not None else load_note_pool()
+
+    equip_res = eq_adv.recommend_equipments_for_character(
+        core_id,
+        force_reload=force_reload,
+        mode=equip_mode,
+        focus_stat=focus_stat,
+        note_pool=eff_note_pool,
+        pace_prior_tbl=pace_prior_tbl,
+        archetype=archetype,
+        enhance_lv=enhance_lv,
+        chapter=chapter,
+        runs=runs,
+        hud_cfg=hud_cfg,
+    )
+    char_obj = chars.get(int(core_id)) or equip_res.get("character") or {"id": int(core_id)}
+    focus_stat_id = _csd.normalize_stat_id(focus_stat)
+    eff_arch = equip_res.get("archetype") or _csd.infer_char_archetype(char_obj, runs=runs, hud_cfg=hud_cfg, chapter=chapter)
+    eff_elv = equip_res.get("enhance_lv")
+
+    if candidate_loadouts is not None:
+        raw_cands = list(candidate_loadouts.items())
+    else:
+        raw_cands = [
+            ("owned", equip_res.get("owned_loadout") or []),
+            ("owned_pvp", equip_res.get("owned_pvp_loadout") or []),
+            ("pvp_22", equip_res.get("pvp_22_loadout") or []),
+            ("pvp_31", equip_res.get("pvp_31_loadout") or []),
+        ]
+
+    seen_sigs: set[tuple[int, ...]] = set()
+    shared_cache = build_note_eval_shared_cache(rules)
+    evaluated: list[dict] = []
+
+    for cand_key, loadout in raw_cands:
+        if not loadout:
+            continue
+        sig = tuple(sorted(
+            int((x.get("equip") or x).get("id") or 0)
+            for x in loadout if isinstance(x, dict)
+        ))
+        if sig in seen_sigs and candidate_loadouts is None:
+            continue
+        seen_sigs.add(sig)
+
+        sd_ctx = _csd.build_supply_demand_context(
+            char_obj,
+            archetype=eff_arch,
+            equip_cards=loadout,
+            pace_prior_tbl=pace_prior_tbl,
+            focus_stat_id=focus_stat_id,
+            chapter=chapter,
+            enhance_lv=eff_elv,
+        )
+        note_adv = recommend_notes_for_character(
+            core_id,
+            chars,
+            rules,
+            rel_scores,
+            eff_note_pool,
+            plan_mode=plan_mode,
+            target_pos=target_pos,
+            _shared_cache=shared_cache,
+            borrow_quota=borrow_quota,
+            borrow_scope=borrow_scope,
+            _sd_ctx=sd_ctx,
+        )
+        top_combo = (
+            (note_adv.get("borrow_combos") or [None])[0]
+            or (note_adv.get("pure_own_combos") or [None])[0]
+        )
+        equip_base_power = eq_adv.calc_equip_loadout_base_power_rank(loadout, char_obj)
+        if top_combo is not None:
+            note_non_cap_rank = float(top_combo.get("note_non_cap_rank") or 0.0)
+            if plan_mode == "combat":
+                note_non_cap_rank += (
+                    float(top_combo.get("apt_eval_bonus") or 0.0)
+                    + float(top_combo.get("combat_attr_bonus") or 0.0)
+                    + float(top_combo.get("skill_eval_bonus") or 0.0)
+                    + float(top_combo.get("snow_combat_bonus") or 0.0)
+                )
+            note_delta_h = {int(k): float(v) for k, v in (top_combo.get("note_delta_h_by_dim") or {}).items()}
+        else:
+            note_non_cap_rank = 0.0
+            note_delta_h = {}
+
+        joint_net_rank = _csd.calc_joint_net_rank(
+            equip_base_power, note_non_cap_rank, sd_ctx, note_delta_h
+        )
+        cap_summary = _csd.calc_equip_cap_overflow_summary(sd_ctx, note_delta_h=note_delta_h)
+        evaluated.append({
+            "key": cand_key,
+            "loadout": loadout,
+            "note_advice": note_adv,
+            "top_combo": top_combo,
+            "equip_base_power": round(equip_base_power, 1),
+            "note_non_cap_rank": round(note_non_cap_rank, 1),
+            "residual_overflow": float(cap_summary["total_residual_overflow"]),
+            "joint_net_rank": round(joint_net_rank, 1),
+            "cap_check": cap_summary,
+        })
+
+    evaluated.sort(key=lambda x: -x["joint_net_rank"])
+    best = evaluated[0] if evaluated else None
+    return {
+        "core_id": int(core_id),
+        "archetype": eff_arch,
+        "enhance_lv": eff_elv,
+        "best_candidate_key": best["key"] if best else "",
+        "best_loadout": best["loadout"] if best else (equip_res.get("owned_loadout") or []),
+        "best_joint_net_rank": best["joint_net_rank"] if best else 0.0,
+        "best_cap_check": best["cap_check"] if best else equip_res.get("cap_check", {}),
+        "candidates": [
+            {
+                "key": c["key"],
+                "equip_base_power": c["equip_base_power"],
+                "note_non_cap_rank": c["note_non_cap_rank"],
+                "residual_overflow": c["residual_overflow"],
+                "joint_net_rank": c["joint_net_rank"],
+                "cap_check": c["cap_check"],
+            }
+            for c in evaluated
+        ],
+        "equipments": equip_res,
+        "notes": best["note_advice"] if best else None,
     }
 
 
@@ -6223,8 +6602,10 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         src_short, _ = get_borrow_source_tag(nb, ba_allowed if ba_allowed else None)
         if src_short == "协":
             badge_prefix = "协借"
-        elif src_short == "友" and ba_status in ("friend_only", "manual_friend"):
+        elif src_short == "友":
             badge_prefix = "友借"
+        elif src_short == "友·协":
+            badge_prefix = "友协借"
         else:
             badge_prefix = "借"
 

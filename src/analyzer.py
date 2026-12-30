@@ -1422,9 +1422,14 @@ def build_single_run_archive(
     if is_blizz:
         b_lvs = final_st.get("building_levels") or {}
         m_lvs = final_st.get("building_levels_by_mat") or {}
+        try:
+            from src.ev.primitives import get_effective_season_enhance_total_lv as _get_enhance_lv
+        except ImportError:
+            from ev.primitives import get_effective_season_enhance_total_lv as _get_enhance_lv
         summary.update({
             "final_temperature": final_st.get("temperature"),
             "final_temperature_tier": str(final_st.get("temperature_tier", "") or ""),
+            "season_enhance_total_lv": _get_enhance_lv(final_st),
             "building_levels": {str(k): int(v) for k, v in sorted(b_lvs.items(), key=lambda x: int(x[0]))},
             "building_levels_by_mat": {str(k): int(v) for k, v in sorted(m_lvs.items(), key=lambda x: int(x[0]))},
             "building_total_level": int(final_st.get("building_total_level", 0) or 0),

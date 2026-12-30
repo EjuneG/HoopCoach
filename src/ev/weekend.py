@@ -411,6 +411,7 @@ def format_weekend_summary_and_badges(
         "alt_diff_ev": alt_diff_ev,
         "act_ev_map": act_ev_map,
         "recommended_shop_buys": recommended_shop_buys,
+        "gamble_work_option": dp_res.get("gamble_work_option"),
     }
     if is_blizzard_chapter(state):
         # 契约 #14：act_ev_map 保留规范键并镜像写入雪原原生键 (9..12, 102..106/17)，同时附带 blizzard_best_act 与 blizzard_shop_meta

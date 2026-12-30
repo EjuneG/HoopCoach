@@ -183,19 +183,27 @@ class TestBlizzardNotePriorityIteration(unittest.TestCase):
         pool = {"min_kept_rank": 5, "own_notes": own_notes, "borrowed_notes": {}}
 
         for mode in ("score", "combat"):
-            adv = na.recommend_notes_for_character(
+            # 默认（未观测 / <230 档，踏雪 Lv.3）：保底 1 本非同名红雪原，释放第 2 槽位走黄金混搭
+            adv_low = na.recommend_notes_for_character(
                 1002, self.chars, self.rules, self.rel_scores, pool, plan_mode=mode
             )
-            combos = adv["pure_own_combos"]
-            self.assertGreaterEqual(len(combos), 3)
-            # Top 组合必须为非同名双红雪原 (snow_exp_count == 2)
-            self.assertEqual(combos[0]["snow_exp_count"], 2, f"mode={mode} top1 应为双红雪原")
-            top_ids = {combos[0]["note1"]["note_id"], combos[0]["note2"]["note_id"]}
-            self.assertEqual(top_ids, {"snow_r3", "snow_r2"}, f"mode={mode} 非同名红3★+红2★ 应排第一")
+            combos_low = adv_low["pure_own_combos"]
+            self.assertGreaterEqual(len(combos_low), 3)
+            self.assertGreaterEqual(combos_low[0]["snow_exp_count"], 1, f"mode={mode} 低强化 top1 至少保底 1 本红雪原")
+            self.assertNotIn("snow_self_r3", {combos_low[0]["note1"]["note_id"], combos_low[0]["note2"]["note_id"]})
             if mode == "combat":
-                self.assertGreater(combos[0]["snow_combat_bonus"], 0.0)
+                self.assertGreater(combos_low[0]["snow_combat_bonus"], 0.0)
             else:
-                self.assertEqual(combos[0]["snow_combat_bonus"], 0.0)
+                self.assertEqual(combos_low[0]["snow_combat_bonus"], 0.0)
+
+            # 高强化（>=410 档，解锁踏雪 Lv.5）：自动进阶保底 2 本非同名红雪原
+            adv_hi = na.recommend_notes_for_character(
+                1002, self.chars, self.rules, self.rel_scores, pool, plan_mode=mode, enhance_lv=410
+            )
+            combos_hi = adv_hi["pure_own_combos"]
+            self.assertEqual(combos_hi[0]["snow_exp_count"], 2, f"mode={mode} 高强化 top1 应进阶为双红雪原")
+            top_ids = {combos_hi[0]["note1"]["note_id"], combos_hi[0]["note2"]["note_id"]}
+            self.assertEqual(top_ids, {"snow_r3", "snow_r2"}, f"mode={mode} 非同名红3★+红2★ 应排第一")
 
         # 仅保留 1 本 5 阶金/4 阶紫雪原（无技能）+ 2 本 7 阶彩 3★ 老超能力：金及以下绝不能反超老彩超能力
         pool_gold_only = {
@@ -333,11 +341,18 @@ class TestBlizzardNotePriorityIteration(unittest.TestCase):
             },
         }
         for mode in ("score", "combat"):
-            adv = na.recommend_notes_for_character(
+            # 默认（<230 档）：保底 1 雪原 + 允许另一槽混搭高契合 7 阶彩 3★
+            adv_low = na.recommend_notes_for_character(
                 1002, self.chars, self.rules, self.rel_scores, borrow_pool, plan_mode=mode
             )
-            top_b = adv["borrow_combos"][0]
-            self.assertEqual(top_b["snow_exp_count"], 2, f"mode={mode} 借用推荐应优先自备雪原+好友雪原")
+            top_b_low = adv_low["borrow_combos"][0]
+            self.assertGreaterEqual(top_b_low["snow_exp_count"], 1, f"mode={mode} 借用推荐应至少保底 1 雪原")
+            # 高强化（>=410 档，解锁踏雪 Lv.5）：自备红雪原 + 好友红雪原保底 2 雪稳居首位
+            adv_hi = na.recommend_notes_for_character(
+                1002, self.chars, self.rules, self.rel_scores, borrow_pool, plan_mode=mode, enhance_lv=410
+            )
+            top_b = adv_hi["borrow_combos"][0]
+            self.assertEqual(top_b["snow_exp_count"], 2, f"mode={mode} 高强化借用推荐应优先自备雪原+好友雪原")
             self.assertEqual({top_b["note1"]["note_id"], top_b["note2"]["note_id"]}, {"999000111", "999000222"})
 
         # 3. 真实 S2 日志含 chapter_cfg_id = 6, 前置字段的 note_data 必须成功被 sync_note_and_actor_pool 入池并归名『雪原的历练』

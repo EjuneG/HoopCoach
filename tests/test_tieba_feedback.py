@@ -81,15 +81,25 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
 
         self.assertEqual(rec_22["pvp_22_pattern"]["archetype"], "pvp_22")
         self.assertEqual(rec_31["pvp_31_pattern"]["archetype"], "pvp_31")
+        # 雪原中性分布胶囊：彻底去掉「半集中 / 偏水桶 / 极攻 / 专精」旧赛季价值评价词
+        for pat_key in ("owned_pattern", "bis_pattern", "pvp_22_pattern", "pvp_31_pattern"):
+            pat = rec_score[pat_key]
+            tag = pat["tag"]
+            if pat_key != "owned_pattern" or pat.get("counts"):
+                self.assertTrue(tag.startswith("分布："), msg=f"{pat_key} unexpected tag: {tag}")
+            for legacy_word in ("半集中", "偏水桶", "极攻", "专精"):
+                self.assertNotIn(legacy_word, tag)
 
         report = eq_adv.format_terminal_report(1002)
-        self.assertIn("PVP 实战偏科集中配装参考", report)
-        self.assertIn("2+2 双核专精", report)
-        self.assertIn("3+1 极攻暴击", report)
+        self.assertIn("训练流高配偏科集中参考", report)
+        self.assertIn("2+2 双核", report)
+        self.assertIn("3+1 单核", report)
+        self.assertNotIn("偏水桶", report)
         self.assertNotIn("<span", report)
 
         hud_markup, icons = eq_adv.format_equip_advice_hud_markup(1002)
-        self.assertIn("阵型：", hud_markup)
+        self.assertIn("分布：", hud_markup)
+        self.assertNotIn("半集中", hud_markup)
         self.assertTrue(len(icons) >= 4)
 
     def _make_weekend_state(self, main_id: int, teammates: list[int], gold: int = 160, gashapons=None, store_items=None):
@@ -395,13 +405,34 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
                 self.assertIn(35002, ids_f)
                 self.assertEqual(rec_f["owned_pvp_note"], "")
 
-                # 3. 龙宫寺(1002 推荐投射/意识)：自有4张主练SSR可真凑出投射×2+意识×2
-                rec_l = eq_adv.recommend_equipments_for_character(1002, mode="pvp_22", focus_stat=None)
-                self.assertEqual(rec_l["owned_pattern"]["archetype"], "pvp_22")
-                self.assertEqual(rec_l["owned_pattern"]["counts"].get("投射"), 2)
-                self.assertEqual(rec_l["owned_pattern"]["counts"].get("意识"), 2)
-                self.assertNotIn(26001, [int(x["equip"]["id"]) for x in rec_l["owned_loadout"]])
-                self.assertIn("2+2", rec_l["owned_pvp_note"])
+                # 3a. 龙宫寺(1002 推荐投射/意识)护栏：默认池里起跳之星(4破上限卡)高分领先3破录像带，
+                #     即使显式 training + pvp_22 也绝不为凑 2+2 踢掉 4破上限卡换低分录像带
+                rec_l_guard = eq_adv.recommend_equipments_for_character(1002, mode="pvp_22", archetype="training", focus_stat=None)
+                self.assertIn(32003, [int(x["equip"]["id"]) for x in rec_l_guard["owned_loadout"]])
+                self.assertEqual(rec_l_guard["owned_pvp_note"], "")
+
+                # 3b. 高配双主练训练池（含投射一砖入魂+高级跳绳、意识千金一掷+经典录像带，不与4破弹跳上限卡冲突）：
+                #     训练流合法凑出投射×2+意识×2 并输出集中参考；商店流不输出训练流集中横幅；
+                #     pvp_31 严守第一主练(投射)绝不歪凑意识×3
+                owned_cards_high = {k: v for k, v in owned_cards.items() if k != "32003"}
+                owned_cards_high["31003"] = {"cfg_id": 31003, "level": 50, "break_level": 4, "awake_level": 1}  # 投射 SSR 一砖入魂
+                owned_cards_high["36001"] = {"cfg_id": 36001, "level": 50, "break_level": 4, "awake_level": 1}  # 意识 SSR 千金一掷
+                with open(pool_path, "w", encoding="utf-8") as f:
+                    json.dump({"owned_cards": owned_cards_high}, f)
+                os.utime(pool_path, (3000.0, 3000.0))
+
+                rec_l_store = eq_adv.recommend_equipments_for_character(1002, mode="pvp_22", archetype="store", focus_stat=None)
+                self.assertEqual(rec_l_store["owned_pvp_note"], "")
+
+                rec_l_train = eq_adv.recommend_equipments_for_character(1002, mode="pvp_22", archetype="training", focus_stat=None)
+                self.assertEqual(rec_l_train["owned_pattern"]["archetype"], "pvp_22")
+                self.assertEqual(rec_l_train["owned_pattern"]["counts"].get("投射"), 2)
+                self.assertEqual(rec_l_train["owned_pattern"]["counts"].get("意识"), 2)
+                self.assertNotIn(26001, [int(x["equip"]["id"]) for x in rec_l_train["owned_loadout"]])
+                self.assertIn("训练流集中参考", rec_l_train["owned_pvp_note"])
+
+                rec_l_31 = eq_adv.recommend_equipments_for_character(1002, mode="pvp_31", archetype="training", focus_stat=None)
+                self.assertLess(rec_l_31["owned_pattern"]["counts"].get("意识", 0), 3)
 
     def test_skill_advisor_note_pool_mtime_and_display_resolution(self):
         """验证 skill_advisor note_pool mtime 自动刷新与 display 检测优先级（不再硬编码回退 :1）。"""

@@ -905,20 +905,6 @@ function bindEvents() {
     state.plannerFocus = e.target.value;
     loadPlanner();
   });
-  const pvpSeg = $("planner-pvp-seg");
-  if (pvpSeg) {
-    pvpSeg.querySelectorAll(".seg-btn").forEach((b) => {
-      b.addEventListener("click", () => {
-        if (b.classList.contains("active")) return;
-        pvpSeg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
-        b.classList.add("active");
-        syncSlidingPill(pvpSeg);
-        state.plannerPvpMode = b.dataset.pmode === "pvp_31" ? "pvp_31" : "pvp_22";
-        state.plannerMode = state.plannerPvpMode;
-        loadPlanner();
-      });
-    });
-  }
   const targetPosSel = $("planner-target-pos-select");
   if (targetPosSel) {
     targetPosSel.addEventListener("change", (e) => {
@@ -946,7 +932,7 @@ function bindEvents() {
       b.classList.add("active");
       syncSlidingPill(seg);
       state.plannerEquipTab = b.dataset.etab;
-      renderPlannerEquips();
+      loadPlanner();
     });
   });
 

@@ -43,6 +43,7 @@ if SRC_DIR not in sys.path:
 
 import analyzer
 import battle_analyzer
+import cap_supply_demand
 import cloud_sync
 import crowd_dict
 import daily_tracker
@@ -53,6 +54,7 @@ import platform_compat
 import profile_store
 import skill_advisor
 import storage_io
+from ev.run_pace import build_account_pace_prior_table
 from log_mirror import LiveLogMirror
 
 # 纯只读模式与冻结自动化模块彻底解耦（保留只读占位属性以兼容公开仓自检断言）
@@ -598,6 +600,8 @@ class DashboardEngine:
         self._runs_by_id: dict[str, dict] = {}
         self._runs_mtime: float = -1.0
         self._runs_fp: Optional[tuple[str, int, int]] = None
+        self._planner_sd_fp: Optional[tuple[str, int, int]] = None
+        self._planner_sd_cache: tuple[list[dict], dict, Optional[int]] = ([], {}, None)
         self._archive_index: dict[str, str] = {}
         self._archive_file_sigs: dict[str, tuple[int, int, str]] = {}
         self._archive_dir_mtime: float = -1.0
@@ -894,6 +898,8 @@ class DashboardEngine:
             self._runs_fp = None
             self._runs_cache = []
             self._runs_by_id = {}
+            self._planner_sd_fp = None
+            self._planner_sd_cache = ([], {}, None)
             self._archive_dir_mtime = -1.0
             self._archive_index = {}
             self._archive_file_sigs.clear()
@@ -4004,6 +4010,23 @@ class DashboardEngine:
             "all_ssr_equips": all_ssr_equips,
         }
 
+    def _get_planner_supply_demand_cache(self) -> tuple[list[dict], dict, Optional[int]]:
+        """按当前 profile 的 detailed_runs.json 文件指纹缓存 (raw_runs, pace_prior_tbl, enhance_lv)。"""
+        runs_file = _get_detailed_runs_file()
+        fp = _file_fingerprint(runs_file)
+        with self._lock:
+            if fp == self._planner_sd_fp:
+                return self._planner_sd_cache
+        raw_loaded = _safe_read_json(runs_file, [])
+        raw_runs = [r for r in raw_loaded if isinstance(r, dict)] if isinstance(raw_loaded, list) else []
+        pace_tbl = build_account_pace_prior_table(raw_runs)
+        enh_lv = cap_supply_demand.infer_account_enhance_lv(runs=raw_runs)
+        res = (raw_runs, pace_tbl, enh_lv)
+        with self._lock:
+            self._planner_sd_fp = fp
+            self._planner_sd_cache = res
+        return res
+
     def get_planner(
         self,
         char_id: int,
@@ -4013,6 +4036,7 @@ class DashboardEngine:
         target_pos: str = "",
         equip_mode: str = "",
         borrow_scope: str = "auto",
+        equip_tab: str = "owned",
     ) -> dict:
         if char_id not in self.chars:
             raise ValueError(f"未知角色 ID: {char_id}")
@@ -4026,6 +4050,7 @@ class DashboardEngine:
         raw_pm = str(plan_mode or "").strip().lower()
         raw_mode = str(mode or "").strip().lower()
         raw_eq_mode = str(equip_mode or "").strip().lower()
+        eff_equip_tab = "bis" if str(equip_tab or "").strip().lower() == "bis" else "owned"
 
         if raw_pm in ("score", "combat"):
             eff_plan_mode = raw_pm
@@ -4041,12 +4066,9 @@ class DashboardEngine:
         elif raw_mode in ("score", "pvp_22", "pvp_31"):
             eff_equip_mode = raw_mode
         else:
-            eff_equip_mode = "pvp_22" if eff_plan_mode == "combat" else "score"
-
-        if eff_plan_mode == "score" and raw_eq_mode not in ("pvp_22", "pvp_31") and raw_mode not in ("pvp_22", "pvp_31"):
+            # 雪原（ch6）不再在 combat 模式下默认强切 pvp_22 凑形（防踢掉金技/上限主力卡），
+            # 统一默认按金技适配 + 突破/觉醒 + 供需上限红利 + 偏科综合选优；仅显式传参时启用拼形兼容模式
             eff_equip_mode = "score"
-        elif eff_plan_mode == "combat" and eff_equip_mode == "score" and raw_eq_mode != "score":
-            eff_equip_mode = "pvp_22"
 
         eff_target_pos = note_advisor.normalize_pos_code(target_pos) if eff_plan_mode == "combat" else ""
         eff_borrow_scope = str(borrow_scope or "auto").strip().lower()
@@ -4060,7 +4082,44 @@ class DashboardEngine:
             else None
         )
 
-        # 1. 真实笔记配对建议（100% 复用 note_advisor 真值引擎，按当日好友/协会剩余额度自动筛选）
+        # 0. 读取账号级供需先验缓存（流速 + 雪原强化等级 + 无感推断流派）
+        raw_runs, pace_prior_tbl, enhance_lv = self._get_planner_supply_demand_cache()
+        inferred_arch = cap_supply_demand.infer_char_archetype(cobj, runs=raw_runs, hud_cfg=cur_hud_cfg)
+
+        # 1. 先算器材配装（透传真实笔记池做高压撞顶校验与 4破/冒头上限卡加权）
+        focus_id: Any = None
+        if focus_stat:
+            for sid, sname in STAT_NAMES.items():
+                if focus_stat in (str(sid), sname):
+                    focus_id = sid
+                    break
+        eq_adv = equipment_advisor.recommend_equipments_for_character(
+            char_id,
+            mode=eff_equip_mode,
+            focus_stat=focus_id,
+            note_pool=note_pool,
+            pace_prior_tbl=pace_prior_tbl,
+            archetype=inferred_arch,
+            enhance_lv=enhance_lv,
+            runs=raw_runs,
+            hud_cfg=cur_hud_cfg,
+        )
+
+        # 选取当前视图生效的 5 张器材卡透传给笔记引擎（切偏科 / PVP 3+1 / 实盘与顶配均实时联动重排笔记）
+        owned_ld = eq_adv.get("owned_loadout") or []
+        if eff_equip_tab == "bis" or (len(owned_ld) <= 1 and (eq_adv.get("bis_loadout") or [])):
+            if eff_equip_mode == "pvp_22":
+                active_equip_cards = eq_adv.get("pvp_22_loadout") or eq_adv.get("bis_loadout") or []
+            elif eff_equip_mode == "pvp_31":
+                active_equip_cards = eq_adv.get("pvp_31_loadout") or eq_adv.get("bis_loadout") or []
+            else:
+                active_equip_cards = eq_adv.get("bis_loadout") or []
+            active_cap_check = eq_adv.get("bis_cap_check") or eq_adv.get("cap_check") or {}
+        else:
+            active_equip_cards = owned_ld
+            active_cap_check = eq_adv.get("cap_check") or {}
+
+        # 2. 再算笔记配对（将实盘/顶配器材卡 + 偏科 + 自动流派 + 账号流速 + 强化等级闭环透传）
         note_adv = note_advisor.recommend_notes_for_character(
             char_id,
             self.chars,
@@ -4071,6 +4130,11 @@ class DashboardEngine:
             target_pos=eff_target_pos,
             borrow_quota=borrow_quota,
             borrow_scope=eff_borrow_scope,
+            archetype=inferred_arch,
+            equip_cards=active_equip_cards,
+            focus_stat=focus_id,
+            pace_prior_tbl=pace_prior_tbl,
+            enhance_lv=enhance_lv,
         )
         ba_info = note_adv.get("borrow_availability") or {}
         ba_allowed = list(ba_info.get("allowed_sources") or [])
@@ -4112,6 +4176,11 @@ class DashboardEngine:
                 "avg_note_score": round(float(c["avg_note_score"]), 1),
                 "matched_cap_gain": int(c.get("matched_cap_gain") or 0),
                 "total_cap_gain": int(c.get("total_cap_gain") or 0),
+                "cap_saved_rank": round(float(c.get("cap_saved_rank") or 0.0), 1),
+                "residual_overflow": round(float(c.get("residual_overflow") or 0.0), 1),
+                "dim_saved_detail": list(c.get("dim_saved_detail") or []),
+                "snow_policy_label": str(c.get("snow_policy_label") or ""),
+                "snow_floor": int(c.get("snow_floor") or 0),
                 "sp_star_1": c.get("sp_star_1"),
                 "sp_star_2": c.get("sp_star_2"),
                 "sp_known_1": bool(c.get("sp_known_1")),
@@ -4196,17 +4265,6 @@ class DashboardEngine:
                 },
             }
 
-        # 2. 真实器材配装建议（100% 复用 equipment_advisor 真值引擎）
-        focus_id: Any = None
-        if focus_stat:
-            for sid, sname in STAT_NAMES.items():
-                if focus_stat in (str(sid), sname):
-                    focus_id = sid
-                    break
-        eq_adv = equipment_advisor.recommend_equipments_for_character(
-            char_id, mode=eff_equip_mode, focus_stat=focus_id
-        )
-
         def _fmt_loadout(items: list[dict]) -> list[dict]:
             out = []
             for it in items or []:
@@ -4233,6 +4291,7 @@ class DashboardEngine:
                     "skill_reason": se.get("warn", "") or se.get("badge", ""),
                     "train_match": it.get("train_match", ""),
                     "total_score": round(float(it.get("total_score") or 0), 1),
+                    "cap_saved_rank": round(float(it.get("cap_saved_rank") or 0.0), 1),
                     "is_borrow": bool(it.get("is_borrow", False)),
                     "borrow_lender": str(it.get("borrow_lender") or ""),
                     "borrow_friends": list(it.get("borrow_friends") or []),
@@ -4254,6 +4313,22 @@ class DashboardEngine:
             if isinstance(rc_char, dict) and rc_char:
                 offense_profile["replay_stats"] = rc_char
 
+        sd_meta = note_adv.get("supply_demand_meta") or {}
+        _arch_labels = {"store": "商店流", "training": "训练流", "gacha": "扭蛋流", "minigame": "小游戏流"}
+        planner_meta = {
+            "archetype": sd_meta.get("archetype", inferred_arch),
+            "archetype_label": _arch_labels.get(sd_meta.get("archetype", inferred_arch), "商店流"),
+            "raw_total": sd_meta.get("raw_total", 0.0),
+            "pace_source": sd_meta.get("pace_source", "theory_only"),
+            "enhance_lv": sd_meta.get("enhance_lv"),
+            "snow_policy_tier": sd_meta.get("snow_policy_tier", ""),
+            "snow_policy_label": sd_meta.get("snow_policy_label", ""),
+            "snow_floor": int(sd_meta.get("snow_floor") or 0),
+            "equip_tab": eff_equip_tab,
+            "focus_stat_name": sd_meta.get("focus_stat_name", ""),
+            "overflow_dims": list(sd_meta.get("overflow_dims") or []),
+        }
+
         return {
             "character": {
                 "id": char_id,
@@ -4266,6 +4341,7 @@ class DashboardEngine:
                 "recommend_train": list(cobj.get("recommend_train") or []),
                 "rec_stats_str": note_adv.get("rec_stats_str", ""),
             },
+            "planner_meta": planner_meta,
             "offense_profile": offense_profile,
             "skill_mode": cur_skill_mode,
             "plan_mode": note_adv.get("plan_mode", eff_plan_mode),
@@ -4297,6 +4373,9 @@ class DashboardEngine:
                 "pvp_31_pattern": eq_adv.get("pvp_31_pattern") or {},
                 "pvp_31_loadout": _fmt_loadout(eq_adv.get("pvp_31_loadout") or []),
                 "owned_pvp_note": eq_adv.get("owned_pvp_note", ""),
+                "cap_check": eq_adv.get("cap_check") or {},
+                "bis_cap_check": eq_adv.get("bis_cap_check") or {},
+                "cap_warning_short": str(active_cap_check.get("cap_warning_short") or ""),
                 "wish_headline": eq_adv.get("wish_headline", ""),
             },
         }
@@ -6116,6 +6195,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     target_pos = (qs.get("target_pos") or [""])[0]
                     equip_mode = (qs.get("equip_mode") or [""])[0]
                     borrow_scope = (qs.get("borrow_scope") or ["auto"])[0]
+                    equip_tab = (qs.get("equip_tab") or ["owned"])[0]
                     self._send_json(
                         engine.get_planner(
                             int(cid_str),
@@ -6125,6 +6205,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                             target_pos=target_pos,
                             equip_mode=equip_mode,
                             borrow_scope=borrow_scope,
+                            equip_tab=equip_tab,
                         )
                     )
                     return

@@ -3693,7 +3693,11 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
                 "tail": True,
             })
         else:
-            act_lbl = _WEEKEND_ACT_MAIN_LABELS.get(best_act[0], "周末外出")
+            gwo_main = wk.get("gamble_work_option")
+            if gwo_main and best_act in ((8, 20), (10, 105)):
+                act_lbl = "先清槽赌·打工" if gwo_main.get("clear_arashi_slots_first") else "先赌饮料·打工"
+            else:
+                act_lbl = _WEEKEND_ACT_MAIN_LABELS.get(best_act[0], "周末外出")
             specs.append({
                 "left": left_main_ev,
                 "right": f"外出·{act_lbl}{sat_cur_sfx}",
@@ -3728,7 +3732,12 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
     w_opts = [(k, act_ev_map[k]) for k in w_keys if k in act_ev_map]
     if w_opts:
         bk, bv = max(w_opts, key=lambda x: x[1]["total_ev"])
-        bldg_cands.append(("restaurant_work", "重度打工" if bk[1] in (20, 105) else "轻度打工", _wk_display_ev(wk, bv["total_ev"], bv.get("net_total_ev")), bv.get("sat_ev")))
+        gwo_map = bv.get("gamble_work_option")
+        if gwo_map and bk[1] in (20, 105):
+            w_map_lbl = "先清槽赌·中重/未中轻" if gwo_map.get("clear_arashi_slots_first") else "先赌饮料·中重/未中轻"
+        else:
+            w_map_lbl = "重度打工" if bk[1] in (20, 105) else "轻度打工"
+        bldg_cands.append(("restaurant_work", w_map_lbl, _wk_display_ev(wk, bv["total_ev"], bv.get("net_total_ev")), bv.get("sat_ev")))
     m_order = (((11, 106), "林中小屋"), ((3, 6), "街机小游戏")) if is_blz_map else (((3, 6), "街机小游戏"), ((11, 106), "林中小屋"))
     for m_key, m_lbl in m_order:
         if m_key in act_ev_map:
@@ -4198,6 +4207,7 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
 
     rs_a = anc.get("restaurant_screen", {})
     rs_cands = []
+    heavy_gwo = None
     for k_l in ((8, 19), (10, 104)):
         if k_l in act_ev_map:
             vl = act_ev_map[k_l]
@@ -4206,7 +4216,13 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
     for k_h in ((8, 20), (10, 105)):
         if k_h in act_ev_map:
             vh = act_ev_map[k_h]
-            rs_cands.append(("heavy", "重度打工", _wk_display_ev(wk, vh["total_ev"], vh.get("net_total_ev")), vh.get("sat_ev")))
+            heavy_gwo = vh.get("gamble_work_option")
+            h_lbl = (
+                ("先清槽赌·赌中选重" if heavy_gwo.get("clear_arashi_slots_first") else "先去商店赌·赌中选重")
+                if heavy_gwo
+                else "重度打工"
+            )
+            rs_cands.append(("heavy", h_lbl, _wk_display_ev(wk, vh["total_ev"], vh.get("net_total_ev")), vh.get("sat_ev")))
             break
     rs_cands.sort(key=lambda x: x[2], reverse=True)
     for r_i, (rk_k, rk_lbl, rk_ev, rk_sat_ev) in enumerate(rs_cands[:2]):
@@ -4215,7 +4231,27 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
             continue
         rk_bot_ry = float(rc.get("bottom_edge_ry", float(rc.get("ry", 0.450)) + 0.176))
         sat_sfx = f"(今{rk_sat_ev:+.0f})" if (is_two_day and rk_sat_ev is not None) else ""
-        if r_i == 0 and rest_is_best:
+        if rk_k == "heavy" and heavy_gwo:
+            specs.append({
+                "left": f"EV {rk_ev:.0f}",
+                "right": f"{rk_lbl}{sat_sfx}",
+                "rx": rc["rx"],
+                "ry": rk_bot_ry,
+                "anchor": "top_center",
+                "style": "warn",
+                "tail": False,
+            })
+        elif rk_k == "light" and heavy_gwo and show_sec:
+            specs.append({
+                "left": f"EV {rk_ev:.0f}",
+                "right": f"轻度打工·未中选轻{sat_sfx}",
+                "rx": rc["rx"],
+                "ry": rk_bot_ry,
+                "anchor": "top_center",
+                "style": "second",
+                "tail": False,
+            })
+        elif r_i == 0 and rest_is_best:
             specs.append({
                 "left": f"★ 两天{rk_ev:.0f}" if is_two_day else f"★ EV {rk_ev:.0f}",
                 "right": f"{rk_lbl}{sat_sfx}",
@@ -5081,7 +5117,17 @@ def _build_store_checklist_specs(
             style = "best"
         elif kind == "gamble_pot":
             left = f"{step_badge}赌{cnt_s}"
-            right = f"{nm} · {price}金" if price > 0 else nm
+            base_r = f"{nm} · {price}金" if price > 0 else nm
+            if it.get("gamble_work_option"):
+                max_gb = max(1, int(it.get("max_gamble_bottles", 1) or 1))
+                if it.get("after_arashi_drain"):
+                    right = f"{base_r}·中重/未中轻"
+                elif max_gb > 1:
+                    right = f"{base_r}·中停/补续≤{max_gb}"
+                else:
+                    right = f"{base_r}·中重/未中轻"
+            else:
+                right = base_r
             style = "warn"
         elif kind == "passive_pot":
             th = int(it.get("passive_thresh", 0) or 0)
@@ -5309,6 +5355,10 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                         "price": unit_p,
                         "arashiyama_restock_prio": arashi_flag,
                     }
+                    if b.get("gamble_work_option"):
+                        entry_p["gamble_work_option"] = True
+                        entry_p["after_arashi_drain"] = bool(b.get("after_arashi_drain"))
+                        entry_p["max_gamble_bottles"] = max(1, int(b.get("max_gamble_bottles", 1) or 1))
                     (gamble_b if is_gamb else safe_b).append(entry_p)
                     seq_items_w.append(entry_p)
                 elif cat == "gold_arb":

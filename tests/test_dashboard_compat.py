@@ -591,12 +591,15 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertEqual(adv_cross_sg["borrow_combos"][0]["note2"]["note_id"], "499")
         self.assertGreater(adv_cross_sg["borrow_combos"][0]["p_unlock"], 0.55)
 
-        # 6. DashboardEngine.get_planner 接口透传校验
+        # 6. DashboardEngine.get_planner 接口透传校验（默认 combat 走综合最优 score，显式 equip_mode 保持向后兼容）
         res_score = self.engine.get_planner(1002, plan_mode="score")
+        res_combat_default = self.engine.get_planner(1002, plan_mode="combat")
         res_combat = self.engine.get_planner(1002, plan_mode="combat", equip_mode="pvp_22")
         res_cross = self.engine.get_planner(1002, plan_mode="combat", target_pos="SG", equip_mode="pvp_31")
         self.assertEqual(res_score["plan_mode"], "score")
         self.assertEqual(res_score["equipments"]["mode"], "score")
+        self.assertEqual(res_combat_default["plan_mode"], "combat")
+        self.assertEqual(res_combat_default["equipments"]["mode"], "score")
         self.assertEqual(res_combat["plan_mode"], "combat")
         self.assertEqual(res_combat["equipments"]["mode"], "pvp_22")
         self.assertFalse(res_combat["is_cross_pos"])
