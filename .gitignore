@@ -19,6 +19,9 @@ _update_backup/
 data/runs/
 data/battles/
 data/plans/
+data/cache/
+data/profiles/
+data/event_choices.local.json
 data/note_pool.json
 data/note_visual_cache.json
 data/live_scan_hud_state.json

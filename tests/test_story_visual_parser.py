@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -521,6 +523,159 @@ class TestControllerAndCrossPlatformLearner(unittest.TestCase):
         res_mm = svp.parse_story_choice_frame(img, ocr_engine=stub_mismatch, ev_id="999999")
         self.assertFalse(res_mm["ok"])
         self.assertIn("ocr_ps_mismatch", res_mm["reason"])
+
+
+class TestEventChoicesLocalOverlay(unittest.TestCase):
+    """静态基线只读 + 本地叠加层差分读写。"""
+
+    def setUp(self):
+        import live_coach
+
+        self.lc = live_coach
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+        self.base_path = os.path.join(self.td, "event_choices.json")
+        self.local_path = os.path.join(self.td, "event_choices.local.json")
+        self.base_db = {
+            "100": {
+                "name": "官方事件",
+                "branches": {
+                    "1": {
+                        "count": 3,
+                        "ps": 10,
+                        "coins": 0,
+                        "props": {},
+                        "max_props": {},
+                        "random_max_prop": 100,
+                        "label": "选项1",
+                    }
+                },
+            }
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(self.base_db, f, ensure_ascii=False, indent=2)
+        self._orig_events = self.lc.EVENTS_FILE
+        self._orig_local = self.lc.LOCAL_EVENTS_FILE
+        self._repo_base = os.path.join(ROOT_DIR, "data", "event_choices.json")
+        self._repo_local = os.path.join(ROOT_DIR, "data", "event_choices.local.json")
+        with open(self._repo_base, "rb") as f:
+            self._repo_base_bytes = f.read()
+        self._repo_local_existed = os.path.exists(self._repo_local)
+        self.lc.EVENTS_FILE = self.base_path
+
+    def tearDown(self):
+        self.lc.EVENTS_FILE = self._orig_events
+        self.lc.LOCAL_EVENTS_FILE = self._orig_local
+        self._td.cleanup()
+        with open(self._repo_base, "rb") as f:
+            self.assertEqual(f.read(), self._repo_base_bytes, "测试不得改写仓库 data/event_choices.json")
+        if not self._repo_local_existed:
+            self.assertFalse(
+                os.path.exists(self._repo_local),
+                "测试不得在仓库生成 data/event_choices.local.json",
+            )
+
+    def test_save_writes_local_overlay_and_keeps_baseline_readonly(self):
+        learned = self.lc.load_event_db()
+        learned["100"]["branches"]["1"]["count"] = 4
+        learned["100"]["branches"]["1"]["ps"] = 12
+        learned["100"]["branches"]["2"] = {
+            "count": 1,
+            "ps": 0,
+            "coins": 30,
+            "props": {},
+            "max_props": {},
+            "label": "选项2",
+        }
+        learned["99999"] = {
+            "name": "本地新学事件",
+            "branches": {
+                "1": {
+                    "count": 1,
+                    "ps": -20,
+                    "coins": 0,
+                    "props": {},
+                    "max_props": {},
+                    "label": "选项1",
+                }
+            },
+        }
+        self.lc.save_event_db(learned)
+
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            saved_base = json.load(f)
+        self.assertEqual(saved_base, self.base_db)
+
+        self.assertTrue(os.path.isfile(self.local_path))
+        with open(self.local_path, "r", encoding="utf-8") as f:
+            overlay = json.load(f)
+        self.assertEqual(
+            overlay,
+            {
+                "100": {
+                    "branches": {
+                        "1": learned["100"]["branches"]["1"],
+                        "2": learned["100"]["branches"]["2"],
+                    }
+                },
+                "99999": learned["99999"],
+            },
+        )
+        self.assertNotIn("name", overlay["100"])
+        self.assertEqual(overlay["100"]["branches"]["1"]["random_max_prop"], 100)
+
+        reloaded = self.lc.load_event_db()
+        self.assertEqual(reloaded["100"]["name"], "官方事件")
+        self.assertEqual(reloaded["100"]["branches"]["2"]["coins"], 30)
+        self.assertEqual(reloaded["99999"]["name"], "本地新学事件")
+
+    def test_merge_read_preserves_baseline_extension_fields(self):
+        overlay = {
+            "100": {
+                "branches": {
+                    "1": {
+                        "count": 9,
+                        "ps": 15,
+                        "coins": 0,
+                        "props": {},
+                        "max_props": {},
+                        "label": "选项1",
+                    }
+                }
+            }
+        }
+        with open(self.local_path, "w", encoding="utf-8") as f:
+            json.dump(overlay, f, ensure_ascii=False, indent=2)
+
+        merged = self.lc.load_event_db()
+        branch = merged["100"]["branches"]["1"]
+        self.assertEqual(branch["count"], 9)
+        self.assertEqual(branch["ps"], 15)
+        self.assertEqual(branch["random_max_prop"], 100)
+        self.assertEqual(merged["100"]["name"], "官方事件")
+
+    def test_no_diff_does_not_create_empty_local_file(self):
+        loaded = self.lc.load_event_db()
+        self.lc.save_event_db(loaded)
+        self.assertFalse(os.path.exists(self.local_path))
+
+    def test_corrupt_local_overlay_falls_back_to_baseline(self):
+        with open(self.local_path, "w", encoding="utf-8") as f:
+            f.write("{not-json")
+        loaded = self.lc.load_event_db()
+        self.assertEqual(loaded["100"]["name"], "官方事件")
+        self.assertEqual(loaded["100"]["branches"]["1"]["random_max_prop"], 100)
+        with open(self.local_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{not-json")
+
+    def test_monkeypatch_events_file_derives_sibling_local_json(self):
+        derived = self.lc.get_effective_local_events_file()
+        self.assertEqual(os.path.normcase(derived), os.path.normcase(self.local_path))
+        learned = self.lc.load_event_db()
+        learned["100"]["branches"]["1"]["count"] = 8
+        self.lc.save_event_db(learned)
+        self.assertTrue(os.path.isfile(self.local_path))
+        self.assertFalse(os.path.exists(os.path.join(ROOT_DIR, "data", "event_choices.local.json")))
 
 
 if __name__ == "__main__":

@@ -44,6 +44,7 @@ HUD_CONFIG_FILE = os.path.join(CONFIG_DIR, "hud_config.json")
 HUD_CONFIG_EXAMPLE_FILE = os.path.join(CONFIG_DIR, "hud_config.example.json")
 HUD_CONFIG_SCHEMA_VERSION = 1
 EVENTS_FILE = os.path.join(BASE_DIR, "data", "event_choices.json")
+LOCAL_EVENTS_FILE = os.path.join(BASE_DIR, "data", "event_choices.local.json")
 CHAR_DB_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 HUD_PID_FILE = os.path.join(tempfile.gettempdir(), "lqsn_hud.pid")
 HUD_FALLBACK_LOG = os.path.join(tempfile.gettempdir(), "lqsn_hud.log")
@@ -54,6 +55,7 @@ _DEFAULT_HUD_CONFIG_FILE = HUD_CONFIG_FILE
 _DEFAULT_CONFIG_DIR = CONFIG_DIR
 _DEFAULT_LOG_DIR = LOG_DIR
 _DEFAULT_EVENTS_FILE = EVENTS_FILE
+_DEFAULT_LOCAL_EVENTS_FILE = LOCAL_EVENTS_FILE
 _DEFAULT_STRATEGY_DIR = STRATEGY_DIR
 _DEFAULT_CUSTOM_STRATEGY_DIR = CUSTOM_STRATEGY_DIR
 
@@ -83,6 +85,27 @@ def get_effective_events_file() -> str:
         if val != _DEFAULT_EVENTS_FILE:
             return val
     return EVENTS_FILE
+
+
+def _derive_sibling_local_events_file(events_file: str) -> str:
+    stem, ext = os.path.splitext(events_file)
+    if ext:
+        return f"{stem}.local{ext}"
+    return f"{events_file}.local.json"
+
+
+def get_effective_local_events_file() -> str:
+    bridge = _FACADE_BRIDGE
+    if bridge is not None:
+        val = getattr(bridge, "LOCAL_EVENTS_FILE", _DEFAULT_LOCAL_EVENTS_FILE)
+        if val != _DEFAULT_LOCAL_EVENTS_FILE:
+            return val
+    if LOCAL_EVENTS_FILE != _DEFAULT_LOCAL_EVENTS_FILE:
+        return LOCAL_EVENTS_FILE
+    events_file = get_effective_events_file()
+    if events_file != _DEFAULT_EVENTS_FILE:
+        return _derive_sibling_local_events_file(events_file)
+    return LOCAL_EVENTS_FILE
 
 
 def get_effective_strategy_dir() -> str:
@@ -1482,23 +1505,104 @@ def load_strategy(name="training_flow"):
     return _load_builtin_strategy(raw_name)
 
 
-def load_event_db():
-    ev_file = get_effective_events_file()
-    if os.path.exists(ev_file):
-        try:
-            with open(ev_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as exc:
-            storage_io.log_throttled_error("live_coach.load_event_db", exc, context=ev_file)
-    return {}
+def _load_event_db_file(path: str, log_key: str) -> dict:
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        return {}
+    except Exception as exc:
+        storage_io.log_throttled_error(log_key, exc, context=path)
+        return {}
+
+
+def _merge_event_dbs(base_db: dict, local_db: dict) -> dict:
+    merged = copy.deepcopy(base_db if isinstance(base_db, dict) else {})
+    if not isinstance(local_db, dict):
+        return merged
+    for ev_id, local_entry in local_db.items():
+        if not isinstance(local_entry, dict):
+            continue
+        base_entry = merged.get(ev_id)
+        if ev_id not in merged or not isinstance(base_entry, dict):
+            merged[ev_id] = copy.deepcopy(local_entry)
+            continue
+        for key, value in local_entry.items():
+            if key == "branches":
+                continue
+            base_entry[key] = copy.deepcopy(value)
+        local_branches = local_entry.get("branches")
+        if not isinstance(local_branches, dict):
+            continue
+        base_branches = base_entry.get("branches")
+        if not isinstance(base_branches, dict):
+            base_branches = {}
+            base_entry["branches"] = base_branches
+        for br_id, local_br in local_branches.items():
+            base_br = base_branches.get(br_id)
+            if isinstance(base_br, dict) and isinstance(local_br, dict):
+                base_branches[br_id] = {**base_br, **copy.deepcopy(local_br)}
+            else:
+                base_branches[br_id] = copy.deepcopy(local_br)
+    return merged
+
+
+def _diff_event_db_against_base(event_db: dict, base_db: dict) -> dict:
+    overlay: dict = {}
+    if not isinstance(event_db, dict):
+        return overlay
+    if not isinstance(base_db, dict):
+        base_db = {}
+    for ev_id, entry in event_db.items():
+        if not isinstance(entry, dict):
+            continue
+        base_entry = base_db.get(ev_id)
+        if ev_id not in base_db or not isinstance(base_entry, dict):
+            overlay[ev_id] = copy.deepcopy(entry)
+            continue
+        if entry == base_entry:
+            continue
+        entry_diff: dict = {}
+        for key, value in entry.items():
+            if key == "branches":
+                continue
+            if key not in base_entry or value != base_entry[key]:
+                entry_diff[key] = copy.deepcopy(value)
+        branches = entry.get("branches")
+        if isinstance(branches, dict):
+            base_branches = base_entry.get("branches")
+            if not isinstance(base_branches, dict):
+                base_branches = {}
+            br_diff: dict = {}
+            for br_id, br_val in branches.items():
+                if br_id not in base_branches or br_val != base_branches[br_id]:
+                    br_diff[br_id] = copy.deepcopy(br_val)
+            if br_diff:
+                entry_diff["branches"] = br_diff
+        if entry_diff:
+            overlay[ev_id] = entry_diff
+    return overlay
+
+
+def load_event_db() -> dict:
+    base_db = _load_event_db_file(get_effective_events_file(), "live_coach.load_event_db")
+    local_db = _load_event_db_file(get_effective_local_events_file(), "live_coach.load_event_db")
+    return _merge_event_dbs(base_db, local_db)
 
 
 def save_event_db(event_db: dict):
-    ev_file = get_effective_events_file()
+    local_file = get_effective_local_events_file()
     try:
-        storage_io.atomic_write_json(ev_file, event_db, indent=2, ensure_ascii=False)
+        base_db = _load_event_db_file(get_effective_events_file(), "live_coach.load_event_db")
+        local_overlay = _diff_event_db_against_base(event_db if isinstance(event_db, dict) else {}, base_db)
+        if not local_overlay and not os.path.exists(local_file):
+            return
+        storage_io.atomic_write_json(local_file, local_overlay, indent=2, ensure_ascii=False)
     except Exception as exc:
-        storage_io.log_throttled_error("live_coach.save_event_db", exc, context=ev_file)
+        storage_io.log_throttled_error("live_coach.save_event_db", exc, context=local_file)
 
 
 _EQUIP_POOL_CACHE = {"path": "", "mtime": 0.0, "whistle_awake": 1}

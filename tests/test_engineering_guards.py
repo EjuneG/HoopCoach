@@ -412,6 +412,31 @@ class TestEngineeringGuards(unittest.TestCase):
         for rel in self.manifest["public_static_files"] + self.manifest["public_tests"]:
             self.assertTrue(os.path.isfile(os.path.join(ROOT_DIR, rel)), f"release_manifest 声明的文件缺失: {rel}")
 
+    def test_runtime_data_paths_are_protected_and_gitignored(self):
+        """防回归：运行时 cache/profiles/本地事件叠加层不得进入热更覆盖或 Git 工作区。"""
+        for required in (
+            "data/cache",
+            "data/profiles",
+            "data/event_choices.local.json",
+        ):
+            self.assertIn(required, updater.PROTECTED_REL_PATHS, f"updater 未保护 {required}")
+            self.assertIn(required, bootstrap.PROTECTED_REL_PATHS, f"bootstrap 未保护 {required}")
+            self.assertTrue(updater.is_protected_relpath(required), f"updater 未保护 {required}")
+            self.assertTrue(bootstrap.is_protected_relpath(required), f"bootstrap 未保护 {required}")
+            self.assertIn(required, self.manifest["protected_rel_paths"], f"manifest 未保护 {required}")
+            self.assertIn(required, self.manifest["private_forbidden_paths"], f"公开仓禁止名单缺少 {required}")
+
+        gitignore_path = os.path.join(ROOT_DIR, ".gitignore")
+        self.assertTrue(os.path.isfile(gitignore_path), "缺少 .gitignore")
+        with open(gitignore_path, "r", encoding="utf-8") as f:
+            gitignore_text = f.read()
+        for pattern in (
+            "data/cache/",
+            "data/profiles/",
+            "data/event_choices.local.json",
+        ):
+            self.assertIn(pattern, gitignore_text, f".gitignore 缺少 {pattern}")
+
     def test_no_forbidden_private_imports_in_public_src(self):
         public_src = self.public_src_files
         local_mods = {m for m in (_src_rel_to_mod(p) for p in public_src) if m}
