@@ -1028,6 +1028,7 @@ def calc_arashiyama_bundle_restock_bonus(
     cur_props: Optional[dict] = None,
     trammel_override: Optional[dict] = None,
     bond_step_cache: Optional[dict] = None,
+    step_cache: Optional[dict] = None,
 ) -> float:
     """
     评估购买一组商品 picked_entries 后，利用剩余金币 rem_budget 与全店剩余岚山补货槽，
@@ -1113,19 +1114,39 @@ def calc_arashiyama_bundle_restock_bonus(
         if p_i > bud:
             continue
         is_bond_i = (info["cat"] == "bond")
-        obs_pct = get_shelf_item_restock_effect_pct(iid, state)
+        if step_cache is not None:
+            pct_k = ("obs_pct", iid)
+            obs_pct = step_cache.get(pct_k)
+            if obs_pct is None:
+                obs_pct = get_shelf_item_restock_effect_pct(iid, state)
+                step_cache[pct_k] = obs_pct
+        else:
+            obs_pct = get_shelf_item_restock_effect_pct(iid, state)
         raw_u_ev = info["unit_ev"] / (1.0 + obs_pct / 100.0) if (not is_bond_i and obs_pct > 0) else info["unit_ev"]
         max_steps = rem_item if p_i == 0 else min(rem_item, bud // p_i)
         if max_steps <= 0:
             continue
         steps: list[tuple[float, int, float]] = []
-        step_probs = calc_arashiyama_item_restock_step_probs(
-            info["count"],
-            cur_r,
-            max_steps,
-            first_guaranteed=first_guar,
-            base_prob=base_p,
-        )
+        if step_cache is not None:
+            prob_k = ("step_probs", info["count"], cur_r, max_steps)
+            step_probs = step_cache.get(prob_k)
+            if step_probs is None:
+                step_probs = calc_arashiyama_item_restock_step_probs(
+                    info["count"],
+                    cur_r,
+                    max_steps,
+                    first_guaranteed=first_guar,
+                    base_prob=base_p,
+                )
+                step_cache[prob_k] = step_probs
+        else:
+            step_probs = calc_arashiyama_item_restock_step_probs(
+                info["count"],
+                cur_r,
+                max_steps,
+                first_guaranteed=first_guar,
+                base_prob=base_p,
+            )
         if is_bond_i:
             cache_k_b = None
             if bond_step_cache is not None and bond_post_dist is not None:
@@ -1148,18 +1169,37 @@ def calc_arashiyama_bundle_restock_bonus(
                 if cache_k_b is not None and bond_step_cache is not None:
                     bond_step_cache[cache_k_b] = step_evs
         else:
-            step_evs = _sim_arashiyama_restock_step_evs(
-                iid,
-                raw_u_ev,
-                cur_r,
-                max_steps,
-                info["count"],
-                prof,
-                state,
-                strategy=strategy,
-                cur_props=cur_props,
-                is_final=is_clearance,
-            )
+            if step_cache is not None:
+                props_sig_c = tuple(sorted(cur_props.items())) if cur_props else None
+                ev_k = ("stat_step_evs", iid, round(raw_u_ev, 6), cur_r, max_steps, info["count"], props_sig_c, is_clearance)
+                step_evs = step_cache.get(ev_k)
+                if step_evs is None:
+                    step_evs = _sim_arashiyama_restock_step_evs(
+                        iid,
+                        raw_u_ev,
+                        cur_r,
+                        max_steps,
+                        info["count"],
+                        prof,
+                        state,
+                        strategy=strategy,
+                        cur_props=cur_props,
+                        is_final=is_clearance,
+                    )
+                    step_cache[ev_k] = step_evs
+            else:
+                step_evs = _sim_arashiyama_restock_step_evs(
+                    iid,
+                    raw_u_ev,
+                    cur_r,
+                    max_steps,
+                    info["count"],
+                    prof,
+                    state,
+                    strategy=strategy,
+                    cur_props=cur_props,
+                    is_final=is_clearance,
+                )
         for s_idx, surv in enumerate(step_probs, start=1):
             s_ev = step_evs[s_idx - 1]
             if s_ev - eff_opp * float(p_i) <= 0.0:
@@ -1191,7 +1231,15 @@ def calc_arashiyama_bundle_restock_bonus(
                 sort_key = (0.0, avg_step_net / float(p_i), avg_step_net, avg_step_ev)
         else:
             sort_key = (0.0, avg_step_net, avg_step_ev, float(p_i))
-        tie_i = calc_shop_stat_tie_score(iid, state, cur_props=cur_props)
+        if step_cache is not None:
+            props_sig_t = tuple(sorted(cur_props.items())) if cur_props else None
+            tie_k = ("tie_score", iid, props_sig_t)
+            tie_i = step_cache.get(tie_k)
+            if tie_i is None:
+                tie_i = calc_shop_stat_tie_score(iid, state, cur_props=cur_props)
+                step_cache[tie_k] = tie_i
+        else:
+            tie_i = calc_shop_stat_tie_score(iid, state, cur_props=cur_props)
         item_chains.append((sort_key, tie_i, iid, steps))
 
     item_chains.sort(key=lambda x: (x[0], x[1], -x[2]), reverse=True)

@@ -46,7 +46,7 @@ from .stamina import (
     calc_weekday_shop_potion_reserve,
     get_upcoming_schedule_context,
 )
-from .keep_gold import calc_keep_gold_ev
+from .keep_gold import build_keep_gold_precomp, calc_keep_gold_ev
 from .shop_core import (
     calc_arashiyama_bundle_restock_bonus,
     calc_hinata_buy3_rebate,
@@ -126,6 +126,7 @@ def eval_weekday_stamina_potion_advice(
     gold = int(state.get("gold", 0) or 0)
     gold_reserve, reserve_reason = get_weekday_gold_reserve(state, strategy=strategy)
     spendable_gold = max(0, gold - gold_reserve)
+    _kg_precomp_pot = build_keep_gold_precomp(state, strategy)
     ps_passive_info = calc_lineup_ps_passive_turn_ev(state, strategy)
     lineup_th = int(ps_passive_info.get("thresh", 0) or 0)
     passive_loss = float(ps_passive_info.get("turn_loss_ev", 0.0) or 0.0)
@@ -234,11 +235,12 @@ def eval_weekday_stamina_potion_advice(
         price_p = int(pot.get("price", 0) or 0)
         pot_qty_p = max(1, int(pot.get("qty", 1) or 1))
         gold_opp_p = (
-            calc_keep_gold_ev(gold, state, strategy=strategy)
+            calc_keep_gold_ev(gold, state, strategy=strategy, _precomp=_kg_precomp_pot)
             - calc_keep_gold_ev(
                 gold_after_store_buy_with_hinata(gold, price_p, state, step_buys=pot_qty_p),
                 state,
                 strategy=strategy,
+                _precomp=_kg_precomp_pot,
             )
         )
         stat_ev_p = float(pot.get("stat_ev", 0.0) or 0.0)
@@ -641,13 +643,14 @@ def eval_weekday_stamina_potion_advice(
 
         def _score_passive_cand(c_p: dict) -> tuple[float, float, bool, list[int], float]:
             g_opp_p = (
-                calc_keep_gold_ev(gold, state, strategy=strategy)
+                calc_keep_gold_ev(gold, state, strategy=strategy, _precomp=_kg_precomp_pot)
                 - calc_keep_gold_ev(
                     gold_after_store_buy_with_hinata(
                         gold, int(c_p["price"]), state, step_buys=max(1, int(c_p.get("qty", 1) or 1))
                     ),
                     state,
                     strategy=strategy,
+                    _precomp=_kg_precomp_pot,
                 )
             )
             raw_ev_p = float(c_p["marg_ev"]) + passive_loss - g_opp_p
@@ -824,11 +827,12 @@ def eval_weekday_stamina_potion_advice(
                             raw_safe_ev = _calc_potion_rescue_net_gain(cand_safe, best_rescue_train)
                         else:
                             p_g_safe = (
-                                calc_keep_gold_ev(gold, state, strategy=strategy)
+                                calc_keep_gold_ev(gold, state, strategy=strategy, _precomp=_kg_precomp_pot)
                                 - calc_keep_gold_ev(
                                     gold_after_store_buy_with_hinata(gold, int(cand_safe["price"]), state, step_buys=1),
                                     state,
                                     strategy=strategy,
+                                    _precomp=_kg_precomp_pot,
                                 )
                             )
                             raw_safe_ev = float(cand_safe.get("marg_ev", 0.0) or 0.0) - p_g_safe
@@ -874,13 +878,14 @@ def eval_weekday_stamina_potion_advice(
             else:
                 p_price_ls = int(best_pot.get("price", 0) or 0)
                 p_g_opp_ls = (
-                    calc_keep_gold_ev(gold, state, strategy=strategy)
+                    calc_keep_gold_ev(gold, state, strategy=strategy, _precomp=_kg_precomp_pot)
                     - calc_keep_gold_ev(
                         gold_after_store_buy_with_hinata(
                             gold, p_price_ls, state, step_buys=max(1, int(best_pot.get("qty", 1) or 1))
                         ),
                         state,
                         strategy=strategy,
+                        _precomp=_kg_precomp_pot,
                     )
                 )
                 pot_net_ev_ls = float(best_pot.get("marg_ev", 0.0) or 0.0) - p_g_opp_ls
@@ -959,6 +964,7 @@ def eval_weekday_zero_fail_advice(
     arashi_prof_zf = get_arashiyama_restock_profile(state)
     arashi_slot_active_zf = bool(arashi_prof_zf.get("active") and int(arashi_prof_zf.get("rem_total", 0)) > 0)
     arashi_dppa_zf = calc_blizzard_cycle_expected_dppa(state) if arashi_slot_active_zf else None
+    _kg_precomp_zf = build_keep_gold_precomp(state, strategy)
 
     shield_items: list[dict] = []
     for it in store_items:
@@ -1070,8 +1076,8 @@ def eval_weekday_zero_fail_advice(
             gold_opp = calc_finals_weekday_buff_gold_opp(gold, price, state, strategy=strategy)
         else:
             gold_opp = round(
-                calc_keep_gold_ev(gold, state, strategy=strategy)
-                - calc_keep_gold_ev(max(0, gold - price), state, strategy=strategy),
+                calc_keep_gold_ev(gold, state, strategy=strategy, _precomp=_kg_precomp_zf)
+                - calc_keep_gold_ev(max(0, gold - price), state, strategy=strategy, _precomp=_kg_precomp_zf),
                 1,
             )
 
@@ -1225,6 +1231,7 @@ def plan_weekday_paid_shop_items(
     # 2. 望月/克拉丽丝体力线前置买药 & 低体救训买药/赌药/神之庇佑同台互斥裁决 & R09 刷店前囤药
     gold_reserve, _ = get_weekday_gold_reserve(state, strategy=strategy)
     pot_reserve, _ = calc_weekday_shop_potion_reserve(state, scored_cmds=scored_cmds)
+    _kg_precomp_plan = build_keep_gold_precomp(state, strategy)
     spendable_gold = gold - gold_reserve
     non_pot_spendable = gold - gold_reserve - pot_reserve
     spent_planned = 0
@@ -1584,8 +1591,13 @@ def plan_weekday_paid_shop_items(
                 blz_step_idx += 1
                 while buy_cnt < stock_st and p_st > 0 and sim_gold_st >= p_st:
                     imm_spn, eff_spn = calc_hinata_buy3_rebate(state, cur_buy_cnt=sim_buy_cnt_st, step_buys=1)
-                    g_opp_next = calc_keep_gold_ev(sim_gold_st, state, strategy=strategy) - calc_keep_gold_ev(
-                        max(0.0, float(sim_gold_st - p_st)) + eff_spn, state, strategy=strategy
+                    g_opp_next = calc_keep_gold_ev(
+                        sim_gold_st, state, strategy=strategy, _precomp=_kg_precomp_plan
+                    ) - calc_keep_gold_ev(
+                        max(0.0, float(sim_gold_st - p_st)) + eff_spn,
+                        state,
+                        strategy=strategy,
+                        _precomp=_kg_precomp_plan,
                     )
                     if 95.0 - g_opp_next <= 0.0:
                         break
@@ -1616,8 +1628,13 @@ def plan_weekday_paid_shop_items(
                             state, strategy=strategy, step_buys=blz_step_idx
                         )
                     imm_stn, eff_stn = calc_hinata_buy3_rebate(state, cur_buy_cnt=sim_buy_cnt_st, step_buys=1)
-                    g_opp_next = calc_keep_gold_ev(sim_gold_st, state, strategy=strategy) - calc_keep_gold_ev(
-                        max(0.0, float(sim_gold_st - p_st)) + eff_stn, state, strategy=strategy
+                    g_opp_next = calc_keep_gold_ev(
+                        sim_gold_st, state, strategy=strategy, _precomp=_kg_precomp_plan
+                    ) - calc_keep_gold_ev(
+                        max(0.0, float(sim_gold_st - p_st)) + eff_stn,
+                        state,
+                        strategy=strategy,
+                        _precomp=_kg_precomp_plan,
                     )
                     if (g_ev_next - g_opp_next) < eff_min_net:
                         break
@@ -1660,7 +1677,7 @@ def plan_weekday_paid_shop_items(
                 gk = round(max(0.0, float(g_val)), 2)
                 cached = _kg_cache_st.get(gk)
                 if cached is None:
-                    cached = calc_keep_gold_ev(gk, state, strategy=strategy)
+                    cached = calc_keep_gold_ev(gk, state, strategy=strategy, _precomp=_kg_precomp_plan)
                     _kg_cache_st[gk] = cached
                 return cached
 
@@ -1716,6 +1733,8 @@ def plan_weekday_paid_shop_items(
 
             best_combo_key: Optional[tuple[float, int, float, float]] = None
             best_combo_picks: list[tuple[int, int]] = []
+            _arashi_step_cache_st: dict = {}
+            _stat_step_cache_st: dict = {}
 
             def _dfs_combo_st(
                 idx_d: int,
@@ -1785,6 +1804,7 @@ def plan_weekday_paid_shop_items(
                                 is_clearance=False,
                                 strategy=strategy,
                                 cur_props=sim_props_st,
+                                step_cache=_arashi_step_cache_st,
                             )
 
                     net_score = round(sum_ev + buy5_bonus + arashi_bonus - (base_kg_st - _keep_gold_st(end_gold)), 2)
@@ -1843,16 +1863,53 @@ def plan_weekday_paid_shop_items(
                     if is_spec_cur:
                         u_ev_k = 95.0
                     else:
-                        s_step = calc_shop_stat_item_ev(
-                            iid_cur, state, strategy=strategy, cur_props=next_props_d, cnt=1
-                        )
-                        u_ev_k = float(s_step.get("ev", 0.0) or 0.0)
-                        if u_ev_k <= 0.0:
-                            break
-                        # 单品基本质量校验：单件自身不计日向/买5至少不亏本，防低效垃圾件靠返现/买5强行搭便车
-                        if u_ev_k < u_opp_cur:
-                            break
-                        next_props_d = dict(s_step.get("next_props") or next_props_d)
+                        meta_cur = c_cur.get("meta")
+                        if meta_cur is None:
+                            meta_cur = get_store_item_meta(iid_cur, state) or {}
+                            c_cur["meta"] = meta_cur
+                        if meta_cur.get("mode", "single") == "single" and 101 <= int(meta_cur.get("stat", 0) or 0) <= 106:
+                            st_id_cur = int(meta_cur["stat"])
+                            cur_sv = int(next_props_d.get(st_id_cur, 0) or 0)
+                            _p_key = ("s", iid_cur, cur_sv)
+                            _cached_step = _stat_step_cache_st.get(_p_key)
+                            if _cached_step is None:
+                                s_step = calc_shop_stat_item_ev(
+                                    iid_cur, state, strategy=strategy, cur_props=next_props_d, cnt=1
+                                )
+                                np_s = s_step.get("next_props") or next_props_d
+                                _cached_step = (
+                                    float(s_step.get("ev", 0.0) or 0.0),
+                                    int(np_s.get(st_id_cur, cur_sv) or cur_sv),
+                                )
+                                _stat_step_cache_st[_p_key] = _cached_step
+                            u_ev_k, new_sv = _cached_step
+                            if u_ev_k <= 0.0:
+                                break
+                            if u_ev_k < u_opp_cur:
+                                break
+                            if new_sv != cur_sv:
+                                _np_copy = dict(next_props_d)
+                                _np_copy[st_id_cur] = new_sv
+                                next_props_d = _np_copy
+                        else:
+                            _p_key = ("f", iid_cur, tuple(sorted(next_props_d.items())))
+                            _cached_step = _stat_step_cache_st.get(_p_key)
+                            if _cached_step is None:
+                                s_step = calc_shop_stat_item_ev(
+                                    iid_cur, state, strategy=strategy, cur_props=next_props_d, cnt=1
+                                )
+                                _cached_step = (
+                                    float(s_step.get("ev", 0.0) or 0.0),
+                                    dict(s_step.get("next_props") or next_props_d),
+                                )
+                                _stat_step_cache_st[_p_key] = _cached_step
+                            u_ev_k, _next_p_res = _cached_step
+                            if u_ev_k <= 0.0:
+                                break
+                            # 单品基本质量校验：单件自身不计日向/买5至少不亏本，防低效垃圾件靠返现/买5强行搭便车
+                            if u_ev_k < u_opp_cur:
+                                break
+                            next_props_d = _next_p_res
                     acc_item_ev += u_ev_k
                     cur_picks.append((idx_d, q_try, acc_item_ev))
                     _dfs_combo_st(
@@ -2318,17 +2375,20 @@ def format_weekday_shop_tip(state: dict, best_ev: float = None, strategy: dict =
             elif free_cnt > 0:
                 tips.append("🎁商店有0金免费道具未领")
 
-        # 动态缺钱提前解封送钱礼（与 extract_weekday_shop_items 同源）
-        _unlock_items_tip, _, _unlock_gold_tip = resolve_weekday_cash_unlock_plan(
-            state,
-            store_items,
-            scored_cmds=scored_cmds,
-            sched_ctx=sched_ctx,
-            strategy=strategy,
-            eff_mates_now=eff_mates_now,
-            best_cmd=best_cmd,
-            free_prior_qty=sum(max(1, int(calc_recommended_free_store_qty(it_f, state) or 0)) for it_f in rec_free_items_t),
-        )
+        # 动态缺钱提前解封送钱礼（与 extract_weekday_shop_items 同源；无待解封红包时直接短路免白跑付费组合 DFS）
+        if is_blizzard_chapter(state) and get_blizzard_deferred_cash_gift_pool(state, allow_ppa_mixed=True)[0] > 0:
+            _unlock_items_tip, _, _unlock_gold_tip = resolve_weekday_cash_unlock_plan(
+                state,
+                store_items,
+                scored_cmds=scored_cmds,
+                sched_ctx=sched_ctx,
+                strategy=strategy,
+                eff_mates_now=eff_mates_now,
+                best_cmd=best_cmd,
+                free_prior_qty=sum(max(1, int(calc_recommended_free_store_qty(it_f, state) or 0)) for it_f in rec_free_items_t),
+            )
+        else:
+            _unlock_items_tip, _unlock_gold_tip = [], 0
         if _unlock_items_tip:
             _u_nms_t = [
                 f"{u['name']}×{u['count']}" if int(u.get("count", 1) or 1) > 1 else str(u["name"])

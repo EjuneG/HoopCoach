@@ -6782,7 +6782,7 @@ class LQSNCoachDesktopApp:
                     self._render_current_state(force=False)
         except Exception as e:
             self._record_runtime_error("日志轮询", e)
-        next_ms = 25 if (self.mirror is not None and self.mirror.fp is not None) else 150
+        next_ms = 16 if (self.mirror is not None and self.mirror.fp is not None) else 150
         self.root.after(next_ms, self._poll_log_tick)
 
     @staticmethod

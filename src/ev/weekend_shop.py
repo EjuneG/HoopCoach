@@ -1355,6 +1355,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
         hinata_base_cnt_inv = int(state.get("normal_store_buy_cnt", 0) or 0) + free_buy_cnt_inv + extra_bc_i
         buy5_base_cnt = hinata_base_cnt_inv if is_bliz_shop else 99
         _arashi_bond_step_cache: dict = {}
+        _arashi_step_cache_wk: dict = {}
         for spent_g, acc_ev, acc_w, picked_list in _pareto_inv_frontier:
             if spent_g > avail_gold:
                 break
@@ -1402,6 +1403,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                         strategy=strategy,
                         cur_props=props,
                         bond_step_cache=_arashi_bond_step_cache,
+                        step_cache=_arashi_step_cache_wk,
                     )
             eff_acc_ev = round(acc_ev + buy5_bonus + hinata_inv_ev + arashi_bonus_inv, 2)
             net_exact = round(eff_acc_ev - gold_opp, 2)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from typing import Any, Optional
 
 import crowd_dict
@@ -283,6 +284,7 @@ _RE_EFFECT_SHOW_NAME = re.compile(r'\bshow_name\s*=\s*"([^"]*)"')
 _RE_UINT_TOKEN = re.compile(r"\b(\d+)\b")
 _RE_STORE_BUY_ITEM_ID = re.compile(r"\bstore_item_id\s*=\s*(\d+)")
 _RE_STORE_BUY_NUM = re.compile(r"\bbuy_num\s*=\s*(\d+)")
+_RE_SHOW_STORE_TRUE = re.compile(r"\bshow_store\s*=\s*true\b")
 _RE_RPC_RESULT = re.compile(r"\bresult\s*=\s*(true|false)")
 _RE_RPC_CODE = re.compile(r"\bcode\s*=\s*(-?\d+)")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
@@ -332,7 +334,7 @@ def _is_pre_edu_formation_view(vname: Any) -> bool:
 _GOLD_TASK_TARGETS = {113: 200, 114: 350, 115: 500, 116: 650}
 _HIDDEN_EDU_STATE_IDS = frozenset((
     2, 3, 4, 5, 7, 8, 9, 10, 15, 18, 20, 21, 24, 29,
-    101, 111, 113, 114, 117, 201, 301, 302, 303,
+    101, 110, 111, 113, 114, 117, 201, 301, 302, 303,
 ))
 
 
@@ -4066,6 +4068,9 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
         state["in_story_choice"] = False
         state["store_open"] = False
         state["_store_gold_credit"] = 0
+        state["_store_buy_in_flight"] = False
+        state["_store_reopen_pending_ts"] = 0.0
+        state["_sw1_reopen_buf_active"] = False
         state["cur_skill_choices"] = []
         state["weekend_map_open"] = False
         state["travel_sub_scene"] = ""
@@ -4083,6 +4088,9 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
                 views.add(vname)
                 if short_v in _STORE_VIEW_SET:
                     state["store_open"] = True
+                    state["_store_buy_in_flight"] = False
+                    state["_store_reopen_pending_ts"] = 0.0
+                    state["_sw1_reopen_buf_active"] = False
                     # 购买结算动画弹窗若偶发漏 Close，重开商店即代表结算动画已结束
                     _ui_views_discard_suffix(
                         views,
@@ -4317,8 +4325,26 @@ def _handle_ui_story_and_switch_state(
         enter_m = _RE_SWITCH_ENTER.search(line)
         leave_m = _RE_SWITCH_LEAVE.search(line)
         if enter_m:
+            prev_edu_st = int(state.get("edu_state_id", 0) or 0)
             st_id = int(enter_m.group(1))
             state["edu_state_id"] = st_id
+            if st_id == 110:
+                state["_store_buy_in_flight"] = True
+                state["_store_reopen_pending_ts"] = 0.0
+                state["_sw1_reopen_buf_active"] = False
+            elif st_id == 1 and (prev_edu_st == 110 or bool(state.get("_store_buy_in_flight"))):
+                state["_store_buy_in_flight"] = False
+                if _RE_SHOW_STORE_TRUE.search(line):
+                    state["_store_reopen_pending_ts"] = time.monotonic()
+                    state["_sw1_reopen_buf_active"] = False
+                elif "{" in line and "}" not in line:
+                    state["_sw1_reopen_buf_active"] = True
+                    state["_sw1_reopen_buf_lines"] = 0
+                    state["_sw1_reopen_buf_depth"] = line.count("{") - line.count("}")
+            else:
+                state["_store_buy_in_flight"] = False
+                state["_store_reopen_pending_ts"] = 0.0
+                state["_sw1_reopen_buf_active"] = False
             if st_id in (1, 104):
                 state["in_story_choice"] = False
                 state["story_visual_ocr"] = None
@@ -4748,6 +4774,7 @@ def update_ui_state_from_line(
     has_ce_buf = bool(state.get("_ce_buf_active"))
     has_crowd_sb_req_buf = bool(state.get("_crowd_store_buy_req_buf_active"))
     has_crowd_sb_disp_buf = bool(state.get("_crowd_store_buy_disp_buf_active"))
+    has_sw1_reopen_buf = bool(state.get("_sw1_reopen_buf_active"))
     # 极速快路径：98.8%+ 日志行不含任何 UI/状态机触发关键词，零状态变更、仅算一次 mode
     if (
         not has_skill_buf
@@ -4762,6 +4789,7 @@ def update_ui_state_from_line(
         and not has_ce_buf
         and not has_crowd_sb_req_buf
         and not has_crowd_sb_disp_buf
+        and not has_sw1_reopen_buf
         and _UI_LINE_TRIGGER_SEARCH(line) is None
     ):
         if "active_ui_views" not in state:
@@ -4783,6 +4811,16 @@ def update_ui_state_from_line(
 
     if "解锁育成货币" in line:
         currency_changed = apply_unlock_edu_currency_line(state, line)
+
+    if has_sw1_reopen_buf:
+        if _RE_SHOW_STORE_TRUE.search(line):
+            state["_store_reopen_pending_ts"] = time.monotonic()
+        sw1_cnt = int(state.get("_sw1_reopen_buf_lines", 0) or 0) + 1
+        sw1_depth = int(state.get("_sw1_reopen_buf_depth", 1) or 1) + line.count("{") - line.count("}")
+        state["_sw1_reopen_buf_lines"] = sw1_cnt
+        state["_sw1_reopen_buf_depth"] = sw1_depth
+        if sw1_depth <= 0 or sw1_cnt >= 16:
+            state["_sw1_reopen_buf_active"] = False
 
     buf_skill_ready, early_ret = _flush_ui_line_buffers(
         state,
@@ -4966,6 +5004,15 @@ def compute_active_hud_view_mode(state: dict) -> str:
     # 纯剧情衔接/结算动画/老虎机/炒股/笔记继承/雪原暴风雪与建筑升级过场等非待命态 -> 保持隐藏防过场闪现
     if edu_st in _HIDDEN_EDU_STATE_IDS:
         return "hidden"
+
+    # 购买动画结束切回状态 1 且携带 show_store = true（含多行参数表读取中）：同帧紧跟 OpenUIView store_view，短窗保持隐藏防闪现一帧 ycjm01
+    if state.get("_sw1_reopen_buf_active"):
+        return "hidden"
+    reopen_ts = float(state.get("_store_reopen_pending_ts", 0.0) or 0.0)
+    if reopen_ts > 0.0:
+        if (time.monotonic() - reopen_ts) < 0.35:
+            return "hidden"
+        state["_store_reopen_pending_ts"] = 0.0
 
     if int(state.get("round_type", 1) or 1) == 2:
         if ycjm == "ycjm02" and state.get("weekend_train"):

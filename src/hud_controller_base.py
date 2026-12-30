@@ -467,7 +467,7 @@ class HUDControllerBase:
     def _on_hud_config_applied(self, new_cfg: dict) -> None:
         return None
 
-    def _on_scene_hidden(self) -> None:
+    def _on_scene_hidden(self, *, immediate: bool = False) -> None:
         self._scene_hidden = True
         self.hide_all_badges()
         self.sync_position_and_raise(force=True)
@@ -794,6 +794,24 @@ class HUDControllerBase:
         except Exception:
             pass
 
+    @staticmethod
+    def _should_hide_scene_immediately(prev_mode: str, state: dict) -> bool:
+        """商店点击购买（切入 110 动画锁或遮挡弹窗）时 0ms 瞬隐，杜绝 80ms 防抖拖尾赖在购买动画上。"""
+        if prev_mode != "store":
+            return False
+        if int(state.get("edu_state_id", 0) or 0) == 110:
+            return True
+        return not bool(state.get("store_open", False))
+
+    def _invoke_scene_hidden(self, *, immediate: bool = False) -> None:
+        if immediate:
+            try:
+                self._on_scene_hidden(immediate=True)
+                return
+            except TypeError:
+                pass
+        self._on_scene_hidden()
+
     def refresh_scene_overlay(self, state: dict) -> None:
         """根据游戏当前场景栈同步角标池、单行状态槽与过场自动隐身（完整对齐 14 种场景）。"""
         if getattr(self, "_closing", False) or state is None or getattr(self, "_in_scene_refresh", False):
@@ -803,13 +821,14 @@ class HUDControllerBase:
             self._last_state = state
             self._sync_profile_state_if_changed(state)
             self._consume_crowd_events(state)
+            prev_mode = str(getattr(self, "_active_view_mode", "") or "")
             real_mode = self._compute_view_mode(state)
             mode = self._resolve_effective_view_mode(real_mode, state)
             self._set_active_view_mode(mode)
 
             if mode == "hidden":
                 self._scene_suppressed_by_config = False
-                self._on_scene_hidden()
+                self._invoke_scene_hidden(immediate=self._should_hide_scene_immediately(prev_mode, state))
                 return
 
             if mode == "initactor":

@@ -1363,6 +1363,85 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertEqual(whud.trough_markup, "训练｜推荐投射")
         self.assertEqual(whud._calls[-1], ("apply_markup", False))
 
+    def test_store_buy_state_110_and_reopen_zero_ycjm01_flicker(self):
+        """实机商店购买全链路：进入购买态 110 立刻 hidden，切回状态 1 含 show_store=true（跨行内嵌 {}）仍保持 hidden，直至重开 store_view 直接回 store。"""
+        st = live_coach.make_initial_state()
+        st["ycjm_scene"] = "ycjm01"
+        st["round"] = 7
+        st["exp_round"] = 9
+        st["active_ui_views"] = {
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_train_view",
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
+        }
+        st["store_open"] = True
+        st["edu_state_id"] = 1
+        self.assertEqual(live_coach.compute_active_hud_view_mode(st), "store")
+
+        seq = [
+            "[12-31 00:53:33]:[INFO][EDU_MODEL]_SwitchState 进入状态:    110    {",
+            "  buy_num = 1,",
+            "}",
+            "[12-31 00:53:33]:[INFO][UIManager] CloseUIView ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
+            "[12-31 00:53:33]:[INFO][UIManager] OpenUIView ui.view.education.chapter.blizzard.edu_chapter_blizzard_effect_animation_popup_view",
+            "[12-31 00:53:35]:[INFO][UIManager] CloseUIView ui.view.education.chapter.blizzard.edu_chapter_blizzard_effect_animation_popup_view",
+            "[12-31 00:53:35]:[INFO][EDU_MODEL]_SwitchState 进入状态:    1    {",
+            "  after_store_buy = true,",
+            "  edu_common_effect_list = {},",
+            "  show_store = true,",
+            "  store_reopen_item_id = 31031,",
+            "}",
+        ]
+        modes = []
+        for ln in seq:
+            ev = live_coach.update_ui_state_from_line(st, ln)
+            modes.append(ev["mode"])
+        self.assertTrue(all(m == "hidden" for m in modes), f"购买到重开前出现误切屏: {modes}")
+
+        ev_reopen = live_coach.update_ui_state_from_line(
+            st,
+            "[12-31 00:53:35]:[INFO][UIManager] OpenUIView ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
+        )
+        self.assertEqual(ev_reopen["mode"], "store")
+
+    def test_store_to_hidden_immediate_hide_skips_debounce_but_normal_keeps_80ms(self):
+        """从 store 点击购买切入 hidden（状态 110）必须 0ms 立即隐藏，避免 80ms 拖尾盖住动画；普通场景仍走 80ms 防抖。"""
+        hud = object.__new__(live_coach.FloatingHUD)
+        hud._init_controller_base(hud_config={"diegetic_mode": True})
+        hud._pending_hide_src_id = None
+        hud.diegetic_mode = True
+        hud.trough_markup = ""
+
+        scheduled = []
+        hidden_calls = []
+        hud._schedule_timer_ms = lambda delay_ms, cb: (scheduled.append(delay_ms), len(scheduled))[1]
+        hud._cancel_timer = lambda _tid: None
+        hud._set_scene_hidden = lambda h, refresh_markup=True: (
+            setattr(hud, "_scene_hidden", bool(h)),
+            hidden_calls.append(bool(h)),
+        )
+        hud.hide_all_badges = lambda: None
+        hud._consume_crowd_events = lambda _st: None
+        hud._sync_profile_state_if_changed = lambda _st: None
+
+        # 1) store -> hidden (状态 110)：0ms 瞬隐，不挂 80ms 定时器
+        hud._active_view_mode = "store"
+        hud._scene_hidden = False
+        st_buy = {"edu_state_id": 110, "store_open": False, "ycjm_scene": "ycjm01", "active_ui_views": set()}
+        hud._compute_view_mode = lambda _st: "hidden"
+        hud.refresh_scene_overlay(st_buy)
+        self.assertEqual(scheduled, [])
+        self.assertEqual(hidden_calls, [True])
+        self.assertTrue(hud._scene_hidden)
+
+        # 2) ycjm01 -> hidden：仍走 80ms 防抖，不立刻隐藏
+        hud._active_view_mode = "ycjm01"
+        hud._scene_hidden = False
+        hidden_calls.clear()
+        st_norm = {"edu_state_id": 4, "store_open": False, "ycjm_scene": "ycjm01", "active_ui_views": set()}
+        hud.refresh_scene_overlay(st_norm)
+        self.assertEqual(scheduled, [live_coach.FloatingHUD.HIDE_DEBOUNCE_MS])
+        self.assertEqual(hidden_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2128,12 +2128,22 @@ class Win32LayeredBadgeWindow:
             pw,
             ph,
         )
-        if sig != self._last_sig or not self._visible:
+        if sig != self._last_sig:
             self._last_sig = sig
             self._last_box = (tx, ty, pw, ph)
             self._commit_rgba_image(img, tx, ty)
             if not IS_WINDOWS:
                 self._visible = True
+        elif not self._visible:
+            # 内容/尺寸/坐标完全未变，直接复用分层窗口已提交位图瞬时复现，零 PIL/DIB 重绘
+            self._last_box = (tx, ty, pw, ph)
+            self._visible = True
+            if IS_WINDOWS and self.hwnd:
+                try:
+                    _user32.ShowWindow(self.hwnd, _SW_SHOWNOACTIVATE)
+                    self.ensure_topmost()
+                except Exception:
+                    self._commit_rgba_image(img, tx, ty)
         return (tx, ty, pw, ph)
 
     def ensure_topmost(self) -> None:
@@ -2156,7 +2166,6 @@ class Win32LayeredBadgeWindow:
         if self._closing or not self._visible:
             return
         self._visible = False
-        self._last_sig = None
         self._last_box = None
         if IS_WINDOWS and self.hwnd:
             try:

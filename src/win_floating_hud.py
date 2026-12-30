@@ -548,12 +548,13 @@ class WindowsFloatingHUD(HUDControllerBase):
             self._set_scene_hidden(True)
         return False
 
-    def _on_scene_hidden(self) -> None:
+    def _on_scene_hidden(self, *, immediate: bool = False) -> None:
         if self._scene_hidden:
             self._cancel_deferred_hide()
             self.hide_all_badges()
             return
-        if getattr(self, "_closing", False):
+        if immediate or getattr(self, "_closing", False):
+            self._cancel_deferred_hide()
             self._set_scene_hidden(True)
             return
         # 80ms 隐藏防抖：合并过场毫秒级 SHOW<->HIDDEN 瞬闪，对齐 Linux 端体验

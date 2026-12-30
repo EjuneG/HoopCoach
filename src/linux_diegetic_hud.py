@@ -10,6 +10,7 @@ import atexit
 import faulthandler
 import glob
 import html
+import json
 import math
 import os
 import re
@@ -314,6 +315,8 @@ class BadgePillWindow:
                 gdk_win = self.win.get_window()
                 if gdk_win:
                     gdk_win.raise_()
+                if self._gdk_display:
+                    self._gdk_display.flush()
             finally:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
@@ -436,8 +439,8 @@ class BadgePillWindow:
             cr.move_to(x0 + left_w + extra_gap, y0 + (card_h - rh) * 0.5 - 0.5)
             self.PangoCairo.show_layout(cr, lay_r)
         if self._pending_reveal and self._visible:
-            # 首次新帧已绘制完毕，立刻在 idle 揭开透明度，杜绝旧位置/旧内容闪烁
-            self.GLib.idle_add(self._reveal_if_pending)
+            # 首次新帧已绘制完毕，高优 idle 立刻揭开透明度，杜绝旧位置/旧内容闪烁及多贴纸错帧蹦出
+            self.GLib.idle_add(self._reveal_if_pending, priority=self.GLib.PRIORITY_HIGH_IDLE)
         return True
 
     @classmethod
@@ -603,8 +606,8 @@ class BadgePillWindow:
                 self.win.queue_draw()
 
             if defer_reveal:
-                # 45ms 兜底显形，避免极端情况下未收到 expose 导致长时间透明
-                self._reveal_src_id = self.GLib.timeout_add(45, self._reveal_if_pending)
+                # 20ms 兜底显形，避免极端情况下未收到 expose 导致迟滞透明
+                self._reveal_src_id = self.GLib.timeout_add(20, self._reveal_if_pending)
             else:
                 self.Gtk.Widget.set_opacity(self.win, 1.0)
 
@@ -1780,6 +1783,8 @@ class FloatingHUD(HUDControllerBase):
                 if gdk_win:
                     gdk_win.raise_()
                 self._raise_live_scan_badge_if_needed()
+                if self._gdk_display:
+                    self._gdk_display.flush()
             finally:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
@@ -1960,6 +1965,11 @@ class FloatingHUD(HUDControllerBase):
                 )
             else:
                 pill.hide_pill()
+        if self._gdk_display:
+            try:
+                self._gdk_display.flush()
+            except Exception:
+                pass
 
     def _is_pregame_card_mode(self) -> bool:
         return bool(
@@ -2023,7 +2033,7 @@ class FloatingHUD(HUDControllerBase):
             return
         tgt = getattr(self, "_main_reveal_target_size", None)
         if tgt is None or (abs(w - int(tgt[0])) <= 6 and abs(h - int(tgt[1])) <= 6):
-            self.GLib.idle_add(self._reveal_main_if_pending)
+            self.GLib.idle_add(self._reveal_main_if_pending, priority=self.GLib.PRIORITY_HIGH_IDLE)
 
     def _on_draw_bg(self, widget, cr):
         if getattr(self, "_closing", False) or self._is_effectively_hidden():
@@ -2588,12 +2598,13 @@ class FloatingHUD(HUDControllerBase):
             self._set_scene_hidden(True)
         return False
 
-    def _on_scene_hidden(self) -> None:
+    def _on_scene_hidden(self, *, immediate: bool = False) -> None:
         if self._scene_hidden:
             self._cancel_deferred_hide()
             self.hide_all_badges()
             return
-        if getattr(self, "_closing", False):
+        if immediate or getattr(self, "_closing", False):
+            self._cancel_deferred_hide()
             self._set_scene_hidden(True)
             return
         # 80ms 隐藏防抖：合并 1 秒内毫秒级过场 SHOW<->HIDDEN 震荡，避免整组 POPUP 反复甩去 (-8192,-8192) 在 COSMIC Xwayland 掉层/卡透明
@@ -3352,7 +3363,7 @@ class FloatingHUD(HUDControllerBase):
                             self.win.queue_draw()
                     if defer_main_reveal:
                         self.win.queue_draw()
-                        self._main_reveal_src_id = self.GLib.timeout_add(55, self._reveal_main_if_pending)
+                        self._main_reveal_src_id = self.GLib.timeout_add(24, self._reveal_main_if_pending)
                     should_sync_badges = (
                         bool(sync_badges)
                         if sync_badges is not None
@@ -3406,6 +3417,8 @@ class FloatingHUD(HUDControllerBase):
                                 pw_gdk.raise_()
                 # 统一在主窗与贴身角标之后再保活独立跟拍/更新胶囊 Z 序，杜绝与选人配装卡互抢置顶狂闪
                 self._raise_live_scan_badge_if_needed()
+                if self._gdk_display:
+                    self._gdk_display.flush()
             finally:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
@@ -3718,6 +3731,8 @@ class FloatingHUD(HUDControllerBase):
                     empty_reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
                     gdk_win.input_shape_combine_region(empty_reg, 0, 0)
                 self.win.queue_draw()
+                if self._gdk_display:
+                    self._gdk_display.flush()
             finally:
                 if self._gdk_display:
                     self._gdk_display.error_trap_pop_ignored()
@@ -5312,6 +5327,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         hud.render_weekend_advice(state, wk_st_ocr)
 
             new_lines, partial_line = read_complete_log_lines(f, partial_line)
+            pending_wk_render = None
+            pending_wd_render = None
             for line in new_lines:
                 try:
                     ev_role = role_tracker.feed_line(line)
@@ -5496,6 +5513,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         if hasattr(hud, "refresh_scene_overlay"):
                             hud.refresh_scene_overlay(state)
                         ui_mode_dirty = False
+                        pending_wk_render = None
+                        pending_wd_render = None
 
                 if "dispatch:" in line and "education.sc_education_result" in line:
                     state["_in_edu_result_block"] = True
@@ -5594,6 +5613,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     if hud:
                         hud.render_story_choice(state, adv)
                         ui_mode_dirty = False
+                        pending_wk_render = None
+                        pending_wd_render = None
                     _sync_linux_story_auto_capture()
 
                 tok = extract_complete_edu_model_token(buf, line) if buf else None
@@ -5667,10 +5688,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         print_weekend_advice(state, wk_adv, title_prefix=title_p)
                         invalidate_http_scorer()
                         if hud:
-                            if scored_for_wd and hasattr(hud, "_last_turn_scored"):
-                                hud._last_turn_scored = scored_for_wd
-                            hud.render_weekend_advice(state, wk_adv)
-                            ui_mode_dirty = False
+                            pending_wk_render = (wk_adv, scored_for_wd)
+                            pending_wd_render = None
 
                     if state.get("round_type", 1) == 1 and "train_cmds" in tok and "train_cmds = {}" not in tok:
                         cmds = parse_train_cmd_block(tok)
@@ -5703,11 +5722,23 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                                 print(f"  {shop_tip}")
                             print("=" * 84)
 
-                            render_weekday_turn_with_http_cache(
-                                state, cmds, scored, shop_tip, weekday_outing_wk=wk_wd_turn
-                            )
-                            if hud:
-                                ui_mode_dirty = False
+                            pending_wd_render = (cmds, scored, shop_tip, wk_wd_turn)
+                            pending_wk_render = None
+
+            if pending_wk_render is not None:
+                wk_adv_p, scored_for_wd_p = pending_wk_render
+                if hud:
+                    if scored_for_wd_p and hasattr(hud, "_last_turn_scored"):
+                        hud._last_turn_scored = scored_for_wd_p
+                    hud.render_weekend_advice(state, wk_adv_p)
+                    ui_mode_dirty = False
+            elif pending_wd_render is not None:
+                cmds_p, scored_p, shop_tip_p, wk_wd_turn_p = pending_wd_render
+                render_weekday_turn_with_http_cache(
+                    state, cmds_p, scored_p, shop_tip_p, weekday_outing_wk=wk_wd_turn_p
+                )
+                if hud:
+                    ui_mode_dirty = False
 
             if hud and hasattr(hud, "refresh_scene_overlay"):
                 final_batch_mode = compute_active_hud_view_mode(state)
@@ -5795,7 +5826,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 except Exception:
                     pass
 
-        hud.GLib.timeout_add(25, poll_log)
+        hud.GLib.timeout_add(16, poll_log)
         try:
             if bool(hud_cfg.get("crowd_dict_pull_enabled", True)):
                 hud.GLib.timeout_add(2200, _start_crowd_overlay_refresh_async)
