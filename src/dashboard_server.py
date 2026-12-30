@@ -2350,7 +2350,13 @@ class DashboardEngine:
         except Exception:
             ocr_diag = {}
         ocr_lang_missing = bool(ocr_diag.get("language_unavailable"))
-        ocr_lang_tip = "（未检测到系统中文 OCR 语言包，好友名将在开局后自动补全）" if ocr_lang_missing else ""
+        ocr_backend_failed = bool(ocr_diag.get("backend_failed"))
+        if ocr_lang_missing:
+            ocr_lang_tip = "（未检测到系统中文 OCR 语言包，好友名将在开局后自动补全）"
+        elif ocr_backend_failed:
+            ocr_lang_tip = "（系统文字识别异常，部分好友名/词条待开局后补全，可点「反馈」附日志排查）"
+        else:
+            ocr_lang_tip = ""
         green_buckets = [tab_labels[k] for k in ("own", "friend", "guild") if (three_lights.get(k) or {}).get("light") == "green"]
         min_rank = int(snap.get("min_rank") or state_dict.get("min_rank") or 6)
         if min_rank not in (5, 6, 7):
@@ -2439,6 +2445,7 @@ class DashboardEngine:
             "auto_stopped": auto_stopped,
             "auto_stop_reason": auto_stop_reason,
             "ocr_language_unavailable": ocr_lang_missing,
+            "ocr_backend_failed": ocr_backend_failed,
             "last_error": last_error,
             "committed": bool(commit_res and commit_res.get("ok")),
             "commit_result": commit_res,

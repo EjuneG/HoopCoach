@@ -17,6 +17,7 @@ import atexit
 import base64
 from collections import OrderedDict
 import hashlib
+import io
 import json
 import os
 import queue
@@ -90,7 +91,8 @@ def collapse_cjk_ocr_spaces(text: str) -> str:
 
 # Windows.Media.Ocr PowerShell WinRT 脚本（通过环境变量接收图片路径与语言，杜绝路径引号/元字符注入）
 # 严禁操作 [Console]::InputEncoding/OutputEncoding：在 PyInstaller console=False + CREATE_NO_WINDOW 无控制台句柄下会抛 IOException 崩溃，
-# 一律改为基于 OpenStandardOutput 的无 BOM UTF-8 StreamWriter 直接写 stdout 管道。
+# 一律改为基于 OpenStandardOutput 的无 BOM UTF-8 StreamWriter 直接写 stdout 管道；
+# 同时用 .NET File.ReadAllBytes + MemoryStream + AsRandomAccessStream 彻底绕开 StorageFile.GetFileFromPathAsync（免疫 8.3 短路径/中文路径/ACL 失败）。
 _WINRT_OCR_PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $utf8Out = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), [System.Text.UTF8Encoding]::new($false))
@@ -101,6 +103,24 @@ if ([string]::IsNullOrWhiteSpace($imgPath) -or -not (Test-Path -LiteralPath $img
     $utf8Out.WriteLine((@{ ok = $false; error = 'image_not_found'; text = ''; lines = @() } | ConvertTo-Json -Compress))
     exit 0
 }
+function Format-WinRtError($step, $ex) {
+    $cur = $ex
+    while ($null -ne $cur) {
+        if ($cur -is [System.AggregateException] -and $cur.InnerExceptions.Count -gt 0) {
+            $cur = $cur.InnerExceptions[0]
+            continue
+        }
+        if ($null -ne $cur.InnerException) {
+            $cur = $cur.InnerException
+            continue
+        }
+        break
+    }
+    if ($null -eq $cur) { return "[$step] unknown_winrt_error" }
+    $hr = ('0x{0:X8}' -f ($cur.HResult -band 0xFFFFFFFF))
+    return "[$step] $($cur.GetType().Name)($hr): $($cur.Message)"
+}
+$step = 'init'
 try {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -108,17 +128,18 @@ try {
     })[0]
     function Await-WinRt($op, $resultType) {
         $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
-        $task.Wait() | Out-Null
-        return $task.Result
+        return $task.GetAwaiter().GetResult()
     }
 
-    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
     $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapAlphaMode, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
     $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
     $null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]
     $null = [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType=WindowsRuntime]
     $null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
 
+    $step = 'engine'
     $engine = $null
     if (-not [string]::IsNullOrWhiteSpace($langTag)) {
         try {
@@ -138,13 +159,20 @@ try {
         exit 0
     }
 
-    $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+    $step = 'read_file'
+    $bytes = [System.IO.File]::ReadAllBytes($imgPath)
+    $ms = $null
     $stream = $null
     $bitmap = $null
     try {
-        $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+        $step = 'stream'
+        $ms = [System.IO.MemoryStream]::new($bytes)
+        $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+        $step = 'decode'
         $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-        $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $step = 'bitmap'
+        $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $step = 'recognize'
         $ocrRes = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
         $lines = @()
         foreach ($ln in $ocrRes.Lines) {
@@ -156,21 +184,40 @@ try {
     } finally {
         if ($null -ne $bitmap) { try { $bitmap.Dispose() } catch {} }
         if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
+        if ($null -ne $ms) { try { $ms.Dispose() } catch {} }
     }
 } catch {
-    $utf8Out.WriteLine((@{ ok = $false; error = $_.Exception.Message; text = ''; lines = @() } | ConvertTo-Json -Compress))
+    $utf8Out.WriteLine((@{ ok = $false; error = (Format-WinRtError $step $_.Exception); text = ''; lines = @() } | ConvertTo-Json -Compress))
 }
 """.strip()
 
 _WINRT_OCR_ENCODED_CMD = base64.b64encode(_WINRT_OCR_PS_SCRIPT.encode("utf-16-le")).decode("ascii")
 
 # Windows.Media.Ocr 常驻单进程管道脚本：整个跟拍会话仅冷启一次 PowerShell，后续每条昵称仅 ~15~30ms
-# 同样基于 OpenStandardInput/OpenStandardOutput + UTF-8 StreamReader/StreamWriter，彻底免疫无控制台句柄崩溃与代码页乱码
+# 同样基于 OpenStandardInput/OpenStandardOutput + UTF-8 StreamReader/StreamWriter，彻底免疫无控制台句柄崩溃与代码页乱码；
+# 优先通过 stdin JSON 直接接收 PNG base64 走内存流解码（零临时文件、零 8.3 短路径/中文路径/杀软锁文件风险），同时兼容 path 字段。
 _WINRT_OCR_PERSISTENT_PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $utf8In = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
 $utf8Out = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), [System.Text.UTF8Encoding]::new($false))
 $utf8Out.AutoFlush = $true
+function Format-WinRtError($step, $ex) {
+    $cur = $ex
+    while ($null -ne $cur) {
+        if ($cur -is [System.AggregateException] -and $cur.InnerExceptions.Count -gt 0) {
+            $cur = $cur.InnerExceptions[0]
+            continue
+        }
+        if ($null -ne $cur.InnerException) {
+            $cur = $cur.InnerException
+            continue
+        }
+        break
+    }
+    if ($null -eq $cur) { return "[$step] unknown_winrt_error" }
+    $hr = ('0x{0:X8}' -f ($cur.HResult -band 0xFFFFFFFF))
+    return "[$step] $($cur.GetType().Name)($hr): $($cur.Message)"
+}
 try {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -178,11 +225,11 @@ try {
     })[0]
     function Await-WinRt($op, $resultType) {
         $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
-        $task.Wait() | Out-Null
-        return $task.Result
+        return $task.GetAwaiter().GetResult()
     }
-    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
     $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapAlphaMode, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
     $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
     $null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]
     $null = [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType=WindowsRuntime]
@@ -209,26 +256,41 @@ try {
     $utf8Out.WriteLine((@{ ready = $true } | ConvertTo-Json -Compress))
     while ($null -ne ($line = $utf8In.ReadLine())) {
         if ($line -eq '__QUIT__') { break }
+        $step = 'parse_req'
         try {
             $req = $line | ConvertFrom-Json
+            $b64 = [string]$req.b64
             $imgPath = [string]$req.path
             $langTag = [string]$req.lang
-            if ([string]::IsNullOrWhiteSpace($imgPath) -or -not (Test-Path -LiteralPath $imgPath)) {
+            $bytes = $null
+            if (-not [string]::IsNullOrWhiteSpace($b64)) {
+                $step = 'decode_b64'
+                $bytes = [Convert]::FromBase64String($b64)
+            } elseif (-not [string]::IsNullOrWhiteSpace($imgPath) -and (Test-Path -LiteralPath $imgPath)) {
+                $step = 'read_file'
+                $bytes = [System.IO.File]::ReadAllBytes($imgPath)
+            } else {
                 $utf8Out.WriteLine((@{ ok = $false; error = 'image_not_found'; text = ''; lines = @() } | ConvertTo-Json -Compress))
                 continue
             }
+            $step = 'engine'
             $engine = Get-OcrEngine $langTag
             if ($null -eq $engine) {
                 $utf8Out.WriteLine((@{ ok = $false; error = 'ocr_language_unavailable'; text = ''; lines = @() } | ConvertTo-Json -Compress))
                 continue
             }
-            $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+            $ms = $null
             $stream = $null
             $bitmap = $null
             try {
-                $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+                $step = 'stream'
+                $ms = [System.IO.MemoryStream]::new($bytes)
+                $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+                $step = 'decode'
                 $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-                $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+                $step = 'bitmap'
+                $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8, [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+                $step = 'recognize'
                 $ocrRes = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
                 $lines = @()
                 foreach ($ln in $ocrRes.Lines) {
@@ -238,13 +300,14 @@ try {
             } finally {
                 if ($null -ne $bitmap) { try { $bitmap.Dispose() } catch {} }
                 if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
+                if ($null -ne $ms) { try { $ms.Dispose() } catch {} }
             }
         } catch {
-            $utf8Out.WriteLine((@{ ok = $false; error = $_.Exception.Message; text = ''; lines = @() } | ConvertTo-Json -Compress))
+            $utf8Out.WriteLine((@{ ok = $false; error = (Format-WinRtError $step $_.Exception); text = ''; lines = @() } | ConvertTo-Json -Compress))
         }
     }
 } catch {
-    $utf8Out.WriteLine((@{ ready = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress))
+    $utf8Out.WriteLine((@{ ready = $false; error = (Format-WinRtError 'startup' $_.Exception) } | ConvertTo-Json -Compress))
 }
 """.strip()
 
@@ -811,18 +874,17 @@ class _PersistentWinRtOcrWorker:
     ) -> Optional[dict]:
         if not IS_WINDOWS or Image is None or img is None:
             return None
-        tmp_path = ""
         try:
-            with tempfile.NamedTemporaryFile(prefix="lqsn_ocr_p_", suffix=".png", delete=False) as tf:
-                tmp_path = tf.name
             work_img = _prepare_winrt_ocr_image(img, single_line=single_line)
-            work_img.save(tmp_path, format="PNG")
+            buf = io.BytesIO()
+            work_img.save(buf, format="PNG")
+            img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
             with self._lock:
                 if self._dead or not self._start_locked(startup_timeout=max(5.0, float(timeout))):
                     return None
                 assert self._proc is not None and self._proc.stdin is not None
-                req = json.dumps({"path": tmp_path, "lang": str(lang or "zh-Hans")}, ensure_ascii=True)
+                req = json.dumps({"b64": img_b64, "lang": str(lang or "zh-Hans")}, ensure_ascii=True)
                 self._proc.stdin.write(req + "\n")
                 self._proc.stdin.flush()
                 req_deadline = time.monotonic() + max(1.0, float(timeout))
@@ -878,12 +940,6 @@ class _PersistentWinRtOcrWorker:
             with self._lock:
                 self._close_locked()
             return None
-        finally:
-            if tmp_path:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
 
     def _close_locked(self) -> None:
         self._ready = False
@@ -1186,6 +1242,7 @@ class LocalOcrEngine:
         self._total_calls: int = 0
         self._ok_calls: int = 0
         self._fail_calls: int = 0
+        self._consecutive_winrt_errors: int = 0
         self._nick_ocr_cache: OrderedDict[str, dict] = OrderedDict()
         self._nick_cache_max_size: int = 512
         self._cache_lock = threading.Lock()
@@ -1220,6 +1277,10 @@ class LocalOcrEngine:
             "language_unavailable": (
                 self._winrt_disabled_reason == "ocr_language_unavailable"
                 or self._last_error == "ocr_language_unavailable"
+            ),
+            "backend_failed": bool(
+                self._winrt_disabled_reason
+                and self._winrt_disabled_reason != "ocr_language_unavailable"
             ),
             "persistent_worker_ready": bool(worker is not None and getattr(worker, "_ready", False)),
             "worker_last_error": worker_err,
@@ -1307,8 +1368,17 @@ class LocalOcrEngine:
             res = worker.recognize(img, lang=use_lang, timeout=use_timeout, single_line=single_line)
         if res is None:
             res = _winrt_ocr_image(img, lang=use_lang, timeout=use_timeout, single_line=single_line)
-        if not res.get("ok") and res.get("error") in ("ocr_language_unavailable", "FileNotFoundError"):
-            self._winrt_disabled_reason = str(res.get("error"))
+        if res.get("ok"):
+            self._consecutive_winrt_errors = 0
+        else:
+            err = str(res.get("error") or "")
+            if err in ("ocr_language_unavailable", "FileNotFoundError"):
+                self._winrt_disabled_reason = err
+            elif err and err != "empty_text":
+                self._consecutive_winrt_errors += 1
+                # 若 WinRT 从未成功过且连续抛出异常 >=6 次，立即熔断避免跟拍收尾反复空等与 3 次重试雪崩
+                if self._ok_calls == 0 and self._consecutive_winrt_errors >= 6:
+                    self._winrt_disabled_reason = f"winrt_error:{err[:100]}"
         return self._record_ocr_diag(res)
 
     def recognize_nickname(

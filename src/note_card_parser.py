@@ -899,19 +899,34 @@ def _read_digits_with_polarity(sub_rgb, *, dark_fg: bool) -> tuple[str, float]:
 def read_score_number(crop_img, *, min_val: int = 50, max_val: int = 1200) -> Optional[int]:
     """
     复用 P1-A 12×16 点阵字模识别训练笔记评分数字（支持浅底深字与深底亮字双极性自适应）。
+    小窗口（如 1098×618 下评分区高度 < 22px）仅在原图读空或疑似截断（<3 位数，如 606→60）时
+    启用 2× BICUBIC 上采样兜底，既救回 15px 极小字号又避免覆盖原图已清晰读出的 3 位数。
     """
     if Image is None or crop_img is None:
         return None
     sub = crop_img.convert("RGB")
-    best_val: Optional[int] = None
-    best_sc = 0.0
-    for dark_fg in (True, False):
-        text, avg_sc = _read_digits_with_polarity(sub, dark_fg=dark_fg)
-        if text and 2 <= len(text) <= 4 and text.isdigit():
-            val = int(text)
-            if min_val <= val <= max_val and avg_sc > best_sc:
-                best_val = val
-                best_sc = avg_sc
+
+    def _scan_one(im_rgb) -> tuple[Optional[int], int, float]:
+        bv: Optional[int] = None
+        bl = 0
+        bs = 0.0
+        for dark_fg in (True, False):
+            text, avg_sc = _read_digits_with_polarity(im_rgb, dark_fg=dark_fg)
+            if text and 2 <= len(text) <= 4 and text.isdigit():
+                val = int(text)
+                if min_val <= val <= max_val and avg_sc > bs:
+                    bv = val
+                    bl = len(text)
+                    bs = avg_sc
+        return bv, bl, bs
+
+    best_val, best_len, best_sc = _scan_one(sub)
+    if (best_val is None or best_len < 3) and 0 < sub.size[0] and 0 < sub.size[1] < 22:
+        resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC", 3)
+        up = sub.resize((sub.size[0] * 2, sub.size[1] * 2), resample)
+        up_val, up_len, up_sc = _scan_one(up)
+        if up_val is not None and (best_val is None or up_len > best_len or (up_len == best_len and up_sc > best_sc)):
+            best_val = up_val
     return best_val
 
 
@@ -1455,7 +1470,11 @@ def detect_real_stat_box_rows(
             vert_diff = np.maximum(lu[:-4], lu[4:]) - mid_lu
             edge_ok = vert_diff >= 5632
             deep_edge_ok = (mid_lu < 19200) & (vert_diff >= 3584)
-            hits = mid_c & (((mid_lu < luma_t_i) & edge_ok) | deep_edge_ok)
+            # 兼容 720p/618p 小窗抗锯齿：① 彩卡底边紧贴青蓝评分条导致的 chroma 90~120 强边缘；② 细灰线轻微灰化至 luma 166~182（要求相邻 ±1px 不存在显著更暗的真黑线，严禁吸入中间白隙）
+            colored_edge_ok = (chroma[2:-2] < 125) & (mid_lu < min(luma_t_i, 39680)) & (vert_diff >= 9216)
+            no_darker_neighbor = (mid_lu - np.minimum(lu[1:-3], lu[3:-1])) <= 6144
+            aa_thin_edge_ok = (chroma[2:-2] < 45) & (mid_lu < max(luma_t_i, 46592)) & (vert_diff >= 12288) & no_darker_neighbor
+            hits = (mid_c & (((mid_lu < luma_t_i) & edge_ok) | deep_edge_ok)) | colored_edge_ok | aa_thin_edge_ok
             bridged = hits.copy()
             if bridged.shape[1] >= 3:
                 bridged[:, 1:-1] |= (hits[:, :-2] & hits[:, 2:])
@@ -1484,7 +1503,7 @@ def detect_real_stat_box_rows(
         if step_x > 1:
             gray_strip = gray_strip.resize((max(1, n_xs), y_max - y_min), getattr(getattr(Image, "Resampling", Image), "NEAREST", 0))
         g_w, g_h = gray_strip.size
-        lt_int = min(255, int(luma_thresh) + 6)
+        lt_int = min(255, int(max(luma_thresh, 182.0)) + 6)
         bin_bytes = gray_strip.point(lambda v: 1 if v < lt_int else 0).tobytes()
         min_dark_prefilter = max(8, req_run_samples - 3)
 
@@ -1500,16 +1519,25 @@ def detect_real_stat_box_rows(
             for ci, x in enumerate(xs):
                 r, g, b = px[x, y]
                 hit = False
-                if (max(r, g, b) - min(r, g, b)) < 85:
+                ch_px = max(r, g, b) - min(r, g, b)
+                if ch_px < 125:
                     lu = 0.299 * r + 0.587 * g + 0.114 * b
-                    if lu < luma_thresh:
+                    if lu < max(luma_thresh, 182.0):
                         r_u, g_u, b_u = px[x, y - 2]
                         r_d, g_d, b_d = px[x, y + 2]
                         lu_u = 0.299 * r_u + 0.587 * g_u + 0.114 * b_u
                         lu_d = 0.299 * r_d + 0.587 * g_d + 0.114 * b_d
                         vdiff = max(lu_u, lu_d) - lu
-                        if vdiff >= 22.0 or (lu < 75.0 and vdiff >= 14.0):
+                        if ch_px < 85 and lu < luma_thresh and (vdiff >= 22.0 or (lu < 75.0 and vdiff >= 14.0)):
                             hit = True
+                        elif lu < min(luma_thresh, 155.0) and vdiff >= 36.0:
+                            hit = True
+                        elif ch_px < 45 and vdiff >= 48.0:
+                            ru1, gu1, bu1 = px[x, y - 1]
+                            rd1, gd1, bd1 = px[x, y + 1]
+                            min_adj = min(0.299 * ru1 + 0.587 * gu1 + 0.114 * bu1, 0.299 * rd1 + 0.587 * gd1 + 0.114 * bd1)
+                            if (lu - min_adj) <= 24.0:
+                                hit = True
                 if hit:
                     raw_hits[ci] = 1
                     cur_run += 1 + gap_allow
@@ -1690,6 +1718,31 @@ def _detect_stat_box_cols_on_row(
     max_w = max(min_w + 10, int(round(expected_w * 1.24)))
     bridge_gap = max(3, int(round(expected_w * 0.035)))
 
+    def _is_box_line_px(x_pos: int, yy: int) -> bool:
+        r, g, b = px[x_pos, yy]
+        ch_px = max(r, g, b) - min(r, g, b)
+        lu = 0.299 * r + 0.587 * g + 0.114 * b
+        if lu < luma_thresh and ch_px < 85:
+            # 若为暗罩卡（lu<85），要求线上下 2px 至少一侧存在明显亮底，防止把卡片外侧暗色边框/投影误并入 stat_box 宽度
+            if lu < 85.0 and 2 <= yy < h - 2:
+                ru, gu, bu = px[x_pos, yy - 2]
+                rd, gd, bd = px[x_pos, yy + 2]
+                lu_u = 0.299 * ru + 0.587 * gu + 0.114 * bu
+                lu_d = 0.299 * rd + 0.587 * gd + 0.114 * bd
+                if max(lu_u, lu_d) - lu < 14.0:
+                    return False
+            return True
+        # 兼容 900p/720p/618p 彩卡底边青蓝评分条抗锯齿与小窗细灰线微灰化
+        if 2 <= yy < h - 2 and ((ch_px < 125 and lu < 155.0) or (ch_px < 45 and lu < max(luma_thresh, 185.0))):
+            ru, gu, bu = px[x_pos, yy - 2]
+            rd, gd, bd = px[x_pos, yy + 2]
+            lu_u = 0.299 * ru + 0.587 * gu + 0.114 * bu
+            lu_d = 0.299 * rd + 0.587 * gd + 0.114 * bd
+            vdiff = max(lu_u, lu_d) - lu
+            if (ch_px < 125 and lu < 155.0 and vdiff >= 36.0) or (ch_px < 45 and vdiff >= 48.0):
+                return True
+        return False
+
     hits: list[int] = []
     for x in range(x0, x1):
         hit_top = False
@@ -1697,19 +1750,10 @@ def _detect_stat_box_cols_on_row(
         for dy in (-1, 0, 1):
             yy = y1 + dy
             if 0 <= yy < h:
-                r, g, b = px[x, yy]
-                lu = 0.299 * r + 0.587 * g + 0.114 * b
-                if lu < luma_thresh and (max(r, g, b) - min(r, g, b)) < 85:
-                    # 若为暗罩卡（lu<85），要求线上下 2px 至少一侧存在明显亮底，防止把卡片外侧暗色边框/投影误并入 stat_box 宽度
-                    if lu < 85.0 and 2 <= yy < h - 2:
-                        ru, gu, bu = px[x, yy - 2]
-                        rd, gd, bd = px[x, yy + 2]
-                        lu_u = 0.299 * ru + 0.587 * gu + 0.114 * bu
-                        lu_d = 0.299 * rd + 0.587 * gd + 0.114 * bd
-                        if max(lu_u, lu_d) - lu < 14.0:
-                            continue
+                if _is_box_line_px(x, yy):
                     hit_top = True
                     break
+                r, g, b = px[x, yy]
                 if _is_selected_green_check_rgb(r, g, b):
                     top_green_check = True
         if not (hit_top or top_green_check):
@@ -1717,19 +1761,9 @@ def _detect_stat_box_cols_on_row(
         hit_bot = False
         for dy in (-1, 0, 1):
             yy = y4 + dy
-            if 0 <= yy < h:
-                r, g, b = px[x, yy]
-                lu = 0.299 * r + 0.587 * g + 0.114 * b
-                if lu < luma_thresh and (max(r, g, b) - min(r, g, b)) < 85:
-                    if lu < 85.0 and 2 <= yy < h - 2:
-                        ru, gu, bu = px[x, yy - 2]
-                        rd, gd, bd = px[x, yy + 2]
-                        lu_u = 0.299 * ru + 0.587 * gu + 0.114 * bu
-                        lu_d = 0.299 * rd + 0.587 * gd + 0.114 * bd
-                        if max(lu_u, lu_d) - lu < 14.0:
-                            continue
-                    hit_bot = True
-                    break
+            if 0 <= yy < h and _is_box_line_px(x, yy):
+                hit_bot = True
+                break
         if hit_bot:
             hits.append(x)
 

@@ -578,7 +578,7 @@ class NoteVisualScanSession:
         # 1. 借用桶好友/协会昵称异步识别（最高优先级 priority=0；允许首帧模糊失败后在后续清晰帧限次重试最多 3 次）
         nick_crop = card.get("_nick_crop")
         if bucket in ("friend", "guild") and nick_crop is not None and (not fr or is_nickname_fingerprint(fr)):
-            ocr_permanently_disabled = getattr(self.ocr_engine, "_winrt_disabled_reason", "") == "ocr_language_unavailable"
+            ocr_permanently_disabled = bool(getattr(self.ocr_engine, "_winrt_disabled_reason", ""))
             retry_key = f"{bucket}:{fp or card_key}"
             dedup_tok = f"{bucket}:{card_key}:{fp}"
             should_put_nick = False

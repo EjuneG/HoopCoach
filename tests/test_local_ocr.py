@@ -341,6 +341,52 @@ class TestLocalOcrHardening(unittest.TestCase):
             self.assertTrue(w._dead)
             self.assertEqual(mock_popen.call_count, 3)
 
+    def test_winrt_ps_scripts_use_memory_stream_and_unwrap_exceptions(self):
+        """回归 Issue #63：彻底绕开 StorageFile.GetFileFromPathAsync，改用内存流 + Bgra8 解码与真异常展开。"""
+        for name, script in (
+            ("oneshot", local_ocr._WINRT_OCR_PS_SCRIPT),
+            ("persistent", local_ocr._WINRT_OCR_PERSISTENT_PS_SCRIPT),
+        ):
+            with self.subTest(script=name):
+                self.assertNotIn("GetFileFromPathAsync", script)
+                self.assertIn("AsRandomAccessStream", script)
+                self.assertIn("MemoryStream", script)
+                self.assertIn("BitmapPixelFormat]::Bgra8", script)
+                self.assertIn("BitmapAlphaMode]::Premultiplied", script)
+                self.assertIn("GetAwaiter().GetResult()", script)
+                self.assertIn("Format-WinRtError", script)
+        self.assertIn("FromBase64String", local_ocr._WINRT_OCR_PERSISTENT_PS_SCRIPT)
+
+    def test_winrt_consecutive_errors_trip_circuit_breaker_and_report_backend_failed(self):
+        """回归 Issue #63：WinRT 从未成功且连续抛错 >=6 次后自动熔断并标记 backend_failed。"""
+        strip = Image.new("RGB", (90, 22), (245, 246, 248))
+        eng = local_ocr.LocalOcrEngine(use_persistent_winrt=False)
+        calls = {"n": 0}
+
+        def _always_err(_im, **_kw):
+            calls["n"] += 1
+            return {
+                "ok": False,
+                "text": "",
+                "lines": [],
+                "confidence": 0.0,
+                "backend": "winrt",
+                "error": "[recognize] COMException(0x80004005): failed",
+            }
+
+        with (
+            patch.object(local_ocr, "IS_WINDOWS", True),
+            patch.object(local_ocr, "_winrt_ocr_image", side_effect=_always_err),
+        ):
+            for _ in range(9):
+                res = eng.recognize_text(strip)
+                self.assertFalse(res["ok"])
+            self.assertEqual(calls["n"], 6)
+            diag = eng.get_diagnostics()
+            self.assertTrue(diag["backend_failed"])
+            self.assertFalse(diag["language_unavailable"])
+            self.assertTrue(diag["disabled_reason"].startswith("winrt_error:"))
+
 
 if __name__ == "__main__":
     unittest.main()

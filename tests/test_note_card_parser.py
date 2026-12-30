@@ -813,6 +813,45 @@ class TestNoteFrontStickersAndBorders(unittest.TestCase):
                 self.assertTrue(res_ws["valid"])
                 self.assertEqual(len(res_ws["cards"]), 6, f"{anchor_name} cut off column at 1920x1009")
 
+    def test_small_window_618p_and_cyan_aa_stat_box_detection_and_score_upscale(self):
+        """
+        回归 Issue #63：
+        1. 720p/618p 缩放下，顶边灰化细线 (luma~167) 与底边紧贴青蓝评分条的抗锯齿色偏 (chroma~95) 不得漏行或截短列宽；
+        2. 1098×618 小窗下 <22px 高的极小评分条通过 2× 上采样保持 3 位数评分稳定读出。
+        """
+        # 1) 构造 1098×618 小窗比例的 4 线属性盒：顶边灰化 RGB(159,168,179) (lu=166.6)，底边青蓝抗锯齿 RGB(65,157,157) (ch=92, lu=129.5)
+        img = Image.new("RGB", (400, 200), (242, 245, 250))
+        dr = ImageDraw.Draw(img)
+        bx0, bx1 = 80, 162  # bw = 83px（对应 1098×618 借用卡属性盒宽度）
+        y1, y2, y3, y4 = 60, 74, 76, 90
+        dr.rectangle((bx0, y1, bx1, y4), fill=(252, 253, 255))
+        dr.line((bx0, y1, bx1, y1), fill=(159, 168, 179))
+        dr.line((bx0, y2, bx1, y2), fill=(118, 128, 142))
+        dr.line((bx0, y3, bx1, y3), fill=(118, 128, 142))
+        dr.line((bx0, y4, bx1, y4), fill=(65, 157, 157))
+        # 底边下方铺彩卡青蓝底，模拟真实评分条紧贴 y4
+        dr.rectangle((bx0, y4 + 1, bx1, y4 + 18), fill=(132, 232, 224))
+
+        rows = ncp.detect_real_stat_box_rows(
+            img, 40, 360, 20, 160, min_box_h=21.0, max_box_h=38.0, min_run_px=38.0
+        )
+        self.assertEqual(rows, [(y1, y2, y3, y4)])
+        cols = ncp._detect_stat_box_cols_on_row(img, y1, y4, 40, 360, expected_w=83.0)
+        self.assertEqual(len(cols), 1)
+        self.assertLessEqual(abs(cols[0][0] - bx0), 1)
+        self.assertLessEqual(abs(cols[0][1] - bx1), 1)
+
+        # 2) 将 1080p 渲染的清晰卡片缩小至 618p 比例（约 0.572×），验证整卡扫描与评分数字准确无误
+        full = Image.new("RGB", (1920, 1080), (236, 243, 250))
+        bw_1080 = int(round(ncp.REAL_BAG_BOX_W_1080))
+        draw_real_4line_card(full, 435, bw_1080, 305, 67, {"actor_id": 1001, "score": 611, "rank": 7})
+        draw_real_4line_card(full, 435 + 232, bw_1080, 305, 67, {"actor_id": 1002, "score": 606, "rank": 7})
+        small = full.resize((1098, 618), Image.Resampling.LANCZOS)
+        res_small = ncp.scan_note_bag_frame(small, avatar_matcher=self.matcher)
+        self.assertTrue(res_small["valid"])
+        scores = sorted(int(c["score"]) for c in res_small["cards"])
+        self.assertEqual(scores, [606, 611])
+
 
 if __name__ == "__main__":
     unittest.main()
