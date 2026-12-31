@@ -798,17 +798,24 @@ function buildLiveSurfaceHtml(data, surface) {
   const trainTopHtml = (e.train_top || []).length ? `
     <div class="table-wrap" style="margin-top:8px">
       <table class="data-table">
-        <thead><tr><th>顺位</th><th>训练项</th><th>EV</th><th>耗体</th><th>失败</th></tr></thead>
+        <thead><tr><th>顺位</th><th>训练项</th><th>EV</th><th>精力</th><th>失败</th></tr></thead>
         <tbody>
-          ${e.train_top.map((t, i) => `
+          ${e.train_top.map((t, i) => {
+            const psVal = Number(t.ps_cost || 0);
+            const psTxt = psVal > 0 ? `+${psVal}` : `${psVal}`;
+            const psStyle = psVal > 0 ? ' style="color:var(--green);font-weight:600"' : "";
+            const failVal = Number(t.fail_rate || 0);
+            const failStyle = failVal >= 25 ? ' style="color:var(--red);font-weight:600"' : (failVal > 0 ? ' style="color:var(--gold-text)"' : "");
+            return `
             <tr>
               <td><span class="badge ${i === 0 ? "badge-green" : ""}">#${i + 1}</span></td>
               <td><strong>${esc(t.name)}</strong></td>
-              <td style="font-weight:700;color:${i === 0 ? "var(--green)" : "inherit"}">${t.ev}</td>
-              <td>${t.ps_cost}</td>
-              <td>${t.fail_rate}%</td>
+              <td class="num" style="font-weight:700;color:${i === 0 ? "var(--green)" : "inherit"}">${t.ev}</td>
+              <td class="num"${psStyle}>${psTxt}</td>
+              <td class="num"${failStyle}>${failVal}%</td>
             </tr>
-          `).join("")}
+          `;
+          }).join("")}
         </tbody>
       </table>
     </div>

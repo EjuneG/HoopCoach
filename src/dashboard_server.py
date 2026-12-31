@@ -398,6 +398,48 @@ def _get_states_catalog() -> dict[int, dict[str, Any]]:
     return by_id
 
 
+# 战中悬浮窗隐藏的底层常驻锚点 / 纯内部触发器（游戏内无图标与文案，避免以裸编码干扰玩家）
+_LIVE_STATE_HIDDEN_IDS: frozenset[int] = frozenset((
+    99034, 99036,      # 雪原建筑 Lv.6 伴生强化树内部触发器
+    9306700,           # 温泉合宿 4 天通用底层触发器（头部已有温泉徽章）
+    9306800, 9306802,  # 雪原开局 999 回合局外强化树底层常驻锚点
+))
+
+# 已实锤但未收录在旧版 states.json 中的雪原有效状态中文释义表
+_LIVE_STATE_EXTRA_CATALOG: dict[int, dict[str, Any]] = {
+    99011: {"name": "球场 Lv.9 联动", "polarity": "buff", "desc": "商店全桶永久 +5% PPA"},
+    99012: {"name": "球场 Lv.6 联动", "polarity": "buff", "desc": "扭蛋与小游戏永久 +10% PPA"},
+    99013: {"name": "餐车 Lv.6 联动", "polarity": "buff", "desc": "训练主属性永久 +10%"},
+    99014: {"name": "餐车 Lv.9 联动", "polarity": "buff", "desc": "扭蛋与小游戏永久 +10% PPA"},
+    99015: {"name": "营舍 Lv.6 联动", "polarity": "buff", "desc": "商店全桶永久 +5% PPA"},
+    99016: {"name": "营舍 Lv.9 联动", "polarity": "buff", "desc": "训练主属性永久 +10%"},
+    99020: {"name": "强化·球场 Lv.6", "polarity": "buff", "desc": "扭蛋与小游戏再 +4% PPA"},
+    99021: {"name": "强化·餐车 Lv.6", "polarity": "buff", "desc": "训练主属性 +10%、副属性 +5%"},
+    99022: {"name": "强化·营舍 Lv.6", "polarity": "buff", "desc": "商店全桶再 +18% PPA"},
+    99033: {"name": "物超所值！", "polarity": "buff", "desc": "商店商品效果 +12%"},
+    9307101: {"name": "薪火之灯·球场 Lv.6", "polarity": "buff", "desc": "队员训练出现率 +10%"},
+    9307102: {"name": "薪火之灯·球场 Lv.9", "polarity": "buff", "desc": "器材暴击加成 +10%"},
+}
+
+
+def _is_innate_talent_white_skill(sid: int, entry: dict[str, Any]) -> bool:
+    """判定是否为角色局外天赋树 / 升星强化 / 圣山天赋自带的白色天赋（非剧本内获得技能）。"""
+    # skill_catalog 中 6100101~7900103 全为角色/升星/通用/定位/圣山天赋自带白技能（pt_cost=None），
+    # 剧本内可学白色技能位于 200101~210540（pt_cost=10/20），连携战术位于 4000010~4000172。
+    if 6000000 <= sid < 8000000:
+        return True
+    try:
+        quality = int(entry.get("quality") or 1)
+    except (TypeError, ValueError):
+        quality = 1
+    rarity = str(entry.get("rarity") or "白").strip() or "白"
+    if (rarity == "白" or quality <= 1) and entry.get("pt_cost") is None:
+        name = str(entry.get("name") or "")
+        if "天赋" in name or "升星强化" in name or "升星通用" in name:
+            return True
+    return False
+
+
 def _build_live_states(st: dict[str, Any]) -> list[dict[str, Any]]:
     """将实时状态机中的 active_states + state_rounds 整理为玩家可读的 Buff/Debuff 列表。"""
     raw_states = st.get("active_states") or ()
@@ -410,8 +452,8 @@ def _build_live_states(st: dict[str, Any]) -> list[dict[str, Any]]:
             sid = int(raw_sid)
         except (TypeError, ValueError):
             continue
-        # 过滤非法 ID 与 9900000+ 内部/建筑/雪灯祭/温度系统状态（面板已有专属展示）
-        if sid <= 0 or sid >= 9900000 or sid in seen:
+        # 过滤非法 ID、底层常驻锚点与 9900000+ 内部/建筑/雪灯祭/温度系统状态（面板已有专属展示）
+        if sid <= 0 or sid >= 9900000 or sid in _LIVE_STATE_HIDDEN_IDS or sid in seen:
             continue
         seen.add(sid)
         rounds_val = raw_rounds.get(sid, raw_rounds.get(str(sid)))
@@ -437,19 +479,26 @@ def _build_live_states(st: dict[str, Any]) -> list[dict[str, Any]]:
                 if sid in _STATE_POLARITY_BUFF_OVERRIDES
                 else str(meta.get("polarity") or "buff")
             )
-            name = str(meta.get("show_name") or meta.get("name") or f"状态#{sid}").strip()
+            name = str(meta.get("show_name") or meta.get("name") or "").strip()
+            if not name:
+                continue
             conflict_note = (
                 str(meta.get("ui_vs_server_conflict_note") or "").strip()
                 if meta.get("ui_vs_server_conflict")
                 else ""
             )
-        else:
-            # 未知但非系统号段的状态仍保留保底，避免新剧本/新活动 Buff 被静默吞掉
+        elif sid in _LIVE_STATE_EXTRA_CATALOG:
+            extra = _LIVE_STATE_EXTRA_CATALOG[sid]
             is_illness = False
-            polarity = "special"
-            name = f"状态#{sid}"
-            desc = ""
+            polarity = str(extra.get("polarity") or "buff")
+            name = str(extra.get("name") or "").strip()
+            desc = str(extra.get("desc") or "").strip()
             conflict_note = ""
+            if not name:
+                continue
+        else:
+            # 无对应中文文本的未知编码状态不再以「状态#xxxx」裸编号展示给玩家
+            continue
 
         out.append({
             "state_id": sid,
@@ -474,7 +523,7 @@ def _build_live_states(st: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _build_live_skills(st: dict[str, Any]) -> list[dict[str, Any]]:
-    """将实时状态机中的 learned_skills 经 skill_advisor 图鉴翻译为品质有序列表。"""
+    """将实时状态机中的 learned_skills 经 skill_advisor 图鉴翻译为品质有序列表（自动隐藏角色局外自带白天赋）。"""
     raw_skills = st.get("learned_skills") or ()
     out: list[dict[str, Any]] = []
     seen: set[int] = set()
@@ -487,6 +536,8 @@ def _build_live_skills(st: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         seen.add(sid)
         entry = skill_advisor.get_skill_entry(sid) or {}
+        if _is_innate_talent_white_skill(sid, entry):
+            continue
         name = str(entry.get("name") or f"技能#{sid}").strip()
         rarity = str(entry.get("rarity") or "白").strip() or "白"
         try:
@@ -5703,13 +5754,26 @@ class LiveMonitor:
                 if strat and self.tailer.last_train_cmds and len(self.tailer.last_train_cmds) == 6:
                     scored_live = lc.score_training_turn(st, self.tailer.last_train_cmds, strat)
                     for item in (scored_live or [])[:3]:
+                        cmd_obj = item.get("cmd") if isinstance(item.get("cmd"), dict) else {}
+                        raw_ev = item.get("score") if item.get("score") is not None else item.get("ev", 0.0)
+                        raw_fail = (
+                            cmd_obj.get("fail_rate")
+                            if cmd_obj.get("fail_rate") is not None
+                            else item.get("fail_rate", 0)
+                        )
+                        raw_ps = (
+                            cmd_obj.get("ps")
+                            if cmd_obj.get("ps") is not None
+                            else item.get("ps_cost", 0)
+                        )
+                        raw_tags = item.get("hud_tags") or item.get("tags") or []
                         train_top.append({
                             "idx": int(item.get("idx", 0)),
                             "name": item.get("name", ""),
-                            "ev": round(float(item.get("ev", 0.0)), 1),
-                            "fail_rate": int(item.get("fail_rate", 0)),
-                            "ps_cost": int(item.get("ps_cost", 0)),
-                            "tags": list(item.get("tags") or [])[:4],
+                            "ev": round(float(raw_ev or 0.0), 1),
+                            "fail_rate": int(raw_fail or 0),
+                            "ps_cost": int(raw_ps or 0),
+                            "tags": list(raw_tags)[:4],
                         })
                 is_sp_gasha_live = bool(
                     round_type == 1
@@ -5745,10 +5809,12 @@ class LiveMonitor:
                             next_action_summary = (wk.get("best_compact") or wk.get("headline") or "") + waka_tag
                         elif train_top:
                             top0 = train_top[0]
-                            next_action_summary = f"推荐训练：{top0['name']} (EV {top0['ev']:.0f}) · 🌴可野上外出{waka_tag}"
+                            act_lbl = "推荐休息" if int(top0.get("idx", 0)) == 0 else "推荐训练"
+                            next_action_summary = f"{act_lbl}：{top0['name']} (EV {top0['ev']:.0f}) · 🌴可野上外出{waka_tag}"
                 elif train_top:
                     top0 = train_top[0]
-                    next_action_summary = f"推荐训练：{top0['name']} (EV {top0['ev']:.0f})"
+                    act_lbl = "推荐休息" if int(top0.get("idx", 0)) == 0 else "推荐训练"
+                    next_action_summary = f"{act_lbl}：{top0['name']} (EV {top0['ev']:.0f})"
             except Exception:
                 pass
 

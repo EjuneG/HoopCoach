@@ -20,6 +20,7 @@ from .primitives import (
     get_blizzard_building_lv,
     get_blizzard_lamp_info,
     get_blizzard_store_eff_ppa,
+    get_effective_season_enhance_total_lv,
     has_next_week_note_egg_window,
 )
 from .strategy import (
@@ -143,6 +144,7 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     diner_lv: int = 0,
     lamp_3star: bool = False,
     use_w3_store_slope_for_w12: bool = False,
+    playoff_bonus_per_match: float = 0.0,
 ) -> Optional[float]:
     """
     雪原大师 ch6 雪灯祭跨周留金四段凹折线（全部经 _eval_keep_gold_pw4 与两位小数斜率构造，确保全局单调且整数网格严格凹）：
@@ -168,14 +170,18 @@ def calc_ch6_snow_lantern_keep_gold_ev(
     if week_no == 6 and (witch_active or arch_key == "store"):
         if g <= 0.0:
             return 0.0
-        passive_w7 = 210.0 + sat_allow
+        # W7 固定 3 场决赛 R43(70) + R45/R47(70 + 强化>=150 附加赛虚张声势 +40/场) + R48 周六补助
+        passive_w7 = 210.0 + 2.0 * max(0.0, float(playoff_bonus_per_match or 0.0)) + sat_allow
         base_w7_ppa = max(0, int(sppa_b2) - 30) if witch_active else min(55, max(0, int(sppa_b2)))
         ppa_adj = min(0.04, max(0.0, round(base_w7_ppa * 0.0012, 2)))
         c0 = 80.0
         if arch_key == "store":
             has_nayuki_w6 = float(store_disc_mult or 1.0) > 1.05
-            c1_gross = round((1420.0 if has_arashiyama else 860.0) * st_pay_scale)
-            c2_gross = round((2020.0 if has_arashiyama else 1200.0) * st_pay_scale)
+            # 2026-12-31 W6 满仓校准（19 局 ch6 2★名雪+0★岚山完赛分布：demand_w7 均值 1212.6 / 中位 1240，
+            # net_w7 中位 855 / P75 956）：c2_gross=1650*st_pay_scale (N2=1216) 精准锚定 W7 均值毛需求，
+            # 扣 passive_w7=320 后 c1=535 保底、c2=896 泄洪，r2 收柔至 0.70*r1 释放高加成街机且 0 误伤低金局
+            c1_gross = round((1160.0 if has_arashiyama else 780.0) * st_pay_scale)
+            c2_gross = round((1650.0 if has_arashiyama else 1120.0) * st_pay_scale)
             c1 = max(c0, float(c1_gross) - passive_w7)
             c2 = max(c1, float(c2_gross) - passive_w7)
             eff_mult_w7 = max(1.0, float(store_lineup_mult or 1.0)) * max(1.0, float(store_disc_mult or 1.0))
@@ -185,7 +191,7 @@ def calc_ch6_snow_lantern_keep_gold_ev(
             dyn_r1 = round(0.32 * (1.0 + base_w7_ppa / 100.0) * ext_mult_w7 * eff_mult_w7, 2)
             r1 = min(r1_cap_w6, max(round(0.44 + ppa_adj, 2), dyn_r1))
             r0 = min(r0_cap_w6, max(r1, round(r1 + 0.04, 2)))
-            r2 = min(r1, max(round(0.36 + ppa_adj, 2), round(r1 * 0.84, 2)))
+            r2 = min(r1, max(round(0.36 + ppa_adj, 2), round(r1 * 0.70, 2)))
             r3 = min(r2, 0.08)
         elif arch_key == "gacha":
             c1 = max(c0, 460.0 - passive_w7)
@@ -305,8 +311,8 @@ def calc_ch6_snow_lantern_keep_gold_ev(
             # 与 W6->W7 动态乘区/名雪反向满仓缩放/岚山扩仓严格对齐：首段保底 80 金护住下周买药缓冲，
             # c1/c2/r0/r1/r2/r3 全空间严格 >= W6，彻底消除 W5 < W6 倒挂，超满仓尾段温和收敛。
             c0 = max(need_120, 80.0) if has_note_floor else 80.0
-            c1_base = float(round((1380.0 if has_arashiyama else 820.0) * st_pay_scale))
-            c2_base = float(round((1980.0 if has_arashiyama else 1160.0) * st_pay_scale))
+            c1_base = float(round((1240.0 if has_arashiyama else 820.0) * st_pay_scale))
+            c2_base = float(round((1760.0 if has_arashiyama else 1160.0) * st_pay_scale))
             c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
             c2 = max(c1 + (260.0 if has_arashiyama else 220.0), c2_base - sat_deduct_st)
             r1 = r1_w5_st
@@ -420,8 +426,8 @@ def calc_ch6_snow_lantern_keep_gold_ev(
 
     if arch_key == "store":
         c0 = max(need_120, 80.0) if has_note_floor else 80.0
-        c1_base = float(round((1160.0 if has_arashiyama else 680.0) * st_pay_scale))
-        c2_base = float(round((1660.0 if has_arashiyama else 980.0) * st_pay_scale))
+        c1_base = float(round((1100.0 if has_arashiyama else 680.0) * st_pay_scale))
+        c2_base = float(round((1580.0 if has_arashiyama else 980.0) * st_pay_scale))
         c1 = max(c0 + 120.0, c1_base - sat_deduct_st)
         c2 = max(c1 + (240.0 if has_arashiyama else 220.0), c2_base - sat_deduct_st)
         r1 = r1_w4_st
@@ -486,7 +492,9 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         ch6_diner_lv = get_blizzard_building_lv(state, 22)
         _lamp_p = get_blizzard_lamp_info(state)
         ch6_lamp_3star = bool(_lamp_p["has_lamp"]) and int(_lamp_p["awake_level"]) >= 3
-        if arch_info[0] == "store" and (week_no in (1, 2, 3, 4, 5) or (week_no == 6 and ch6_witch_active)):
+        _enh_lv_p = get_effective_season_enhance_total_lv(state)
+        ch6_playoff_bonus_g = 40.0 if (_enh_lv_p is not None and _enh_lv_p >= 150) else 0.0
+        if arch_info[0] == "store":
             ch6_store_mult, ch6_store_disc, ch6_has_arashi = extract_ch6_store_keep_gold_meta(state, strategy)
         else:
             ch6_store_mult = 1.0
@@ -499,6 +507,7 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         ch6_store_extra_pct = 0
         ch6_diner_lv = 0
         ch6_lamp_3star = False
+        ch6_playoff_bonus_g = 0.0
         ch6_store_mult = 1.0
         ch6_store_disc = 1.0
         ch6_has_arashi = False
@@ -518,6 +527,7 @@ def build_keep_gold_precomp(state: dict, strategy: Optional[dict] = None) -> dic
         "ch6_store_extra_pct": ch6_store_extra_pct,
         "ch6_diner_lv": ch6_diner_lv,
         "ch6_lamp_3star": ch6_lamp_3star,
+        "ch6_playoff_bonus_g": ch6_playoff_bonus_g,
         "ch6_store_mult": ch6_store_mult,
         "ch6_store_disc": ch6_store_disc,
         "ch6_has_arashi": ch6_has_arashi,
@@ -576,6 +586,7 @@ def calc_keep_gold_ev(
         ch6_sppa_b2 = int(_precomp["ch6_sppa_b2"])
         ch6_diner_lv = int(_precomp["ch6_diner_lv"])
         ch6_lamp_3star = bool(_precomp["ch6_lamp_3star"])
+        ch6_playoff_bonus_g = float(_precomp.get("ch6_playoff_bonus_g", 0.0))
     else:
         is_bliz_ch6 = is_bliz_now and (cid_now == 6)
         if is_bliz_ch6:
@@ -585,12 +596,15 @@ def calc_keep_gold_ev(
             ch6_diner_lv = get_blizzard_building_lv(state, 22)
             _lamp_nc = get_blizzard_lamp_info(state)
             ch6_lamp_3star = bool(_lamp_nc["has_lamp"]) and int(_lamp_nc["awake_level"]) >= 3
+            _enh_lv_nc = get_effective_season_enhance_total_lv(state)
+            ch6_playoff_bonus_g = 40.0 if (_enh_lv_nc is not None and _enh_lv_nc >= 150) else 0.0
         else:
             ch6_witch_active = False
             ch6_fest_reachable = False
             ch6_sppa_b2 = 0
             ch6_diner_lv = 0
             ch6_lamp_3star = False
+            ch6_playoff_bonus_g = 0.0
     if (
         gold_task
         and gold_task.get("status") == 1
@@ -681,12 +695,13 @@ def calc_keep_gold_ev(
                     store_disc_mult=w6_st_disc,
                     has_arashiyama=w6_has_ar,
                     store_extra_effect_pct=w6_ext_pct,
+                    playoff_bonus_per_match=ch6_playoff_bonus_g,
                 )
                 if ch6_w6_nt is not None:
                     return ch6_w6_nt
             if is_bliz_ch6 and week_no >= 7 and exp_r >= 45 and arch_key == "store":
                 # 雪原大师 ch6 W7 终店待清仓窗（R45~R47，单轮 store_id=23 延至 R48/R49 终战前统一清仓）：
-                # 按真实剩余比赛金（不再重复扣已结算的 R43/R45 比赛金）与单轮终店容量/阵容动态乘区定价，
+                # 按真实剩余比赛金（不再重复扣已结算的 R43/R45 比赛金；强化>=150 附加赛每场 110 金）与单轮终店容量/阵容动态乘区定价，
                 # 防止 R46 末训前因现金估值过低而低价挥霍（R43/R44 保持原口径零漂移）。
                 if _precomp is not None:
                     w7_st_mult = float(_precomp.get("ch6_store_mult", 1.0))
@@ -697,7 +712,8 @@ def calc_keep_gold_ev(
                     w7_st_mult, w7_st_disc, w7_has_ar = extract_ch6_store_keep_gold_meta(state, strategy)
                     w7_ext_pct = max(0, int(state.get("store_extra_effect_pct", 0) or 0))
                 st_pay_scale_w7 = 1.0 / (1.0 + 0.65 * max(0.0, float(w7_st_disc or 1.0) - 1.0))
-                passive_w7_rem = sum(70.0 for mr in (45, 47) if exp_r < mr) + sat_allow
+                match_g_w7 = 70.0 + ch6_playoff_bonus_g
+                passive_w7_rem = sum(match_g_w7 for mr in (45, 47) if exp_r < mr) + sat_allow
                 base_w7_ppa = min(65, max(0, int(ch6_sppa_b2)))
                 ppa_adj_w7 = min(0.05, max(0.0, round(base_w7_ppa * 0.0012, 2)))
                 has_nayuki_w7 = float(w7_st_disc or 1.0) > 1.05
@@ -716,7 +732,7 @@ def calc_keep_gold_ev(
                 r2_w7 = min(r1_w7, max(round(0.36 + ppa_adj_w7, 2), round(r1_w7 * 0.84, 2)))
                 r3_w7 = min(r2_w7, 0.08)
                 return eval_keep_gold_pw4(g, c0_w7, c1_w7, c2_w7, r0_w7, r1_w7, r2_w7, r3_w7)
-            passive_w7 = 210.0 + sat_allow
+            passive_w7 = 210.0 + (2.0 * ch6_playoff_bonus_g if is_bliz_ch6 else 0.0) + sat_allow
             if arch_key == "store":
                 c1 = max(0.0, 680.0 - passive_w7)
                 c2 = max(c1, 1020.0 - passive_w7)
@@ -782,7 +798,7 @@ def calc_keep_gold_ev(
                     has_arashiyama=has_ar_ch6,
                     store_extra_effect_pct=ext_pct_ch6,
                     use_w3_store_slope_for_w12=bool(
-                        _ch6_w12_store_stat_fwd and week_no in (1, 2) and ch6_sppa_b2 < 40
+                        _ch6_w12_store_stat_fwd and week_no in (1, 2) and ch6_sppa_b2 < 20
                     ),
                 )
                 if ch6_st_ev is not None:
@@ -1089,6 +1105,7 @@ def calc_keep_gold_ev(
                 fest_reachable=True,
                 witch_active=True,
                 sppa_b2=ch6_sppa_b2,
+                playoff_bonus_per_match=ch6_playoff_bonus_g,
             )
             if ch6_w6_tr is not None:
                 return ch6_w6_tr
@@ -1098,7 +1115,7 @@ def calc_keep_gold_ev(
         #   防止 W6 周日抢购 0.333~0.400 常规书，保留预算进 W7 挑两轮店里的 +/++ 大件与短板维；
         # - 总 W7 金币 510~850（两店 0.333 常规属性书消化区）：边际 0.35 EV/金（W6 刷出 +/++ 大件或未过 1200 短板维仍可买）；
         # - 总 W7 金币 > 850（两店趋于饱和溢出）：边际衰减至 0.22 EV/金，允许提前清仓常规属性书避免带进结算浪费。
-        passive_w7 = 210.0 + sat_allow  # 下周3场比赛(3×70=210金) + R48周六补助
+        passive_w7 = 210.0 + (2.0 * ch6_playoff_bonus_g if is_bliz_ch6 else 0.0) + sat_allow  # 下周3场比赛(含ch6强化>=150附加赛+80) + R48周六补助
         extra_store_cap = 140.0 if arch_key == "store" else 0.0
         tier1_cap = max(0.0, 510.0 + extra_store_cap - passive_w7)
         tier2_cap = max(0.0, 850.0 + extra_store_cap - passive_w7)
@@ -1295,7 +1312,7 @@ def calc_weekday_store_stat_keep_gold_ev(
     - 仅对含名雪固定减价 (has_nayuki_st) 且可无损跨期平移至 W6/W7 高 PPA (+73%~+103%) 商店兑换的纯属性书，
       采用同源 W3 顺阶商店斜率与仓位（2★名雪+岚山 0.98/0.88/0.21，0★名雪 0.82，保留当周真实 need_120 底仓且全局严格凹），
       精准拦截低 PPA 下的 70~100 金低效大件（~0.88~0.98 EV/g）同时放行 15~30 金高 ROI 书与溢仓泄洪；
-    - 无名雪原价商店流（45/60 金蓝书本身仅 ~0.815 EV/g）、非 ch6、非商店流、W3+、高 PPA (sppa_b2 >= 40) 或 650 金任务期
+    - 无名雪原价商店流（45/60 金蓝书本身仅 ~0.815 EV/g）、非 ch6、非商店流、W3+、餐车已达 Lv.6 (sppa_b2 >= 20) 或 650 金任务期
       与 calc_keep_gold_ev 100% 比特一致。
     """
     return calc_keep_gold_ev(

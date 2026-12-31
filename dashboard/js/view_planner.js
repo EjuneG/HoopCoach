@@ -858,13 +858,13 @@ export function renderPlannerNotes(opts = {}) {
     if (!n.friend) return "";
     const srcShort = String(n.borrow_source_short || "");
     if (srcShort === "协") {
-      return `<span class="badge badge-borrow-guild" title="协会助战笔记">协·${esc(n.friend)}</span>`;
+      return `<span class="badge badge-borrow-guild" title="协会助战笔记">协会·${esc(n.friend)}</span>`;
     }
     if (srcShort === "友") {
-      return `<span class="badge badge-gold badge-borrow-diff" title="好友助战笔记">友·${esc(n.friend)}</span>`;
+      return `<span class="badge badge-gold badge-borrow-diff" title="好友助战笔记">好友·${esc(n.friend)}</span>`;
     }
     if (srcShort === "友·协") {
-      return `<span class="badge badge-gold badge-borrow-diff" title="同时在好友与协会列表可见">友协·${esc(n.friend)}</span>`;
+      return `<span class="badge badge-gold badge-borrow-diff" title="同时在好友与协会列表可见">好友/协会·${esc(n.friend)}</span>`;
     }
     return `<span class="badge badge-gold badge-borrow-diff">借:${esc(n.friend)}</span>`;
   };
@@ -1041,10 +1041,10 @@ export function renderPlannerEquips(opts = {}) {
     ? `${activeCapCheck.overflow_dims.slice(0, 2).map((d) => `${d.stat_name}残余撞顶约${Math.round(Number(d.ov_after_notes || 0))}`).join(" · ")}`
     : "当前配装在现有笔记池下存在高撞顶风险";
   const capWarnBadge = capWarnShort
-    ? ` <span class="badge badge-cap-warn" title="${esc(capWarnTip)}">${esc(capWarnShort)}</span>`
+    ? `<span class="badge badge-cap-warn" title="${esc(capWarnTip)}">${esc(capWarnShort)}</span>`
     : "";
-  const patHtml = (pat && pat.tag) || capWarnBadge
-    ? `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">${pat && pat.tag ? `<span class="badge badge-blue">${esc(pat.tag)}</span>` : ""}${capWarnBadge}</div>`
+  const patHtml = capWarnBadge
+    ? `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">${capWarnBadge}</div>`
     : "";
   swapContentSmoothly(host, () => {
     host.innerHTML = fallbackHint + patHtml + `<div class="equip-loadout-list">${list.map((it) => {

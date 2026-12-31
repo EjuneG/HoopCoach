@@ -122,7 +122,7 @@ class TestBlizzardCatalogData(unittest.TestCase):
         cat = cc.BLIZZARD_STORE_ITEM_CATALOG
         # 规模与来源标签不变量（替代手抄 96 个 ID 集合）
         self.assertGreaterEqual(len(cat), 90)
-        free_zero_ids = {31056, 31057, 31208, 31222, 31223, 31224, 31226}
+        free_zero_ids = {31056, 31057, 31208, 31222, 31223, 31224, 31226, 31227, 31228, 31229, 31231}
         for unknown_iid in (31999,):
             self.assertNotIn(unknown_iid, cat)
 
@@ -163,6 +163,10 @@ class TestBlizzardCatalogData(unittest.TestCase):
             31223: {"name": "神秘补给箱(随机+30)", "orig_price": 0, "gain": 30, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 3},
             31224: {"name": "神秘补给箱(随机+40)", "orig_price": 0, "gain": 40, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 4},
             31226: {"name": "神秘补给箱(随机+40)", "orig_price": 0, "gain": 40, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 4},
+            31227: {"name": "买5赠礼(随机+30)", "orig_price": 0, "gain": 30, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 2},
+            31228: {"name": "神秘补给箱(随机+45)", "orig_price": 0, "gain": 45, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 3},
+            31229: {"name": "豪华补给箱(随机+60)", "orig_price": 0, "gain": 60, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 4},
+            31231: {"name": "豪华补给箱(随机+60)", "orig_price": 0, "gain": 60, "is_free_gift": True, "uses_store_ppa": True, "ppa_bucket": 4},
             31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30, "mode": "rec_1", "uses_store_ppa": True, "ppa_bucket": 3},
             31202: {"orig_price": 150, "per_stat": 13, "uses_store_ppa": True, "ppa_bucket": 4},
             31007: {"per_stat": 3, "orig_price": 70},
@@ -244,13 +248,21 @@ class TestBlizzardCatalogData(unittest.TestCase):
         for unk_cid in (30055, 30060, 30203, 30204, 30205, 30206, 30207, 30999):
             self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(unk_cid), (None, 0))
             self.assertIsNone(cc.resolve_blizzard_gashapon_base_id(unk_cid))
-        # 31216 拉丝昆布汁已实锤入库
+        # 31216 拉丝昆布汁与 31220 苦荞茶已实锤入库
         kelp = cc.BLIZZARD_STORE_ITEM_CATALOG.get(31216)
         self.assertIsNotNone(kelp)
         self.assertEqual(kelp["name"], "拉丝昆布汁")
         self.assertEqual(kelp["orig_price"], 50)
         self.assertEqual(kelp["gain"], 55)
         self.assertEqual(kelp["ppa_bucket"], 4)
+
+        tea = cc.BLIZZARD_STORE_ITEM_CATALOG.get(31220)
+        self.assertIsNotNone(tea)
+        self.assertEqual(tea["name"], "苦荞茶")
+        self.assertEqual(tea["orig_price"], 100)
+        self.assertEqual(tea["gain"], 100)
+        self.assertEqual(tea["ps_cap_delta"], -10)
+        self.assertEqual(tea["ppa_bucket"], 4)
 
     def test_apply_blizzard_ppa_exact_math(self):
         # 31017 随机属性饮++ base=30, ppa=10%

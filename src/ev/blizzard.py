@@ -40,6 +40,7 @@ from .primitives import (
     get_blizzard_temperature,
     get_effective_season_enhance_total_lv,
     get_remaining_trains,
+    has_blizzard_onsen_r25_full_team,
     is_store_item_buyable,
     softplus,
 )
@@ -184,7 +185,10 @@ def calc_blizzard_temperature_ev(
     elif exp_r <= 19:
         typ_turn_ev = 84.0
     elif 22 <= exp_r <= 25:
-        typ_turn_ev = 108.0
+        if has_blizzard_onsen_r25_full_team(state):
+            typ_turn_ev = 148.0 if exp_r == 25 else 118.0
+        else:
+            typ_turn_ev = 108.0
     elif exp_r <= 33:
         typ_turn_ev = 96.0
     else:
@@ -1699,7 +1703,9 @@ def calc_blizzard_buy5_marginal_ev(
     endgame_r = 41 if cid == 7 else 43
     if exp_r < 36:
         return 0.0
-    gift_res = calc_shop_stat_item_ev(BLIZZARD_STORE_FREE_GIFT_ID, state, strategy=strategy)
+    _enh_lv = get_effective_season_enhance_total_lv(state)
+    _gift5_id = 31227 if (_enh_lv is not None and _enh_lv >= 190) else BLIZZARD_STORE_FREE_GIFT_ID
+    gift_res = calc_shop_stat_item_ev(_gift5_id, state, strategy=strategy)
     gift_ev = float(gift_res.get("ev", 0.0) or 0.0)
     if gift_ev <= 0.0:
         return 0.0

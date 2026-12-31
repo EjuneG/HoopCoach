@@ -78,7 +78,7 @@ def _resolve_ps_max(state: dict) -> int:
         raw_cap = int((state or {}).get("ps_max", 130) or 130)
     except (TypeError, ValueError):
         raw_cap = 130
-    return max(130, raw_cap)
+    return max(50, raw_cap)
 
 
 def validate_http_scorer_config(cfg: object) -> tuple[Optional[dict], list[str]]:

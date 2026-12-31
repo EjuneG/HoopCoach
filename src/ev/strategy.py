@@ -1082,22 +1082,18 @@ def get_passive_sat_allowance(
     include_friday_nogami: bool = True,
 ) -> float:
     """
-    计算每周固定被动金币补助（周六补助状态 + 非训练流和泉/野上周期进账）：
-    - 状态补助（全流派通用）：state_id=324(+120) / 492(+110) / 323(+80) / 322(+40)；
+    计算每周固定被动金币补助（周六补助多状态独立叠加 + 餐车 Lv.3 常驻 + 非训练流和泉/野上周期进账）：
+    - 状态补助（全流派通用，181 局全库实锤不同 ID 独立叠加）：
+      state_id=502(+140) / 324(+120) / 492(+110) / 323(+80) / 322(+40)；
     - 角色固有周期进账（仅在显式非训练流策略时叠加，严守 training_flow / strategy=None 0.000 零漂移）：
       * 1004 和泉香织：每周六 +25..40（2★ 心结 10042 再 +20），按主控 1.0 / 陪练 Lv1..5 (0.70..0.90) 折算；
       * 1037 野上泷：每周五额外出行 +15..25，按主控 / 陪练折算（include_friday_nogami=False 时不用于抵扣周六 #82 底仓）。
     """
     act_st = state.get("active_states") or ()
-    base_sat = (
-        140.0
-        if 502 in act_st
-        else (
-            120.0
-            if 324 in act_st
-            else (110.0 if 492 in act_st else (80.0 if 323 in act_st else (40.0 if 322 in act_st else 0.0)))
-        )
-    )
+    base_sat = 0.0
+    for _sid, _bonus in ((502, 140.0), (324, 120.0), (492, 110.0), (323, 80.0), (322, 40.0)):
+        if _sid in act_st:
+            base_sat += _bonus
     # 雪原餐车 Lv.3 常驻被动（9910303→9406513）：此后每个周六开局自动固定 +30 金（严守老剧本 ch5 零变更）
     if is_blizzard_chapter(state) and blizzard_has_building_lv(state, 22, 3):
         base_sat += float(BLIZZARD_BUILDING_LV3_PASSIVES[22]["sat_gold_bonus"])

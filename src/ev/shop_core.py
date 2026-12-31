@@ -33,6 +33,7 @@ from .constants import (
     UPGRADEABLE_STAMINA_ITEM_IDS,
 )
 from .primitives import (
+    calc_gasha_ps_cap_bonus,
     calc_raw_cap_headroom,
     calc_stat_gain_ev,
     classify_store_stat_tier,
@@ -220,7 +221,7 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
     """
     判定雪原商店 0 金增值赠礼/属性货或未收录 0 金商品当前是否处于「留至刷店前最后窗口吃更高加成后再同买」的延后窗：
     - 覆盖对象（均需雪原剧本、货架可购、0 金）：
-      1) 买满赠礼与特殊免费礼（31208 年货福袋 / 31222 买5赠礼 / 31223·31224·31226 神秘补给箱：is_free_gift + uses_store_ppa）；
+      1) 买满赠礼与特殊免费礼（31208 年货福袋 / 31222·31227 买5赠礼 / 31223·31224·31226·31228·31229·31231 补给箱：is_free_gift + uses_store_ppa）；
       2) 名雪减价至 0 金且 cat=='stat' 且 uses_store_ppa 的常规属性货（如 31015 偶然饮料等）；
       3) 白神 0★ 吃商店 PPA 属性组（30001..30007 白神的训练手册、30029..30035 白神的笔记）；
       4) 吃事件加成的 0 金送钱礼（白神 0★ 零用钱组 30015..30021 白神的馈赠 + 雪原 31056/31057 老板的赠礼/赠礼+：
@@ -2221,7 +2222,7 @@ def collect_blizzard_deferred_cash_gifts(
     - Tier 1: 纯送钱礼 31056 (+50) / 31057 (+80)
     - Tier 2: 白神的馈赠 30015..30021 (+60..+84)
     - Tier 3: 混合属性+送钱礼 31208 年货福袋 (+20，吃属性 PPA，仅 allow_ppa_mixed=True 时纳入)
-    严禁纳入纯属性礼 (31222/31223/31224/31226/30001..30007/30029..30035)、2★ 白神折 0 金商品、名雪折 0 金付费货或未收录 0 金新品。
+    严禁纳入纯属性礼 (31222/31223/31224/31226/31227/31228/31229/31231/30001..30007/30029..30035)、2★ 白神折 0 金商品、名雪折 0 金付费货或未收录 0 金新品。
     """
     st = state if isinstance(state, dict) else {}
     if not is_blizzard_chapter(st):
@@ -2566,6 +2567,57 @@ def calc_shop_bond_item_ev(
     }
 
 
+def calc_shop_ps_cap_delta_adjustment(
+    ps_cap_delta: int,
+    cnt: int,
+    state: dict,
+    strategy: Optional[dict],
+    rem_trains_now: int,
+) -> tuple[float, float]:
+    """计算商店道具永久精力上限增减（如雪原 #31220 苦荞茶 ps_cap_delta=-10）的独立 EV 调整与扣分。
+
+    严禁受商店流正面乘区放大，须在 calc_store_lineup_mult 之后独立结算：
+    1) 复用已校准的 calc_gasha_ps_cap_bonus 周期复利模型；
+    2) 当上限被压入低区 (<110) 时按每 10 点 +15%（封顶 2.0x）递增扣分，防早中期掏空蓄水池；
+    3) 若当下体力 > 新上限且仍有后续训练，额外计入超顶瞬时削体损失（决赛清仓 rem_trains_now==0 自动免扣）。
+    返回 (ev_delta, cap_penalty_ev)，其中扣分以正值记在 cap_penalty_ev、以负值记在 ev_delta。
+    """
+    delta = int(ps_cap_delta or 0)
+    if delta == 0 or rem_trains_now <= 0:
+        return 0.0, 0.0
+
+    strat_eff = strategy if strategy is not None else get_default_strategy()
+    exp_r_cap = max(1, infer_exp_round(state))
+    week_no_cap = min(7, (exp_r_cap - 1) // 7 + 1)
+    is_wk_cap = (exp_r_cap % 7) in (6, 0)
+    cur_ps_cap = int(state.get("ps", 0) or 0)
+    cur_cap_sim = get_ps_max(state)
+    ev_delta = 0.0
+    cap_penalty_ev = 0.0
+    for _ in range(max(1, int(cnt or 1))):
+        if delta < 0:
+            cap_drop = abs(delta)
+            new_cap = max(0, cur_cap_sim - cap_drop)
+            base_pen = calc_gasha_ps_cap_bonus(cap_drop, state, week_no_cap, rem_trains_now)
+            if base_pen > 0.0 and new_cap < 110:
+                low_cap_mult = min(2.0, 1.0 + 0.15 * ((110.0 - float(new_cap)) / 10.0))
+                base_pen = round(base_pen * low_cap_mult, 1)
+            cap_penalty_ev += base_pen
+            if cur_ps_cap > new_cap:
+                spill_ev = calc_stamina_potential_delta(
+                    cur_ps_cap, new_cap, state, is_weekend=is_wk_cap, strategy=strat_eff
+                )
+                cap_penalty_ev += max(0.0, -spill_ev)
+                cur_ps_cap = new_cap
+            cur_cap_sim = new_cap
+        else:
+            ev_delta += calc_gasha_ps_cap_bonus(delta, state, week_no_cap, rem_trains_now)
+            cur_cap_sim += delta
+    if cap_penalty_ev > 0.0:
+        ev_delta -= cap_penalty_ev
+    return ev_delta, cap_penalty_ev
+
+
 def calc_shop_stat_item_ev(
     iid: int,
     state: dict,
@@ -2715,6 +2767,12 @@ def calc_shop_stat_item_ev(
             upgrade_jump_override=up_jump_ov,
         )
 
+    ps_cap_delta = int(meta.get("ps_cap_delta", 0) or 0)
+    cap_ev_delta, cap_penalty_ev = calc_shop_ps_cap_delta_adjustment(
+        ps_cap_delta, cnt, state, strat_eff, rem_trains_now
+    )
+    tot_ev += cap_ev_delta
+
     raw_tot = (eff_per_stat * 6 if mode == "all_6" else (eff_per_stat * 2 if mode in ("rec_2", "dual_observed") else eff_raw_per)) * max(1, cnt)
     real_disp = int(round(tot_real)) if abs(tot_real - round(tot_real)) < 0.05 else round(tot_real, 1)
     has_real_ppa_boost = (
@@ -2738,12 +2796,17 @@ def calc_shop_stat_item_ev(
         st_nm = STAT_NAMES.get(st_id, "属性")
         tag = f"+{raw_tot}{st_nm}·实+{real_disp}{ppa_sfx}" if real_disp < raw_tot else f"+{raw_tot}{st_nm}{ppa_sfx}"
 
+    if ps_cap_delta != 0:
+        cap_tot = ps_cap_delta * max(1, cnt)
+        tag += f"·上限{cap_tot:+d}"
+
     return {
         "ev": round(tot_ev, 1),
         "real_gain": tot_real,
         "raw_gain": raw_tot,
         "next_props": sim_p,
         "tag": tag,
+        "ps_cap_penalty": round(cap_penalty_ev, 1),
     }
 
 

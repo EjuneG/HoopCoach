@@ -98,7 +98,8 @@ class TestTiebaFeedbackUpgrades(unittest.TestCase):
         self.assertNotIn("<span", report)
 
         hud_markup, icons = eq_adv.format_equip_advice_hud_markup(1002)
-        self.assertIn("分布：", hud_markup)
+        self.assertNotIn("分布：", hud_markup)
+        self.assertNotIn("阵型", hud_markup)
         self.assertNotIn("半集中", hud_markup)
         self.assertTrue(len(icons) >= 4)
 

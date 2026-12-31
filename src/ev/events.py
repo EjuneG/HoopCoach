@@ -77,7 +77,7 @@ def classify_shared_story_event(ev_id: str, ev_name: str, state: dict = None) ->
                 R36 许愿 "wish_r36"、角色/经理技能事件 "skill_event"、雪原抗寒 "blizzard_skill_event"），
                 必须先于 910xxxx 心愿兜底判定，防止新角色编入 910xxxx 号段的 R10/R30 固定事件（如 9104720 日向巡圣诞事件）被截胡；
     - 优先级 2：91xxxx / 910xxxx 角色专属心愿链 ("char_wish")；
-    - 优先级 3：全角色统一结构的通用事件模板（加练事件 "extra_train"、器材冒头事件 "equip_burst"、球星卡日常 "card_daily"）。
+    - 优先级 3：全角色统一结构的通用事件模板（加练事件 "extra_train"、普通训练失败 "train_fail"、器材冒头事件 "equip_burst"、球星卡日常 "card_daily"）。
     """
     eid_str = str(ev_id or "").strip()
     eid_num = int(eid_str) if eid_str.isdigit() else 0
@@ -116,7 +116,14 @@ def classify_shared_story_event(ev_id: str, ev_name: str, state: dict = None) ->
     if (910000 <= eid_num <= 919999) or (9100000 <= eid_num <= 9199999):
         return "char_wish"
 
-    # 5. 加练事件（注意：老角色多为 1=婉拒+10体/2=陪练，20090+ 新角色部分反序，由对偶补全保序）
+    # 5. 普通「训练失败」事件（全角色统一结构，不含「训练大失败」）：
+    # 实机跨 5 角色 10/10 样本：选项 1 稳回精力 +10；
+    # 实机跨 5 角色 4 条非零样本（2 胜 +20 [eff=3] / 2 负 -20,-10 [eff=2]）：选项 2 概率多回精力 / 失败扣精力。
+    # 注意：「训练大失败」（如 5300212 选项 1 仅 +5）数值不同，不混入本模板。
+    if "训练失败" in ename and "大失败" not in ename:
+        return "train_fail"
+
+    # 5.5 加练事件（注意：老角色多为 1=婉拒+10体/2=陪练，20090+ 新角色部分反序，由对偶补全保序）
     if "加练事件" in ename or ("失败" not in ename and ((15000 <= eid_num <= 15099) or (20080 <= eid_num <= 20150))):
         return "extra_train"
 
@@ -281,6 +288,37 @@ def infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict =
             "must_pick_skill": True,
             "label": "选项2(剧本抗寒技能·踏雪游龙)",
         })
+    elif shared_kind == "train_fail":
+        # 普通「训练失败」通用双分支（跨 150xx / 5200xxx / 5300xxx 全号段 11 事件 0 反序）：
+        # - 选项 1（稳健）：跨 5 角色 10/10 实测严格为 ⚡精力+10（无属性/金币）；
+        # - 选项 2（概率搏命）：跨 5 角色 4 条非零样本 2 胜(+20, eff=3) / 2 负(-20, eff=2; -10)，
+        #   采用实测中值先验 win_rate=0.50 (+20 / -20) 估价并标记 prob_unverified=True，
+        #   避免单次成功样本（如 15005/15038）污染成必回 +20 误导低体赌命；保留既有 count 统计。
+        existing.setdefault("1", {"count": 0, "effect_id": None, "ps": 10, "coins": 0, "props": {}, "max_props": {}})
+        existing["1"].update({
+            "ps": 10,
+            "coins": 0,
+            "props": {},
+            "max_props": {},
+            "label": "选项1(稳健回体·⚡+10)",
+        })
+        existing["1"].pop("win_rate", None)
+        existing["1"].pop("fail_ps", None)
+        existing["1"].pop("prob_unverified", None)
+        existing["1"].pop("est_stat_ev", None)
+
+        existing.setdefault("2", {"count": 0, "effect_id": None, "ps": 20, "coins": 0, "props": {}, "max_props": {}})
+        existing["2"].update({
+            "ps": 20,
+            "coins": 0,
+            "props": {},
+            "max_props": {},
+            "win_rate": 0.50,
+            "fail_ps": -20,
+            "prob_unverified": True,
+            "label": "选项2(概率⚡+20 / 失败⚡-20)",
+        })
+        existing["2"].pop("est_stat_ev", None)
     elif shared_kind == "extra_train":
         # 加练事件实测规律（18/18 角色全命中）：
         # - ID <= 20089（15001~15046 及 20082~20088）：选项 1=婉拒加练(⚡精力+10, eff=392)，选项 2=陪同加练(💪推荐属性+10, eff=439)；
@@ -1277,6 +1315,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         chain_ev = float(b_info.get("chain_ev", 0.0) or 0.0)
         win_rate = float(b_info.get("win_rate", 1.0) or 1.0)
         fail_ps = int(b_info.get("fail_ps", 0) or 0)
+        prob_unverified = bool(b_info.get("prob_unverified", False))
         cnt = int(b_info.get("count", 0) or 0)
         label = b_info.get("label", f"选项 {b_idx}")
 
@@ -1287,6 +1326,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         #    平日训前剧情事件发生在当天训练之前，传入 pre_train_buffer=22 避免每晚自动回体与次日撞顶误杀
         supply_vps_scale = get_weekday_supply_vps_scale(strategy)
         ev_pre_train_buf = 22 if int(state.get("round_type", 1) or 1) == 1 else 0
+        is_prob_ps_gain = bool(b_ps > 0 and win_rate < 1.0 and not b_props and not int(b_info.get("random_prop", 0) or 0))
         if b_ps > 0:
             eff_ps = min(b_ps, max(0, ps_cap - ps))
             over_ps = b_ps - eff_ps
@@ -1315,7 +1355,8 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 if (ev_work_prof.get("active") and eff_ps > 0)
                 else 0.0
             )
-            ev_score += ps_delta_ev + gold_task_ps_bonus + ev_work_ps_bonus
+            ps_total_ev = ps_delta_ev + gold_task_ps_bonus + ev_work_ps_bonus
+            ev_score += (ps_total_ev * win_rate) if is_prob_ps_gain else ps_total_ev
             bank_tag = (
                 f"(店免+{store_free_bank_ps})"
                 if (store_free_bank_ps > 0 and (raw_ps_delta_ev - ps_delta_ev) >= 2.0)
@@ -1326,10 +1367,15 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
                 if (story_fri_camp_heal > 0 and not bank_tag and (raw_ps_delta_ev - ps_delta_ev) >= 2.0)
                 else ""
             )
+            prob_prefix = (
+                ("🎲概率" if prob_unverified else f"🎲{int(round(win_rate * 100))}%")
+                if is_prob_ps_gain
+                else ""
+            )
             if over_ps > 0:
-                eff_parts.append(f"⚡精力+{b_ps}(实回+{eff_ps},溢出{over_ps}!){bank_tag}{camp_tag}")
+                eff_parts.append(f"{prob_prefix}⚡精力+{b_ps}(实回+{eff_ps},溢出{over_ps}!){bank_tag}{camp_tag}")
             else:
-                eff_parts.append(f"⚡精力+{b_ps}(➔{ps + eff_ps}){bank_tag}{camp_tag}")
+                eff_parts.append(f"{prob_prefix}⚡精力+{b_ps}(➔{ps + eff_ps}){bank_tag}{camp_tag}")
         elif b_ps < 0:
             ps_delta_ev, _ = calc_story_stamina_ev_with_store_bank(
                 ps,
@@ -1476,7 +1522,10 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             eff_ps_after_fail = ps + fail_ps + store_free_bank_ps
             low_ps_risk_unit = 8.0 if (eff_ps_after_fail < 55) else (3.0 if (ps + store_free_bank_ps) < 70 else 0.0)
             ev_score += fail_prob * (fail_ps_ev - low_ps_risk_unit)
-            eff_parts.append(f"{int(round(fail_prob * 100))}%失败⚡{fail_ps}(➔{max(0, ps + fail_ps)})")
+            if prob_unverified:
+                eff_parts.append(f"失败⚡{fail_ps}(➔{max(0, ps + fail_ps)})")
+            else:
+                eff_parts.append(f"{int(round(fail_prob * 100))}%失败⚡{fail_ps}(➔{max(0, ps + fail_ps)})")
 
         def _calc_single_cap_ev(kid: int, val: int):
             cap_ev, p_hit_cur = calc_cap_gain_ev_single(

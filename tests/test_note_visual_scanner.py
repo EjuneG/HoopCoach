@@ -472,6 +472,114 @@ class TestFourIronLawsAndThreeLayerMerge(unittest.TestCase):
             self.assertEqual(restored["special_entries"][0]["name"], "三分狙击")
             self.assertEqual(restored["missed_sweep_days"], [])
 
+    def test_borrow_avatar_misread_protected_by_exact_stats_and_promoted_by_log_gt(self):
+        """
+        回归 Issue #68：
+        1. 借用池已有同好友 log_gt 真值卡（1007 闪堂 518，弹跳+75 / 运控上限+124）时，
+           纯正面视觉扫卡误识头像为 1011 羽田 518 但正面双属性数值完全一致，绝不踢出 log_gt 改换错角；
+        2. 同好友换了一张双属性不同的同分 518 卡时，仍正常按换卡更新；
+        3. 若视觉误识临时卡 v_borrow_* (1011) 先入池，后续日志捕获同好友同分同双属性 log_gt (1007)，
+           promote_visual_notes_in_pool 原地升格纠偏 actor_id 为 1007 并清理临时卡。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_file = os.path.join(tmp, "note_pool.json")
+            gt_518 = {
+                "note_id": 777000518,
+                "actor_id": 1007,
+                "actor_name": "闪堂",
+                "rank": 6,
+                "score": 518,
+                "friend": "老王隔壁家",
+                "borrow_sources": ["friend"],
+                "last_seen": "12_31___10_00_00___log.txt",
+                "precision_layer": "log_gt",
+                "stat_bonuses": {"104": 75},
+                "cap_bonuses": {"105": 124},
+                "harmony_targets": {"1006": 1},
+            }
+            seed = {
+                "owned_actors": [1006],
+                "own_notes": {},
+                "borrowed_notes": {"777000518": gt_518},
+                "archived_ids": [],
+                "scanned_logs": {},
+                "dirty_events": [],
+                "bucket_sweeps": {},
+                "nickname_bindings": {},
+                "soft_archived_own": {},
+                "soft_archived_borrowed": {},
+            }
+            with open(pool_file, "w", encoding="utf-8") as f:
+                json.dump(seed, f, ensure_ascii=False)
+
+            # 1) 纯正面扫卡误识头像为 1011，但同好友+同分+同双属性：必须命中原 log_gt，保留 actor_id=1007
+            na.merge_visual_note_scan(
+                [{
+                    "actor_id": 1011,
+                    "actor_name": "羽田",
+                    "score": 518,
+                    "rank": 6,
+                    "friend": "老王隔壁家",
+                    "borrow_sources": ["friend"],
+                    "stat_bonuses": {"104": 75},
+                    "cap_bonuses": {"105": 124},
+                }],
+                bucket="friend",
+                authoritative_sweep=True,
+                sweep_date="2026-12-31",
+                pool_file=pool_file,
+            )
+            p1 = na.load_note_pool(pool_file)
+            self.assertEqual(list(p1["borrowed_notes"].keys()), ["777000518"])
+            self.assertEqual(p1["borrowed_notes"]["777000518"]["actor_id"], 1007)
+            self.assertEqual(p1["borrowed_notes"]["777000518"]["precision_layer"], "log_gt")
+
+            # 2) 同好友真的换了一张双属性不同的同分 518 卡：正常换卡更新
+            na.merge_visual_note_scan(
+                [{
+                    "actor_id": 1011,
+                    "actor_name": "羽田",
+                    "score": 518,
+                    "rank": 6,
+                    "friend": "老王隔壁家",
+                    "borrow_sources": ["friend"],
+                    "stat_bonuses": {"101": 75},
+                    "cap_bonuses": {"103": 124},
+                }],
+                bucket="friend",
+                sweep_date="2026-12-31",
+                pool_file=pool_file,
+            )
+            p2 = na.load_note_pool(pool_file)
+            self.assertNotIn("777000518", p2["borrowed_notes"])
+            self.assertEqual(len(p2["borrowed_notes"]), 1)
+            new_only = next(iter(p2["borrowed_notes"].values()))
+            self.assertEqual(new_only["actor_id"], 1011)
+
+            # 3) 视觉误识临时卡先入池，后续日志真值捕获后原地升格纠偏为 1007 并保留来源元数据
+            borrowed_mix = {
+                "v_borrow_wrong_1011": {
+                    "note_id": "v_borrow_wrong_1011",
+                    "actor_id": 1011,
+                    "actor_name": "羽田",
+                    "rank": 6,
+                    "score": 518,
+                    "friend": "老王隔壁家",
+                    "borrow_sources": ["guild"],
+                    "precision_layer": "visual_front",
+                    "visual_seen_at": 1735600000.0,
+                    "stat_bonuses": {"104": 75},
+                    "cap_bonuses": {"105": 124},
+                },
+                "777000518": dict(gt_518, borrow_sources=[]),
+            }
+            promo = na.promote_visual_notes_in_pool({}, borrowed_mix)
+            self.assertEqual(promo["promoted_borrow"], [("v_borrow_wrong_1011", "777000518")])
+            self.assertEqual(list(borrowed_mix.keys()), ["777000518"])
+            self.assertEqual(borrowed_mix["777000518"]["actor_id"], 1007)
+            self.assertIn("guild", borrowed_mix["777000518"]["borrow_sources"])
+            self.assertEqual(borrowed_mix["777000518"]["visual_seen_at"], 1735600000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

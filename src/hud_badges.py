@@ -52,7 +52,7 @@ DEFAULT_Q_AVATAR_CHAR_ID = 1001  # 默认降级角色：澪奈
 # ── 新赛季「雪原越冬合训 (blizzard)」常量与视图集合（与 edu_state_machine / coach_catalogs 对齐，零反向 import） ──
 BLIZZARD_CHAPTER_IDS: frozenset[int] = frozenset((6, 7))  # 7=普通(43R), 6=大师(49R)
 BLIZZARD_STORE_FREE_GIFT_ID: int = 31222
-BLIZZARD_STORE_FREE_GIFT_IDS: frozenset[int] = frozenset((31208, 31222, 31223, 31224, 31226))
+BLIZZARD_STORE_FREE_GIFT_IDS: frozenset[int] = frozenset((31208, 31222, 31223, 31224, 31226, 31227, 31228, 31229, 31231))
 BLIZZARD_STORE_FREE_GIFT_THRESHOLD: int = 5
 BLIZZARD_LAMP_CFG_ID: int = 11010
 BLIZZARD_NOTE_EGG_CFG_IDS: frozenset[int] = frozenset((30052, 30120))
@@ -192,10 +192,15 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31208: {"name": "年货福袋", "cat": "stat", "orig_price": 0, "is_free_gift": True, "gold_gain": 20},
     31212: {"name": "巧克力夹心薄饼", "cat": "stamina", "orig_price": 130, "ps": 120, "stat_delta": 30},
     31216: {"name": "拉丝昆布汁", "cat": "stat", "orig_price": 50},
+    31220: {"name": "苦荞茶", "cat": "stat", "orig_price": 100, "ps_cap_delta": -10},
     31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31224: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
     31226: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31227: {"name": "买5赠礼(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31228: {"name": "神秘补给箱(随机+45)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31229: {"name": "豪华补给箱(随机+60)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31231: {"name": "豪华补给箱(随机+60)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
 }
 # 由内联回退表派生原价兜底（仅在 item["orig_price"] 为 None 且 catalog 未提供 orig_price 时查询）
 BLIZZARD_DEFAULT_ORIG_PRICES: dict[int, int] = {
@@ -3441,6 +3446,8 @@ def resolve_story_option_layout(ev_id: Any, ev_name: str, n_opts: int) -> str:
     ename_s = str(ev_name or "").strip()
     if (
         eid_s in _VERTICAL_TWO_OPTION_STORY_IDS
+        or ("训练失败" in ename_s)
+        or ("训练大失败" in ename_s)
         or (910000 <= eid_num <= 919999)
         or (9100000 <= eid_num <= 9199999)
         or (
@@ -3494,6 +3501,7 @@ def _format_story_badge_effect(raw_effects: str, max_len: int = 22) -> str:
     # 3) 金币底仓与概率失败精简
     txt = txt.replace("(保120金笔记底仓)", "(保底仓)").replace("(补120金笔记底仓)", "(补底仓)")
     txt = re.sub(r"，(\d+%)失败精力(-\d+)", r" / \1\2体", txt)
+    txt = re.sub(r"，失败(?:精力)?(-\d+)(?:\(➔\d+\))?", r" / 失败\1体", txt)
     txt = txt.replace("，", " ")
 
     if len(txt) <= max_len:

@@ -259,6 +259,49 @@ def is_blizzard_wish_gated(state: Optional[dict]) -> bool:
     return enh_lv < 210
 
 
+def has_blizzard_onsen_r25_full_team(state: Optional[dict]) -> bool:
+    """
+    雪原 200 级口哨强化节点：温泉合宿最后一个可训练回合（exp_round=25 周四）全体 4 名队友必出现在所有训练选项上。
+    严格隔离老剧本 ch5、未观测强化等级（None）与 <200 级对局（恒返 False，零漂移）。
+    """
+    if not is_blizzard_chapter(state):
+        return False
+    enh_lv = get_effective_season_enhance_total_lv(state)
+    return enh_lv is not None and enh_lv >= 200
+
+
+def get_blizzard_onsen_r25_ps_req(state: Optional[dict]) -> tuple[int, int]:
+    """
+    返回雪原 200 级温泉周四（R25 全员上阵）1~5 号训练的硬性耗体与安全进场体力线 (r25_cost, r25_safe_ps)：
+    - 实机耗体公式：Lv5 温泉基础 -30 + 4 名队友 -15 = -45（协助卡减耗 -2 为 -43）；
+    - 若已挂载覆盖至 R25 的省体牛奶（303/304），耗体按 ×0.55 折至 ~25；
+    - 2★~3★ 薪火之灯（-15% 失败率减免）安全后余体缓冲 +15（无牛奶安全线 60 体），
+      无灯或 0★~1★ 低星灯缓冲 +25（无牛奶安全线 70 体）；下限不低于常规 55 体。
+    """
+    if not isinstance(state, dict):
+        return 45, 60
+    exp_r = infer_exp_round(state)
+    act_st = state.get("active_states") or ()
+    st_rounds = state.get("state_rounds") or {}
+    need_days = max(1, 25 - exp_r + 1) if exp_r <= 25 else 1
+    milk_covers_r25 = False
+    for sid in (303, 304):
+        if sid in act_st:
+            rem_r = st_rounds.get(sid)
+            if rem_r is None or int(rem_r or 0) >= need_days:
+                milk_covers_r25 = True
+                break
+    r25_cost = int(round(45 * (0.55 if milk_covers_r25 else 1.0)))
+    lamp_info = get_blizzard_lamp_info(state)
+    raw_lamp_lv = state.get("lamp_awake_level")
+    is_low_or_no_lamp = (not lamp_info.get("has_lamp")) or (
+        raw_lamp_lv is not None and int(raw_lamp_lv) <= 1
+    )
+    end_buf = 25 if is_low_or_no_lamp else 15
+    r25_safe_ps = r25_cost + end_buf
+    return r25_cost, r25_safe_ps
+
+
 def get_blizzard_lamp_info(state: dict) -> dict:
     """统一读取雪原 11010 薪火之灯状态（星级/突破/熟度/已触发事件/下一个排队事件）。"""
     sup_tram = state.get("supactor_trammel") or {}
@@ -1243,7 +1286,7 @@ def format_hud_turn_header(state: dict) -> str:
 def classify_store_stat_tier(meta: Optional[dict]) -> str:
     """区分商店属性道具品质档位：high(金/++ /大补给)、mid(紫/+ /中补给)、low(蓝/基础/小补给)。"""
     name = str((meta or {}).get("name") or "")
-    if name.endswith("++") or "大补给" in name or "三明治" in name:
+    if name.endswith("++") or "大补给" in name or "三明治" in name or "苦荞茶" in name:
         return "high"
     if name.endswith("+") or "中补给" in name or "补给箱" in name:
         return "mid"

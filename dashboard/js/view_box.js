@@ -726,16 +726,17 @@ function _renderBoxSubTabContent() {
     };
     const formatBorrowFriendCell = (n) => {
       const srcs = Array.isArray(n.borrow_sources) ? n.borrow_sources : [];
-      const srcTag = srcs.includes("friend") && srcs.includes("guild")
-        ? "好友·协会"
-        : (srcs.includes("guild") ? "协会" : "");
+      const hasF = srcs.includes("friend");
+      const hasG = srcs.includes("guild");
+      const srcTag = hasF && hasG ? "好友/协会" : (hasG ? "协会" : (hasF ? "好友" : ""));
+      const srcCls = hasG && !hasF ? "badge badge-borrow-guild" : "badge";
       const rawFr = String(n.friend || "").trim();
       const isFp = rawFr.startsWith("v_nick_");
       const dispFr = isFp ? `待识名#${rawFr.slice(7, 11)}` : (rawFr || "好友");
       const tipAttr = isFp
         ? ` title="${esc(`视觉指纹槽位 (${rawFr})：当前环境未识出昵称文本，重扫或借卡上场一次后自动替换为真名`)}"`
         : "";
-      return `<span class="badge ${isFp ? "badge-muted" : "badge-gold"}"${tipAttr}>${esc(dispFr)}</span>${srcTag ? ` <span class="badge">${esc(srcTag)}</span>` : ""}`;
+      return `<span class="badge ${isFp ? "badge-muted" : "badge-gold"}"${tipAttr}>${esc(dispFr)}</span>${srcTag ? ` <span class="${srcCls}">${esc(srcTag)}</span>` : ""}`;
     };
     const archiveTip = tab === "bor_notes" ? "标记好友已换下并归档" : "标记已分解/不再使用并归档";
     host.innerHTML = noteToolbarHtml + `

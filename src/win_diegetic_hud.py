@@ -1052,8 +1052,6 @@ def render_pregame_card_rgba(
     rows = [r for r in (card.get("rows") or []) if isinstance(r, dict)][:2]
     note_hint = _strip_unsupported_emoji(str(card.get("note_hint") or "").strip())
     equip_items = [it for it in (card.get("equip_items") or []) if isinstance(it, dict)][:5]
-    formation_short = _strip_unsupported_emoji(str(card.get("formation_short") or "").strip())
-    formation_tone = str(card.get("formation_tone") or "neutral")
     wish_short = _strip_unsupported_emoji(str(card.get("wish_short") or "").strip())
     is_generic_equip = bool(card.get("is_generic_equip", False))
     alerts = [
@@ -1081,6 +1079,8 @@ def render_pregame_card_rgba(
                 r.get("right_score"),
                 r.get("right_tag") or "",
                 r.get("right_is_borrow"),
+                r.get("borrow_source") or "",
+                r.get("borrow_source_long") or "",
                 r.get("friend"),
                 r.get("superpower"),
             )
@@ -1098,8 +1098,6 @@ def render_pregame_card_rgba(
             )
             for it in equip_items
         ),
-        formation_short,
-        formation_tone,
         wish_short,
         is_generic_equip,
         tuple((a["tone"], a["text"]) for a in alerts),
@@ -1190,6 +1188,15 @@ def render_pregame_card_rgba(
         left_tag = _strip_unsupported_emoji(str(r.get("left_tag") or "").strip())
         right_tag = _strip_unsupported_emoji(str(r.get("right_tag") or "").strip())
         right_is_b = bool(r.get("right_is_borrow", False))
+        borrow_src_raw = _strip_unsupported_emoji(str(r.get("borrow_source") or r.get("borrow_source_long") or "").strip())
+        if borrow_src_raw in ("协", "协会"):
+            borrow_src_lbl, borrow_src_fg = "协会", "#B45309"
+        elif borrow_src_raw in ("友", "好友"):
+            borrow_src_lbl, borrow_src_fg = "好友", "#047857"
+        elif borrow_src_raw in ("友·协", "好友·协会", "好友/协会"):
+            borrow_src_lbl, borrow_src_fg = "好友/协会", "#047857"
+        else:
+            borrow_src_lbl, borrow_src_fg = "", ""
         friend_s = _strip_unsupported_emoji(str(r.get("friend") or "").strip())
         sp_s = _strip_unsupported_emoji(str(r.get("superpower") or "").strip())
 
@@ -1207,7 +1214,12 @@ def render_pregame_card_rgba(
             runs.append((f" {right_sc}", "#64748B", 0.86, False))
         if right_tag:
             runs.append((f"·{right_tag}", "#0369A1", 0.84, True))
-        if friend_s:
+        if right_is_b and borrow_src_lbl:
+            runs.append((" · ", "#94A3B8", 0.86, False))
+            runs.append((f"[{borrow_src_lbl}]", borrow_src_fg, 0.84, True))
+            if friend_s:
+                runs.append((f" {friend_s}", "#526585", 0.86, False))
+        elif friend_s:
             runs.append((f" · {friend_s}", "#526585", 0.86, False))
 
         mw, mh, mtop = _measure_runs(pdraw, runs, row_px, black=False)
@@ -1301,15 +1313,10 @@ def render_pregame_card_rgba(
     if measured_eqs:
         total_eq_w += eq_gap * (len(measured_eqs) - 1) + pad_x * 2
 
-    # 4. 测量底栏（阵型 ｜ 星愿 + 可选预警行）
+    # 4. 测量底栏（通用推荐 / 星愿 + 可选预警行；已移除过时的配装阵型展示）
     foot_runs: list[tuple[str, str, float, bool]] = []
     if is_generic_equip:
-        gen_txt = f"通用毕业 5 卡推荐 · 阵型 {formation_short}" if formation_short else "通用毕业 5 卡推荐"
-        foot_runs.append((gen_txt, "#1D4ED8", 1.0, True))
-    elif formation_short:
-        foot_runs.append(("阵型 ", "#64748B", 1.0, False))
-        pat_fg = "#047857" if formation_tone == "green" else "#1E293B"
-        foot_runs.append((formation_short, pat_fg, 1.0, True))
+        foot_runs.append(("通用毕业 5 卡推荐", "#1D4ED8", 1.0, True))
     if wish_short:
         if foot_runs:
             foot_runs.append(("   |   ", "#CBD5E1", 0.95, False))

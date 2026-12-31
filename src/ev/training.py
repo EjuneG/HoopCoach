@@ -25,11 +25,13 @@ from .primitives import (
     calc_raw_cap_headroom,
     calc_train_cap_proximity_mult,
     calc_train_fail_penalty,
+    get_blizzard_onsen_r25_ps_req,
     get_days_until_shop_refresh,
     get_remaining_trains,
     get_store_item_meta,
     get_store_potion_effective_ps,
     get_whistle_step,
+    has_blizzard_onsen_r25_full_team,
     has_doumeki_in_lineup,
     has_doumeki_star2,
     is_non_crit_equip,
@@ -845,6 +847,76 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
             if sat_passive_risk >= 18.0:
                 hud_tags.append(f"周六破{lineup_ps_thresh}体")
 
+    # 雪原 200 级口哨·温泉周三 (R24) 前夜留体风险前瞻（与百目鬼周六加训 sat_risk_ev 严格同构，覆盖 1~6 号全部训练）：
+    # - 仅在雪原 200+ 级强化且 exp_r == 24 时生效（<200 级、未观测与老剧本 ch5 严格零漂移）；
+    # - 次日 R25 全体 4 队友必上阵，1~5 号硬性耗体 -45（牛奶覆盖时 -25），若 R24 训后预计进场体力跌破安全线，
+    #   将面临丢掉 R25 专属超额爆发的连续单调风险（上限 95 EV，不重复计入 V_ps 普通断体斜率）；
+    # - 若已挂覆盖 R25 的神之庇佑 (state_id=205, round_num>=2) 则完全豁免；
+    # - 若同店货架存在买得起的稳药（含 0 金白神饮料）或神之庇佑，风险严格封顶于其真实金币机会成本，
+    #   确保 R24 有药/有庇佑时不误放超级大彩圈，无药无钱时果断留体保 R25。
+    r25_risk_applied = 0.0
+    if (
+        is_bliz
+        and not is_sat_train
+        and exp_r_now == 24
+        and has_blizzard_onsen_r25_full_team(state)
+    ):
+        has_r25_zero_fail_shield = (
+            205 in (state.get("active_states") or ())
+            and int((state.get("state_rounds") or {}).get(205, 0) or 0) >= 2
+        )
+        if not has_r25_zero_fail_shield:
+            r25_ps_est = min(ps_cap_tr, ps_after_turn + next_heal)
+            _, r25_safe_ps = get_blizzard_onsen_r25_ps_req(state)
+            r25_deficit = r25_safe_ps - r25_ps_est
+            if r25_deficit > 0:
+                if r25_deficit >= 20:
+                    r25_fail_sev = 1.0
+                elif r25_deficit >= 10:
+                    r25_fail_sev = 0.60 + 0.40 * ((r25_deficit - 10.0) / 10.0)
+                else:
+                    r25_fail_sev = 0.60 * (r25_deficit / 10.0)
+                r25_risk_ev = 95.0 * r25_fail_sev
+                r25_mit_opps: list[float] = []
+                pot_opp_r25 = _calc_safe_potion_reach_min_opp(
+                    state,
+                    r25_ps_est,
+                    r25_safe_ps,
+                    int(state.get("gold", 0) or 0),
+                    strategy=strategy,
+                    min_opp=6.0,
+                )
+                if pot_opp_r25 is not None:
+                    r25_mit_opps.append(pot_opp_r25)
+                r25_shields_avail = [
+                    it for it in state.get("store_items", [])
+                    if is_store_item_buyable(it)
+                    and state.get("gold", 0) >= it["price"]
+                    and (
+                        lambda m: bool(m and m.get("cat") == "buff" and m.get("subcat") == "zero_fail")
+                    )(get_store_item_meta(it["id"], state))
+                ]
+                if r25_shields_avail:
+                    cheapest_r25_sh = min(r25_shields_avail, key=lambda it: it["price"])
+                    g_now_r25 = float(state.get("gold", 0) or 0)
+                    r25_mit_opps.append(max(
+                        8.0,
+                        calc_keep_gold_ev(g_now_r25, state, strategy=strategy)
+                        - calc_keep_gold_ev(
+                            max(0.0, g_now_r25 - cheapest_r25_sh["price"]),
+                            state,
+                            strategy=strategy,
+                        ),
+                    ))
+                if r25_mit_opps:
+                    r25_risk_ev = min(r25_risk_ev, min(r25_mit_opps))
+                if r25_risk_ev >= 6.0:
+                    score -= r25_risk_ev
+                    r25_risk_applied = round(r25_risk_ev, 1)
+                    reasons.append(f"R25全员留体险-{r25_risk_ev:.0f}")
+                    if r25_risk_ev >= 30.0:
+                        hud_tags.append(f"保R25-{r25_risk_ev:.0f}")
+
     # 雪原商店流平时体力 → 周末 30/40/95 重打工统一势能（与周五/周中两段严格互斥零双算）：
     # - 周五 (d_after == 0)：以精确周末上包络缺口 phi_max - sat_phi(sat_ps_est) 取代旧 25/50 单边扣分；
     # - 周一~周四 (d_after >= 1)：叠加平滑凹积分前瞻（满体静默上限 target_hi <= cap - 22 杜绝满体误翻 6 号意识）；
@@ -1013,6 +1085,7 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
         "pre_fail_non_ps_score": round(pre_ps_score, 1),
         "raw_zero_fail_score": raw_zero_fail_score,
         "sat_risk_ev": sat_risk_applied,
+        "r25_risk_ev": r25_risk_applied,
         "p5_fac_ev": p5_fac_ev,
         "expected_stat_gain": expected_stat_gain,
         "expected_bonus_pct": expected_bonus_pct,

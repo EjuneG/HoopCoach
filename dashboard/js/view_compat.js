@@ -14,6 +14,32 @@ export function getCompatChar(cid) {
   return (state.compat.characters || []).find((c) => Number(c.id) === Number(cid)) || null;
 }
 
+function getCompatBorrowChannelLabel(note) {
+  if (!note) return "";
+  const srcs = Array.isArray(note.borrow_sources) ? note.borrow_sources : [];
+  const hasF = srcs.includes("friend");
+  const hasG = srcs.includes("guild");
+  if (hasF && hasG) return "好友/协会";
+  if (hasG) return "协会";
+  if (hasF) return "好友";
+  return "";
+}
+
+function renderCompatBorrowBadge(note) {
+  if (!note || !note.friend) return "";
+  const ch = getCompatBorrowChannelLabel(note);
+  if (ch === "协会") {
+    return `<span class="badge badge-borrow-guild" title="协会助战笔记">协会·${esc(note.friend)}</span>`;
+  }
+  if (ch === "好友") {
+    return `<span class="badge badge-gold" title="好友助战笔记">好友·${esc(note.friend)}</span>`;
+  }
+  if (ch === "好友/协会") {
+    return `<span class="badge badge-gold" title="同时在好友与协会列表可见">好友/协会·${esc(note.friend)}</span>`;
+  }
+  return `<span class="badge badge-gold">借:${esc(note.friend)}</span>`;
+}
+
 export function getAllCompatNotes() {
   if (!state.compat) return [];
   return [...(state.compat.own_notes || []), ...(state.compat.borrowed_notes || [])];
@@ -638,7 +664,7 @@ export function renderCompatSandbox() {
     const n = slot.note;
     const warnCls = (contrib.isSameAsCore || dupActors) ? "is-warn" : "";
     const noteTag = isNote
-      ? (n.friend ? `<span class="badge badge-gold">借:${esc(n.friend)}</span>` : '<span class="badge badge-purple">自备</span>')
+      ? (n.friend ? renderCompatBorrowBadge(n) : '<span class="badge badge-purple">自备</span>')
       : '<span class="badge">自由模拟</span>';
     const scoreTag = isNote ? noteTierBadgeHtml(n.rank, n.score) : "";
     const paInfo = isNote ? getNotePosAptForPos(n, sandboxTargetPos) : null;
@@ -1270,10 +1296,11 @@ export function computeReverseActivationOffline() {
     })
     .sort((a, b) => b.single_contrib - a.single_contrib || b.rel - a.rel);
 
+  const realBorrowCh = realNote ? getCompatBorrowChannelLabel(realNote) : "";
   return {
     ok: true,
     is_virtual: !realNote,
-    source_tag: realNote ? (realNote.friend ? `借:${realNote.friend}` : "自备") : (revStars.length ? `角色推演 (${formatHarmonyStars(revStars)})` : "角色基础推演"),
+    source_tag: realNote ? (realNote.friend ? `${realBorrowCh ? `${realBorrowCh}·` : "借:"}${realNote.friend}` : "自备") : (revStars.length ? `角色推演 (${formatHarmonyStars(revStars)})` : "角色基础推演"),
     is_target_own: isTargetOwn,
     target_note: targetNote,
     own_activations: calcList(ownPartners, 26),
@@ -2087,7 +2114,7 @@ export function renderQuickPicker() {
                     <span class="badge">${esc(n.pos)}</span>
                     ${noteTierBadgeHtml(n.rank, n.score, "分")}
                     ${renderScenarioFactorBadge(n.sp_kind, n.sp_star, { compact: true })}
-                    ${n.friend ? `<span class="badge badge-gold">借:${esc(n.friend)}</span>` : ""}
+                    ${n.friend ? renderCompatBorrowBadge(n) : ""}
                     ${it.hBonus > 0 ? `<span class="badge badge-green">★契合${esc(it.hStarsText || `${it.hStar}★`)}(+${it.hBonus})</span>` : ""}
                   </div>
                   <div class="panel-sub" style="margin-top:2px">${esc(stripLeadingFactorFromHighlights(n.highlights, n.sp_kind) || (n.sp_kind ? "" : "—"))}${n.harmony_str ? ` · ${esc(n.harmony_str)}` : ""}</div>

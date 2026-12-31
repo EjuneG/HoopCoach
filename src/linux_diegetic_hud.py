@@ -173,6 +173,23 @@ _normalize_focus_dict = normalize_focus_dict
 _normalize_skill_mode = normalize_skill_mode
 
 
+def _sync_gdk_process_updates(gdk_win) -> bool:
+    """在 opacity=0 离屏/隐身态下同步提交 Cairo 重绘到 X11 backing store，消除 1~2 帧复显延迟。"""
+    if gdk_win is None or not hasattr(gdk_win, "process_updates"):
+        return False
+    try:
+        _w = sys.modules.get("warnings")
+        if _w is not None:
+            with _w.catch_warnings():
+                _w.simplefilter("ignore", DeprecationWarning)
+                gdk_win.process_updates(True)
+        else:
+            gdk_win.process_updates(True)
+        return True
+    except Exception:
+        return False
+
+
 class BadgePillWindow:
     """
     轻量级单枚按钮贴身徽章微窗 (Gtk.WindowType.POPUP · 风格B 清爽奶白斜切章)：
@@ -202,6 +219,8 @@ class BadgePillWindow:
         self._font_pt = 13.5
         self._card_geom = (120, 32, 48, 20, 20, 0)
         self._render_sig = None
+        self._drawn_sig = None
+        self._drawn_size: Optional[tuple[int, int]] = None
         self._visible = False
         self._closing = False
         self._last_pos: Optional[tuple[int, int]] = None
@@ -438,6 +457,9 @@ class BadgePillWindow:
             extra_gap = 7 if self.style_key == "best" else 5
             cr.move_to(x0 + left_w + extra_gap, y0 + (card_h - rh) * 0.5 - 0.5)
             self.PangoCairo.show_layout(cr, lay_r)
+        alloc_d = widget.get_allocation()
+        self._drawn_sig = self._render_sig
+        self._drawn_size = (int(alloc_d.width), int(alloc_d.height))
         if self._pending_reveal and self._visible:
             # 首次新帧已绘制完毕，高优 idle 立刻揭开透明度，杜绝旧位置/旧内容闪烁及多贴纸错帧蹦出
             self.GLib.idle_add(self._reveal_if_pending, priority=self.GLib.PRIORITY_HIGH_IDLE)
@@ -554,7 +576,12 @@ class BadgePillWindow:
         was_hidden = (not self._visible) or (not self.win.get_visible())
         pos_changed = self._last_pos is None or abs(self._last_pos[0] - tx) > 1 or abs(self._last_pos[1] - ty) > 1
         size_changed = self._last_size is None or self._last_size != (pw, ph)
-        if not need_redraw and not pos_changed and not size_changed and not was_hidden and not self._pending_reveal:
+        need_sync_paint = bool(
+            need_redraw
+            or self._drawn_sig != self._render_sig
+            or self._drawn_size != (pw, ph)
+        )
+        if not need_sync_paint and not pos_changed and not size_changed and not was_hidden and not self._pending_reveal:
             return (tx, ty, pw, ph)
 
         big_jump = (
@@ -562,18 +589,15 @@ class BadgePillWindow:
             and self._last_pos[0] > -4000
             and (abs(self._last_pos[0] - tx) > 48 or abs(self._last_pos[1] - ty) > 48)
         )
-        defer_reveal = bool(need_redraw and (was_hidden or big_jump))
+        defer_reveal = bool(need_sync_paint and (was_hidden or big_jump))
 
         if self._gdk_display:
             self._gdk_display.error_trap_push()
         try:
+            self._cancel_reveal_timer()
             if defer_reveal:
-                self._cancel_reveal_timer()
-                self._pending_reveal = True
                 self.Gtk.Widget.set_opacity(self.win, 0.0)
-            else:
-                self._cancel_reveal_timer()
-                self._pending_reveal = False
+            self._pending_reveal = False
 
             if size_changed:
                 self.canvas.set_size_request(pw, ph)
@@ -592,7 +616,8 @@ class BadgePillWindow:
                 self.win.resize(pw, ph)
 
             if was_hidden:
-                self.win.show_all()
+                if not self.win.get_visible():
+                    self.win.show_all()
                 gdk_win = self.win.get_window()
                 if gdk_win is not None:
                     gdk_win.move_resize(tx, ty, pw, ph)
@@ -601,13 +626,39 @@ class BadgePillWindow:
             self._last_pos = (tx, ty)
             self._last_size = (pw, ph)
 
-            if need_redraw or was_hidden:
+            synced_reveal_ok = False
+            if defer_reveal and gdk_win is not None:
+                try:
+                    cur_alloc = self.win.get_allocation()
+                    if (
+                        size_changed
+                        or int(cur_alloc.width) != pw
+                        or int(cur_alloc.height) != ph
+                    ) and hasattr(self.Gdk, "Rectangle"):
+                        rect_a = self.Gdk.Rectangle()
+                        rect_a.x = 0
+                        rect_a.y = 0
+                        rect_a.width = pw
+                        rect_a.height = ph
+                        self.win.size_allocate(rect_a)
+                        self.canvas.size_allocate(rect_a)
+                except Exception:
+                    pass
+                self.canvas.queue_draw()
+                self.win.queue_draw()
+                if _sync_gdk_process_updates(gdk_win):
+                    synced_reveal_ok = bool(
+                        self._drawn_sig == self._render_sig
+                        and self._drawn_size == (pw, ph)
+                    )
+            elif need_sync_paint:
                 self.canvas.queue_draw()
                 self.win.queue_draw()
 
-            if defer_reveal:
-                # 20ms 兜底显形，避免极端情况下未收到 expose 导致迟滞透明
-                self._reveal_src_id = self.GLib.timeout_add(20, self._reveal_if_pending)
+            if defer_reveal and not synced_reveal_ok:
+                # 未能同步完成首帧（例如首次 map 尚未 viewable），平滑降级为异步 14ms 兜底显形
+                self._pending_reveal = True
+                self._reveal_src_id = self.GLib.timeout_add(14, self._reveal_if_pending)
             else:
                 self.Gtk.Widget.set_opacity(self.win, 1.0)
 
@@ -630,10 +681,9 @@ class BadgePillWindow:
         if self._gdk_display:
             self._gdk_display.error_trap_push()
         try:
-            # 保持映射并透明移至屏外 + 置空点击区，避免高频 XUnmapWindow/XMapWindow 引发 cosmic-comp 丢窗
+            # 保持映射并透明移至屏外 + 置空点击区，保留 backing store 像素供同内容 0ms 复显
             self.Gtk.Widget.set_opacity(self.win, 0.0)
             self.win.move(-8192, -8192)
-            self.win.queue_draw()
             self._apply_click_through()
         finally:
             if self._gdk_display:
@@ -839,6 +889,15 @@ def measure_pregame_card_cairo(
         left_tag = _clean_pregame_text(r.get("left_tag") or "")
         right_tag = _clean_pregame_text(r.get("right_tag") or "")
         right_is_b = bool(r.get("right_is_borrow", False))
+        borrow_src_raw = _clean_pregame_text(r.get("borrow_source") or r.get("borrow_source_long") or "")
+        if borrow_src_raw in ("协", "协会"):
+            borrow_src_lbl, borrow_src_fg = "协会", "#B45309"
+        elif borrow_src_raw in ("友", "好友"):
+            borrow_src_lbl, borrow_src_fg = "好友", "#047857"
+        elif borrow_src_raw in ("友·协", "好友·协会", "好友/协会"):
+            borrow_src_lbl, borrow_src_fg = "好友/协会", "#047857"
+        else:
+            borrow_src_lbl, borrow_src_fg = "", ""
         friend_s = _clean_pregame_text(r.get("friend") or "")
         sp_s = _clean_pregame_text(r.get("superpower") or "")
 
@@ -855,7 +914,16 @@ def measure_pregame_card_cairo(
             parts.append(f"<span font_desc='Noto Sans CJK SC Medium {pt_row_meta}' foreground='#64748B'> {right_sc}</span>")
         if right_tag:
             parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_row_meta}' foreground='#0369A1'>·{html.escape(right_tag)}</span>")
-        if friend_s:
+        if right_is_b and borrow_src_lbl:
+            parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_row_meta}' foreground='#94A3B8'> · </span>")
+            parts.append(
+                f"<span font_desc='Noto Sans CJK SC Bold {pt_row_meta}' foreground='{borrow_src_fg}'>[{html.escape(borrow_src_lbl)}]</span>"
+            )
+            if friend_s:
+                parts.append(
+                    f"<span font_desc='Noto Sans CJK SC Regular {pt_row_meta}' foreground='#526585'> {html.escape(friend_s)}</span>"
+                )
+        elif friend_s:
             parts.append(
                 f"<span font_desc='Noto Sans CJK SC Regular {pt_row_meta}' foreground='#526585'> · {html.escape(friend_s)}</span>"
             )
@@ -974,20 +1042,13 @@ def measure_pregame_card_cairo(
     if measured_eqs:
         total_eq_w += eq_gap * (len(measured_eqs) - 1) + pad_x * 2
 
-    # 底栏（阵型 ｜ 星愿 + 可选提醒）
-    formation_short = _clean_pregame_text(card.get("formation_short") or "")
-    formation_tone = str(card.get("formation_tone") or "neutral")
+    # 底栏（通用推荐 / 星愿 + 可选提醒；已移除过时的配装阵型展示）
     wish_short = _clean_pregame_text(card.get("wish_short") or "")
     is_generic_equip = bool(card.get("is_generic_equip", False))
 
     foot_parts = []
     if is_generic_equip:
-        gen_txt = f"通用毕业 5 卡推荐 · 阵型 {formation_short}" if formation_short else "通用毕业 5 卡推荐"
-        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='#1D4ED8'>{html.escape(gen_txt)}</span>")
-    elif formation_short:
-        pat_fg = "#047857" if formation_tone == "green" else "#1E293B"
-        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#64748B'>阵型 </span>")
-        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='{pat_fg}'>{html.escape(formation_short)}</span>")
+        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='#1D4ED8'>通用毕业 5 卡推荐</span>")
     if wish_short:
         if foot_parts:
             foot_parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#CBD5E1'>   |   </span>")
@@ -1485,6 +1546,8 @@ class FloatingHUD(HUDControllerBase):
         self._main_reveal_src_id = None
         self._main_reveal_target_size = None
         self._main_visible_opacity = 1.0
+        self._main_draw_seq = 0
+        self._main_last_drawn_size: Optional[tuple[int, int]] = None
 
         self._init_controller_base(
             strategy=strategy,
@@ -2029,6 +2092,8 @@ class FloatingHUD(HUDControllerBase):
         return layout
 
     def _maybe_finish_main_reveal_after_draw(self, w: int, h: int) -> None:
+        self._main_draw_seq = int(getattr(self, "_main_draw_seq", 0)) + 1
+        self._main_last_drawn_size = (int(w), int(h))
         if not getattr(self, "_main_pending_reveal", False) or self._is_effectively_hidden():
             return
         tgt = getattr(self, "_main_reveal_target_size", None)
@@ -3240,7 +3305,7 @@ class FloatingHUD(HUDControllerBase):
                 return True
             now = time.time()
             prev_rect = self.last_game_rect
-            rect_ttl = 0.6 if force else 1.2
+            rect_ttl = 2.0 if (force and self.last_game_rect is not None) else 1.2
             if self.last_game_rect is None or (now - self._last_rect_query_ts >= rect_ttl):
                 self._last_rect_query_ts = now
                 rect = self._query_game_rect()
@@ -3363,7 +3428,27 @@ class FloatingHUD(HUDControllerBase):
                             self.win.queue_draw()
                     if defer_main_reveal:
                         self.win.queue_draw()
-                        self._main_reveal_src_id = self.GLib.timeout_add(24, self._reveal_main_if_pending)
+                        main_sync_ok = False
+                        gdk_w_sync = self.win.get_window()
+                        if gdk_w_sync is not None and not size_jump:
+                            alloc_m = self.win.get_allocation()
+                            if abs(int(alloc_m.width) - hud_w) <= 6 and abs(int(alloc_m.height) - hud_h) <= 6:
+                                seq_before = int(getattr(self, "_main_draw_seq", 0))
+                                self._main_pending_reveal = False
+                                if _sync_gdk_process_updates(gdk_w_sync):
+                                    drawn_sz = getattr(self, "_main_last_drawn_size", None)
+                                    if (
+                                        int(getattr(self, "_main_draw_seq", 0)) > seq_before
+                                        and drawn_sz is not None
+                                        and abs(int(drawn_sz[0]) - hud_w) <= 6
+                                        and abs(int(drawn_sz[1]) - hud_h) <= 6
+                                    ):
+                                        main_sync_ok = True
+                                        self._main_reveal_target_size = None
+                                if not main_sync_ok:
+                                    self._main_pending_reveal = True
+                        if not main_sync_ok:
+                            self._main_reveal_src_id = self.GLib.timeout_add(16, self._reveal_main_if_pending)
                     should_sync_badges = (
                         bool(sync_badges)
                         if sync_badges is not None
@@ -4780,6 +4865,46 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 return
         story_choice_auto_capture.cancel_pending()
 
+    # 开局编队「选择队友」前景主练角色按需单次核验控制器（修复切回已缓存角色时日志静默导致的配装卡错人）
+    formation_char_ocr_lock = threading.Lock()
+    pending_formation_char_result: list[tuple[int, int, dict]] = []
+    formation_main_char_auto_capture = None
+    try:
+        from formation_visual_parser import (
+            FormationMainCharAutoCaptureController,
+            apply_visual_pre_edu_char_to_state,
+            is_teammate_panel_top_active,
+        )
+
+        def _is_linux_formation_teammate_pending(expected_seq: int) -> bool:
+            return bool(
+                is_teammate_panel_top_active(state)
+                and int(state.get("pre_edu_teammate_seq", 0) or 0) == int(expected_seq)
+            )
+
+        def _on_linux_formation_char_resolved(tm_seq: int, cid_v: int, parsed: dict) -> None:
+            with formation_char_ocr_lock:
+                pending_formation_char_result.clear()
+                pending_formation_char_result.append((int(tm_seq), int(cid_v), dict(parsed or {})))
+
+        formation_main_char_auto_capture = FormationMainCharAutoCaptureController(
+            on_resolved=_on_linux_formation_char_resolved,
+            is_still_pending=_is_linux_formation_teammate_pending,
+        )
+    except Exception:
+        formation_main_char_auto_capture = None
+        apply_visual_pre_edu_char_to_state = None  # type: ignore
+        is_teammate_panel_top_active = None  # type: ignore
+
+    def _sync_linux_formation_char_auto_capture() -> None:
+        if formation_main_char_auto_capture is None or is_teammate_panel_top_active is None:
+            return
+        tm_seq = int(state.get("pre_edu_teammate_seq", 0) or 0)
+        if tm_seq > 0 and is_teammate_panel_top_active(state):
+            formation_main_char_auto_capture.trigger_for_teammate_panel(tm_seq)
+            return
+        formation_main_char_auto_capture.cancel_pending()
+
     def trigger_skill_choice_advice(force: bool = False):
         nonlocal last_rendered_skill_sig
         sk_list = state.get("cur_skill_choices") or []
@@ -5056,7 +5181,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 hud._last_turn_scored = scored_init
 
         init_mode = compute_active_hud_view_mode(state)
-        if startup_in_pre_edu and startup_pre_edu_cid and state.get("pre_edu_char_id"):
+        if startup_in_pre_edu and init_mode == "initactor" and startup_pre_edu_cid and state.get("pre_edu_char_id"):
             pre_cid = int(startup_pre_edu_cid)
             cur_pre_edu_cid = pre_cid
             adv_note = recommend_notes_for_character(
@@ -5270,7 +5395,43 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
             ui_mode_dirty = False
 
-            # 消费按需连抽 3 卡与剧情白底胶囊视觉识别回调（主线程安全回填，绝不阻塞抓屏或日志监听）
+            # 消费按需连抽 3 卡、剧情白底胶囊与编队主练核验回调（主线程安全回填，绝不阻塞抓屏或日志监听）
+            formation_char_payload = None
+            with formation_char_ocr_lock:
+                if pending_formation_char_result:
+                    formation_char_payload = pending_formation_char_result.pop()
+            if formation_char_payload is not None and apply_visual_pre_edu_char_to_state is not None:
+                tm_seq_f, cid_f, parsed_f = formation_char_payload
+                if apply_visual_pre_edu_char_to_state(
+                    state,
+                    cid_f,
+                    expected_teammate_seq=tm_seq_f,
+                    parsed=parsed_f,
+                ):
+                    resolved_pre_cid = int(cid_f)
+                    invalidate_http_scorer()
+                    print(f"\n👁️ 【编队主练视觉校正】已同步为 {parsed_f.get('char_name', cid_f)} (ID:{resolved_pre_cid})")
+                    if compute_active_hud_view_mode(state) == "initactor":
+                        cur_pre_edu_cid = resolved_pre_cid
+                        adv_note_f = recommend_notes_for_character(
+                            cur_pre_edu_cid,
+                            note_chars,
+                            note_rules,
+                            note_rel_scores,
+                            note_pool,
+                            plan_mode=hud_cfg.get("skill_mode", "score"),
+                            borrow_quota=_load_cur_borrow_quota(),
+                            **_build_pre_edu_note_sd_kwargs(cur_pre_edu_cid),
+                        )
+                        if adv_note_f:
+                            print(format_character_note_advice_terminal(adv_note_f))
+                            if hud:
+                                hud.render_note_selection(adv_note_f, "", "")
+                                ui_mode_dirty = False
+                    else:
+                        cur_pre_edu_cid = None
+                    _trigger_bg_note_pool_sync_if_due(resolved_pre_cid)
+
             story_ocr_payload = None
             with story_ocr_lock:
                 if pending_story_ocr_result:
@@ -5458,7 +5619,64 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             new_lines, partial_line = read_complete_log_lines(f, partial_line)
             pending_wk_render = None
             pending_wd_render = None
-            for line in new_lines:
+            deferred_terminal_prints: list = []
+
+            def _snap_state_for_terminal_print(st_src: dict) -> dict:
+                snap = dict(st_src)
+                for _ck in ("props", "state_rounds", "train_counts"):
+                    if isinstance(st_src.get(_ck), dict):
+                        snap[_ck] = dict(st_src[_ck])
+                for _ck in ("active_states",):
+                    if isinstance(st_src.get(_ck), set):
+                        snap[_ck] = set(st_src[_ck])
+                for _ck in ("store_items", "team_buildings", "gashapon_list"):
+                    if isinstance(st_src.get(_ck), list):
+                        snap[_ck] = [dict(x) if isinstance(x, dict) else x for x in st_src[_ck]]
+                return snap
+
+            def _emit_weekday_terminal_print(
+                st_snap: dict,
+                scored_snap: list,
+                shop_tip_pre: Optional[str],
+                wk_wd_snap,
+                is_shop_ref_snap: bool,
+                strat_snap: dict,
+            ) -> None:
+                tip_txt = (
+                    shop_tip_pre
+                    if shop_tip_pre is not None
+                    else format_weekday_shop_tip(
+                        st_snap,
+                        best_ev=scored_snap[0]["score"],
+                        strategy=strat_snap,
+                        scored_cmds=scored_snap,
+                    )
+                )
+                _, w3_badge_p = get_whistle_step(st_snap)
+                props_str_p = " ".join(
+                    f"{STAT_NAMES[k]}:{v}" for k, v in sorted(st_snap["props"].items())
+                )
+                tag_prefix_p = "🛒 【商店购买后面板重算 · " if is_shop_ref_snap else "🏀 【"
+                print("\n" + "=" * 84)
+                print(
+                    f"{tag_prefix_p}第 {st_snap['round']:02d} 训】体力:{st_snap['ps']} | 金币:{st_snap.get('gold', 0)} | 经理:{st_snap['mgr_energy']}/3格 已爆:{st_snap['mgr_explosive']}次 ({w3_badge_p})"
+                )
+                print(f"📊 当前六维：{props_str_p}")
+                for rank_i_p, item_p in enumerate(scored_snap[:3], 1):
+                    mark_p = "👑 首选" if rank_i_p == 1 else f"#{rank_i_p} 备选"
+                    print(f"  {mark_p} 👉 【{item_p['name']}】 (EV: {item_p['score']}) — {item_p['reasons']}")
+                if wk_wd_snap and wk_wd_snap.get("best_outing_opt"):
+                    print(f"  🌴 野上额外出行对比 ▶ {wk_wd_snap.get('headline', '')}")
+                if tip_txt:
+                    print(f"  {tip_txt}")
+                print("=" * 84)
+
+            line_queue = list(new_lines)
+            extra_drain_passes = 0
+            line_cursor = 0
+            while line_cursor < len(line_queue):
+                line = line_queue[line_cursor]
+                line_cursor += 1
                 try:
                     ev_role = role_tracker.feed_line(line)
                     if ev_role:
@@ -5613,6 +5831,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         story_event_learner.reset()
                     if story_choice_auto_capture is not None:
                         story_choice_auto_capture.cancel_pending()
+                    if formation_main_char_auto_capture is not None:
+                        formation_main_char_auto_capture.cancel_pending()
                     last_rendered_skill_sig = None
                     skill_state_buf[0] = ""
                     last_train_cmds = []
@@ -5756,7 +5976,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     buf = ""
                     prev_m_tok = compute_active_hud_view_mode(state)
                     update_state_from_token(state, tok)
-                    if compute_active_hud_view_mode(state) != prev_m_tok:
+                    if compute_active_hud_view_mode(state) != prev_m_tok or (
+                        "edu_store_info" in tok and state.get("store_open")
+                    ):
                         ui_mode_dirty = True
 
                     # 周末出行回合 & 平日野上额外出行/扭蛋连抽实时刷新：
@@ -5819,45 +6041,97 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                                 )
                             )
                         )
-                        print_weekend_advice(state, wk_adv, title_prefix=title_p)
                         invalidate_http_scorer()
                         if hud:
                             pending_wk_render = (wk_adv, scored_for_wd)
                             pending_wd_render = None
+                            deferred_terminal_prints.append(
+                                (
+                                    print_weekend_advice,
+                                    (_snap_state_for_terminal_print(state), wk_adv),
+                                    {"title_prefix": title_p},
+                                )
+                            )
+                        else:
+                            print_weekend_advice(state, wk_adv, title_prefix=title_p)
 
-                    if state.get("round_type", 1) == 1 and "train_cmds" in tok and "train_cmds = {}" not in tok:
-                        cmds = parse_train_cmd_block(tok)
+                    has_wd_train_cmds = (
+                        state.get("round_type", 1) == 1
+                        and "train_cmds" in tok
+                        and "train_cmds = {}" not in tok
+                    )
+                    has_wd_store_only = (
+                        state.get("round_type", 1) == 1
+                        and not has_wd_train_cmds
+                        and "edu_store_info" in tok
+                        and "round_type" not in tok
+                        and bool(last_train_cmds)
+                        and len(last_train_cmds) == 6
+                    )
+                    if has_wd_train_cmds or has_wd_store_only:
+                        cmds = parse_train_cmd_block(tok) if has_wd_train_cmds else last_train_cmds
                         if len(cmds) == 6:
                             last_train_cmds = cmds
                             is_shop_refresh = "edu_store_info" in tok and "round_type" not in tok
                             scored = score_training_turn(state, cmds, strategy)
-                            shop_tip = format_weekday_shop_tip(
-                                state, best_ev=scored[0]["score"], strategy=strategy, scored_cmds=scored
-                            )
                             wk_wd_turn = (
                                 evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored)
                                 if has_weekday_outing(state)
                                 else None
                             )
-                            _, w3_badge = get_whistle_step(state)
-                            props_str = " ".join(f"{STAT_NAMES[k]}:{v}" for k, v in sorted(state["props"].items()))
-                            tag_prefix = "🛒 【商店购买后面板重算 · " if is_shop_refresh else "🏀 【"
-                            print("\n" + "=" * 84)
-                            print(
-                                f"{tag_prefix}第 {state['round']:02d} 训】体力:{state['ps']} | 金币:{state.get('gold', 0)} | 经理:{state['mgr_energy']}/3格 已爆:{state['mgr_explosive']}次 ({w3_badge})"
-                            )
-                            print(f"📊 当前六维：{props_str}")
-                            for rank_i, item in enumerate(scored[:3], 1):
-                                mark = "👑 首选" if rank_i == 1 else f"#{rank_i} 备选"
-                                print(f"  {mark} 👉 【{item['name']}】 (EV: {item['score']}) — {item['reasons']}")
-                            if wk_wd_turn and wk_wd_turn.get("best_outing_opt"):
-                                print(f"  🌴 野上额外出行对比 ▶ {wk_wd_turn.get('headline', '')}")
-                            if shop_tip:
-                                print(f"  {shop_tip}")
-                            print("=" * 84)
+                            is_diegetic_hud = bool(hud and getattr(hud, "diegetic_mode", False))
+                            if is_diegetic_hud:
+                                # 贴身模式先零阻塞渲染 HUD 与角标（顺带预热 weekday_shop 缓存），
+                                # 把 format_weekday_shop_tip 与大段终端日志延后到低优 idle 异步输出
+                                shop_tip_for_hud = ""
+                                deferred_terminal_prints.append(
+                                    (
+                                        _emit_weekday_terminal_print,
+                                        (
+                                            _snap_state_for_terminal_print(state),
+                                            scored,
+                                            None,
+                                            wk_wd_turn,
+                                            is_shop_refresh,
+                                            strategy,
+                                        ),
+                                        {},
+                                    )
+                                )
+                            else:
+                                shop_tip_for_hud = format_weekday_shop_tip(
+                                    state, best_ev=scored[0]["score"], strategy=strategy, scored_cmds=scored
+                                )
+                                if hud:
+                                    deferred_terminal_prints.append(
+                                        (
+                                            _emit_weekday_terminal_print,
+                                            (
+                                                _snap_state_for_terminal_print(state),
+                                                scored,
+                                                shop_tip_for_hud,
+                                                wk_wd_turn,
+                                                is_shop_refresh,
+                                                strategy,
+                                            ),
+                                            {},
+                                        )
+                                    )
+                                else:
+                                    _emit_weekday_terminal_print(
+                                        state, scored, shop_tip_for_hud, wk_wd_turn, is_shop_refresh, strategy
+                                    )
 
-                            pending_wd_render = (cmds, scored, shop_tip, wk_wd_turn)
+                            pending_wd_render = (cmds, scored, shop_tip_for_hud, wk_wd_turn)
                             pending_wk_render = None
+
+                # 若当前正卡在一个写了一半的 [EDU_MODEL] 多行块上（例如 keep_store_open 后紧跟的 edu_store_info），
+                # 零等待顺手再追读最多 2 次，避免拆半包白等下一拍 8ms 或先闪 1 帧旧角标
+                if line_cursor >= len(line_queue) and buf and extra_drain_passes < 2:
+                    more_lines, partial_line = read_complete_log_lines(f, partial_line)
+                    extra_drain_passes += 1
+                    if more_lines:
+                        line_queue.extend(more_lines)
 
             if pending_wk_render is not None:
                 wk_adv_p, scored_for_wd_p = pending_wk_render
@@ -5887,8 +6161,29 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         trigger_skill_choice_advice(force=False)
                     else:
                         hud.refresh_scene_overlay(state)
+
+            if deferred_terminal_prints:
+                if hud and hasattr(hud, "GLib"):
+                    _tasks_to_print = list(deferred_terminal_prints)
+
+                    def _flush_deferred_terminal_prints(_items=_tasks_to_print):
+                        for _fn, _args, _kwargs in _items:
+                            try:
+                                _fn(*_args, **_kwargs)
+                            except Exception as _pe:
+                                storage_io.log_throttled_error("live_coach.deferred_print", _pe)
+                        return False
+
+                    hud.GLib.idle_add(
+                        _flush_deferred_terminal_prints,
+                        priority=hud.GLib.PRIORITY_LOW,
+                    )
+                else:
+                    for _fn, _args, _kwargs in deferred_terminal_prints:
+                        _fn(*_args, **_kwargs)
             _sync_linux_gacha_auto_capture()
             _sync_linux_store_auto_capture()
+            _sync_linux_formation_char_auto_capture()
 
             if cur_pre_edu_cid and (now_mono - last_pool_check_ts) >= 0.25:
                 last_pool_check_ts = now_mono
@@ -5961,7 +6256,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 except Exception:
                     pass
 
-        hud.GLib.timeout_add(16, poll_log)
+        hud.GLib.timeout_add(8, poll_log)
         try:
             if bool(hud_cfg.get("crowd_dict_pull_enabled", True)):
                 hud.GLib.timeout_add(2200, _start_crowd_overlay_refresh_async)
@@ -5999,6 +6294,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             if story_choice_auto_capture is not None:
                 try:
                     story_choice_auto_capture.close()
+                except Exception:
+                    pass
+            if formation_main_char_auto_capture is not None:
+                try:
+                    formation_main_char_auto_capture.close()
                 except Exception:
                     pass
             hud.close_cleanly(quit_main_loop=False)
@@ -6061,6 +6361,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             if story_choice_auto_capture is not None:
                 try:
                     story_choice_auto_capture.close()
+                except Exception:
+                    pass
+            if formation_main_char_auto_capture is not None:
+                try:
+                    formation_main_char_auto_capture.close()
                 except Exception:
                     pass
             try:

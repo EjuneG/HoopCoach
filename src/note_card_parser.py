@@ -11,6 +11,7 @@ note_card_parser.py — 笔记头像匹配、单卡正面属性/位置贴纸识�
 
 from __future__ import annotations
 
+from collections import deque
 import glob
 import hashlib
 import json
@@ -402,10 +403,16 @@ def extract_hsv_color_hist(
     use_alpha: bool = False,
     skip_card_bg: bool = False,
     mask_tl_badge: bool = False,
+    bg_border_mode: str = "full",
 ) -> list[float]:
     """
     提取 200-bin HSV/Gray 颜色分布直方图（12 Hue × 4 Sat × 4 Val + 8 Gray），
     用于免疫实机正脸半身立绘与官方 portrait_head 侧脸大头照之间的姿势/视角差异。
+    当 `skip_card_bg=True` 且为不透明卡图时，额外执行 40×40 边界连通卡片背景剔除，
+    拦截 6 阶红卡外围中低亮度/浅橙放射底色泄漏（避免灰/白发红卡向橙发带角色如 1011 漂移）。
+    `bg_border_mode`:
+    - `"full"`: 从上缘 + 左右外缘播种（适用于头部 `top_crop`）；
+    - `"upper_sides"`: 仅从上半左右外缘播种（适用于领口/球衣 `bot_crop`，避免误吃红球衣）。
     """
     bins = [0.0] * 200
     if Image is None or img is None:
@@ -414,18 +421,93 @@ def extract_hsv_color_hist(
     src = img.convert("RGBA") if use_alpha else img.convert("RGB")
     small = src.resize((40, 40), resample)
     pxs = img_pixels(small)
+    hsv_list: Optional[list[tuple[float, float, float]]] = None
+    bg_mask: Optional[list[bool]] = None
+    if skip_card_bg and not use_alpha:
+        hsv_list = [_rgb_to_hsv_simple(p[0], p[1], p[2]) for p in pxs]
+        bg_mask = [False] * 1600
+        q: deque[int] = deque()
+
+        def _is_border_card_bg(h_deg: float, s: float, v: float) -> bool:
+            if v > 0.96 and s < 0.06:
+                return True
+            if v > 0.80 and s > 0.32 and (42.0 <= h_deg <= 215.0):
+                return True
+            if v > 0.62 and s > 0.35 and (h_deg <= 36.0 or h_deg >= 350.0):
+                return True
+            return False
+
+        if bg_border_mode == "upper_sides":
+            for y in range(0, 26):
+                for x in (0, 39):
+                    idx = y * 40 + x
+                    if not bg_mask[idx] and _is_border_card_bg(*hsv_list[idx]):
+                        bg_mask[idx] = True
+                        q.append(idx)
+        else:
+            for x in range(40):
+                for y in (0, 1):
+                    idx = y * 40 + x
+                    if not bg_mask[idx] and _is_border_card_bg(*hsv_list[idx]):
+                        bg_mask[idx] = True
+                        q.append(idx)
+            for y in range(2, 40):
+                for x in (0, 39):
+                    idx = y * 40 + x
+                    if not bg_mask[idx] and _is_border_card_bg(*hsv_list[idx]):
+                        bg_mask[idx] = True
+                        q.append(idx)
+
+        masked_cnt = len(q)
+        while q:
+            idx = q.popleft()
+            cx = idx % 40
+            if cx > 0:
+                n = idx - 1
+                if not bg_mask[n] and _is_border_card_bg(*hsv_list[n]):
+                    bg_mask[n] = True
+                    masked_cnt += 1
+                    q.append(n)
+            if cx < 39:
+                n = idx + 1
+                if not bg_mask[n] and _is_border_card_bg(*hsv_list[n]):
+                    bg_mask[n] = True
+                    masked_cnt += 1
+                    q.append(n)
+            if idx >= 40:
+                n = idx - 40
+                if not bg_mask[n] and _is_border_card_bg(*hsv_list[n]):
+                    bg_mask[n] = True
+                    masked_cnt += 1
+                    q.append(n)
+            if idx < 1560:
+                n = idx + 40
+                if not bg_mask[n] and _is_border_card_bg(*hsv_list[n]):
+                    bg_mask[n] = True
+                    masked_cnt += 1
+                    q.append(n)
+        # 安全保护：若超过 70% 像素被掩蔽（如纯红/橙发色铺满整块裁剪区），回退全局保守过滤
+        if masked_cnt > 1120:
+            bg_mask = None
+
     for idx, p in enumerate(pxs):
         if mask_tl_badge:
             x, y = idx % 40, idx // 40
             if x < 10 and y < 10:
                 continue
+        if bg_mask is not None and bg_mask[idx]:
+            continue
         if use_alpha:
             r, g, b, a = p
             if a < 180:
                 continue
+            h_deg, s, v = _rgb_to_hsv_simple(r, g, b)
         else:
-            r, g, b = p[:3]
-        h_deg, s, v = _rgb_to_hsv_simple(r, g, b)
+            if hsv_list is not None:
+                h_deg, s, v = hsv_list[idx]
+            else:
+                r, g, b = p[:3]
+                h_deg, s, v = _rgb_to_hsv_simple(r, g, b)
         if skip_card_bg:
             # 过滤纯白纸底（保留奶白/浅金发色）与彩框黄绿青/红卡高饱和及浅橙放射背景
             if v > 0.96 and s < 0.06:
@@ -585,12 +667,14 @@ class CharacterAvatarMatcher:
                                 use_alpha=False,
                                 skip_card_bg=True,
                                 mask_tl_badge=False,
+                                bg_border_mode="full",
                             )
                             ch_bot = extract_hsv_color_hist(
                                 rgb_im.crop((0, int(h * 0.68), w, h)),
                                 use_alpha=False,
                                 skip_card_bg=True,
                                 mask_tl_badge=False,
+                                bg_border_mode="upper_sides",
                             )
                             self.color_hist_templates.setdefault(aid, []).append((ch_top, ch_bot))
                 except Exception:
@@ -613,9 +697,21 @@ class CharacterAvatarMatcher:
         self.ensure_loaded()
         if Image is None or top_crop is None or not self.color_hist_templates:
             return None
-        c_top = extract_hsv_color_hist(top_crop, use_alpha=False, skip_card_bg=True, mask_tl_badge=mask_tl_badge)
+        c_top = extract_hsv_color_hist(
+            top_crop,
+            use_alpha=False,
+            skip_card_bg=True,
+            mask_tl_badge=mask_tl_badge,
+            bg_border_mode="full",
+        )
         c_bot = (
-            extract_hsv_color_hist(bot_crop, use_alpha=False, skip_card_bg=True, mask_tl_badge=False)
+            extract_hsv_color_hist(
+                bot_crop,
+                use_alpha=False,
+                skip_card_bg=True,
+                mask_tl_badge=False,
+                bg_border_mode="upper_sides",
+            )
             if bot_crop is not None
             else None
         )
@@ -746,9 +842,11 @@ class CharacterAvatarMatcher:
 
         use_luma = detect_card_borrowed_gray(crop_img) if is_gray is None else bool(is_gray)
 
-        # 按 actor_id 聚合最高分，避免同一角色 head 与 card_avatar 模板互相压低 gap
-        best_score, best_aid, best_src = -1.0, 0, ""
-        second_score = -1.0
+        # 按 actor_id 聚合最高分，避免同一角色 head 与 card_avatar 模板互相压低 gap；
+        # 与 match_color_hist 对齐：隔离 released=False 未实装角色，防止灰卡退化像素 NCC 误认未实装内鬼（如 1044 伊吹）
+        best_rel_sc, best_rel_aid, best_rel_src = -1.0, 0, ""
+        second_rel_sc = -1.0
+        best_unrel_sc, best_unrel_aid, best_unrel_src = -1.0, 0, ""
 
         for aid, tlist in self.templates.items():
             actor_best = -1.0
@@ -772,13 +870,26 @@ class CharacterAvatarMatcher:
                 if sc > actor_best:
                     actor_best = sc
                     actor_src = src_tag
-            if actor_best > best_score:
-                second_score = best_score
-                best_score, best_aid, best_src = actor_best, aid, actor_src
-            elif actor_best > second_score:
-                second_score = actor_best
+            if aid in self.unreleased_actor_ids:
+                if actor_best > best_unrel_sc:
+                    best_unrel_sc, best_unrel_aid, best_unrel_src = actor_best, aid, actor_src
+            else:
+                if actor_best > best_rel_sc:
+                    second_rel_sc = best_rel_sc
+                    best_rel_sc, best_rel_aid, best_rel_src = actor_best, aid, actor_src
+                elif actor_best > second_rel_sc:
+                    second_rel_sc = actor_best
 
-        gap = best_score - max(second_score, 0.0)
+        if best_unrel_aid > 0 and best_unrel_sc >= 0.85 and (best_unrel_sc - max(best_rel_sc, 0.0)) >= 0.08:
+            best_aid, best_score, best_src = best_unrel_aid, best_unrel_sc, best_unrel_src
+            gap = best_unrel_sc - max(best_rel_sc, 0.0)
+        elif best_rel_aid > 0:
+            best_aid, best_score, best_src = best_rel_aid, best_rel_sc, best_rel_src
+            gap = best_rel_sc - max(second_rel_sc, 0.0)
+        else:
+            best_aid, best_score, best_src = best_unrel_aid, best_unrel_sc, best_unrel_src
+            gap = best_unrel_sc
+
         if best_aid <= 0 or best_score < min_score or gap < min_gap:
             return None
 

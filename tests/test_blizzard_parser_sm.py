@@ -1428,6 +1428,29 @@ class TestBlizzardParserAndStateMachine(unittest.TestCase):
         esm.update_state_from_token(st, tok_gift)
         self.assertEqual(st["item_restock_tbl"], {31015: 2, 31028: 1})
 
+        # 1b) 强化Ⅰ档 31227/31228/31229/31231 新上架时同样严禁误清 item_restock_tbl
+        for gift_id in (31227, 31228, 31229, 31231):
+            st["store_items"] = [
+                {"id": 31015, "num": 1, "price": 30},
+                {"id": 31020, "num": 1, "price": 100},
+                {"id": 31028, "num": 1, "price": 100},
+            ]
+            st["item_restock_tbl"] = {31015: 2, 31028: 1}
+            tok_gift_up = (
+                "[EDU_MODEL] 更新育成数据 {\n"
+                "  edu_store_info = {\n"
+                "    items_data = {\n"
+                "      { edu_item_id = 31015, edu_item_num = 1, edu_item_price = 30 },\n"
+                "      { edu_item_id = 31020, edu_item_num = 1, edu_item_price = 100 },\n"
+                "      { edu_item_id = 31028, edu_item_num = 1, edu_item_price = 100 },\n"
+                f"      {{ edu_item_id = {gift_id}, edu_item_num = 1, edu_item_price = 0 }}\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+            )
+            esm.update_state_from_token(st, tok_gift_up)
+            self.assertEqual(st["item_restock_tbl"], {31015: 2, 31028: 1}, f"{gift_id} 不得误清补货计数")
+
         # 2) 跨期刷新（3 件旧货下架、3 件新货上架且协议包未带 item_restock_tbl）：自动清零防残留
         tok_refresh = (
             "[EDU_MODEL] 更新育成数据 {\n"

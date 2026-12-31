@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -521,6 +523,262 @@ class TestControllerAndCrossPlatformLearner(unittest.TestCase):
         res_mm = svp.parse_story_choice_frame(img, ocr_engine=stub_mismatch, ev_id="999999")
         self.assertFalse(res_mm["ok"])
         self.assertIn("ocr_ps_mismatch", res_mm["reason"])
+
+    def test_train_fail_shared_template_layout_and_prob_stamina(self):
+        # 1) 普通训练失败全角色归类为 train_fail，不误吞「训练大失败」与「加练事件」
+        for eid, ename in (
+            ("5300197", "训练失败"),
+            ("5300198", "训练失败"),
+            ("15002", "澪奈训练失败事件"),
+            ("15005", "龙宫寺训练失败事件"),
+            ("15032", "佐久间训练失败事件"),
+            ("5200046", "百目鬼剑训练失败事件"),
+            ("5200163", "训练失败事件"),
+        ):
+            self.assertEqual(ev_engine.classify_shared_story_event(eid, ename), "train_fail")
+        self.assertIsNone(ev_engine.classify_shared_story_event("5300212", "训练大失败"))
+        self.assertEqual(ev_engine.classify_shared_story_event("15001", "澪奈加练事件"), "extra_train")
+
+        # 2) 无效果胶囊的普通训练失败界面跳过按需 OCR，但仍保留日志自学习回写
+        st = esm.make_initial_state()
+        st["ps"] = 46
+        st["ps_max"] = 130
+        st["round"] = 7
+        st["exp_round"] = 7
+        st["round_type"] = 2
+        st["props"] = {101: 508, 102: 445, 103: 276, 104: 311, 105: 331, 106: 538}
+        st["prop_max"] = {101: 2250, 102: 2282, 103: 2198, 104: 2075, 105: 2060, 106: 2122}
+        st["in_story_choice"] = True
+        st["story_choice_seq"] = 1
+        st["cur_story"] = ("5300197", "训练失败")
+        self.assertFalse(
+            svp.should_trigger_story_visual_ocr("5300197", "训练失败", st, {}, shared_kind="train_fail")
+        )
+        learner = svp.StoryEventLearner()
+        ev_db_learn: dict = {}
+        learner.on_branch_selected("5300197", "训练失败", "1", st)
+        post_st = dict(st, ps=56)
+        self.assertTrue(
+            learner.finalize(
+                post_st,
+                ev_db_learn,
+                classify_fn=ev_engine.classify_shared_story_event,
+                save_fn=lambda _d: None,
+            )
+        )
+        self.assertEqual(ev_db_learn["5300197"]["branches"]["1"]["ps"], 10)
+
+        # 3) Issue #66 未入库事件 & 单次欧皇 +20 样本污染事件：均稳健首选选项 1，不误导赌命、不虚标百分比
+        strategy = ev_engine.load_strategy("training_flow")
+        adv_new = ev_engine.evaluate_story_event("5300197", "训练失败", st, strategy, {})
+        self.assertEqual(len(adv_new["scored_options"]), 2)
+        self.assertEqual(adv_new["scored_options"][0]["b_idx"], "1")
+        self.assertEqual(adv_new["scored_options"][1]["b_idx"], "2")
+        self.assertGreater(adv_new["scored_options"][0]["ev"], 0.0)
+        self.assertLess(adv_new["scored_options"][1]["ev"], adv_new["scored_options"][0]["ev"])
+        self.assertNotIn("50%", adv_new["scored_options"][1]["effects"])
+        self.assertEqual(
+            hud_badges._format_story_badge_effect(adv_new["scored_options"][0]["effects"]),
+            "精力+10",
+        )
+        self.assertEqual(
+            hud_badges._format_story_badge_effect(adv_new["scored_options"][1]["effects"]),
+            "概率精力+20 / 失败-20体",
+        )
+
+        # 仅含单次欧皇 +20 样本的 15005 也不得把选项 2 误判成 100% 必回 +20
+        skewed_db = {
+            "15005": {
+                "name": "龙宫寺训练失败事件",
+                "branches": {
+                    "2": {"count": 1, "effect_id": 3, "ps": 20, "coins": 0, "props": {}, "max_props": {}}
+                },
+            }
+        }
+        adv_skew = ev_engine.evaluate_story_event("15005", "龙宫寺训练失败事件", st, strategy, skewed_db)
+        self.assertEqual(adv_skew["scored_options"][0]["b_idx"], "1")
+        self.assertGreater(adv_skew["scored_options"][0]["ev"], adv_skew["scored_options"][1]["ev"])
+
+        # 4) 所有训练失败 / 训练大失败均对齐竖排双选项布局并正确挂贴纸
+        self.assertEqual(hud_badges.resolve_story_option_layout("5300197", "训练失败", 2), "vertical_two_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("15005", "龙宫寺训练失败事件", 2), "vertical_two_options")
+        self.assertEqual(hud_badges.resolve_story_option_layout("5300212", "训练大失败", 2), "vertical_two_options")
+
+        specs, trough = hud_badges._build_badges_story_choice(
+            {
+                "show_story": True,
+                "last_story_adv": adv_new,
+                "anc": hud_badges.DEFAULT_HUD_ANCHORS,
+                "show_sec": True,
+            }
+        )
+        self.assertEqual(trough, "")
+        self.assertEqual(len(specs), 2)
+        self.assertEqual(specs[0]["right"], "精力+10")
+        self.assertEqual(specs[1]["right"], "概率精力+20 / 失败-20体")
+        self.assertAlmostEqual(specs[0]["rx"], 0.500, places=3)
+        self.assertAlmostEqual(specs[1]["rx"], 0.500, places=3)
+        self.assertLess(specs[0]["ry"], specs[1]["ry"])
+
+
+class TestEventChoicesLocalOverlay(unittest.TestCase):
+    """静态基线只读 + 本地叠加层差分读写。"""
+
+    def setUp(self):
+        import live_coach
+
+        self.lc = live_coach
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+        self.base_path = os.path.join(self.td, "event_choices.json")
+        self.local_path = os.path.join(self.td, "event_choices.local.json")
+        self.base_db = {
+            "100": {
+                "name": "官方事件",
+                "branches": {
+                    "1": {
+                        "count": 3,
+                        "ps": 10,
+                        "coins": 0,
+                        "props": {},
+                        "max_props": {},
+                        "random_max_prop": 100,
+                        "label": "选项1",
+                    }
+                },
+            }
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(self.base_db, f, ensure_ascii=False, indent=2)
+        self._orig_events = self.lc.EVENTS_FILE
+        self._orig_local = self.lc.LOCAL_EVENTS_FILE
+        self._repo_base = os.path.join(ROOT_DIR, "data", "event_choices.json")
+        self._repo_local = os.path.join(ROOT_DIR, "data", "event_choices.local.json")
+        with open(self._repo_base, "rb") as f:
+            self._repo_base_bytes = f.read()
+        self._repo_local_existed = os.path.exists(self._repo_local)
+        self.lc.EVENTS_FILE = self.base_path
+
+    def tearDown(self):
+        self.lc.EVENTS_FILE = self._orig_events
+        self.lc.LOCAL_EVENTS_FILE = self._orig_local
+        self._td.cleanup()
+        with open(self._repo_base, "rb") as f:
+            self.assertEqual(f.read(), self._repo_base_bytes, "测试不得改写仓库 data/event_choices.json")
+        if not self._repo_local_existed:
+            self.assertFalse(
+                os.path.exists(self._repo_local),
+                "测试不得在仓库生成 data/event_choices.local.json",
+            )
+
+    def test_save_writes_local_overlay_and_keeps_baseline_readonly(self):
+        learned = self.lc.load_event_db()
+        learned["100"]["branches"]["1"]["count"] = 4
+        learned["100"]["branches"]["1"]["ps"] = 12
+        learned["100"]["branches"]["2"] = {
+            "count": 1,
+            "ps": 0,
+            "coins": 30,
+            "props": {},
+            "max_props": {},
+            "label": "选项2",
+        }
+        learned["99999"] = {
+            "name": "本地新学事件",
+            "branches": {
+                "1": {
+                    "count": 1,
+                    "ps": -20,
+                    "coins": 0,
+                    "props": {},
+                    "max_props": {},
+                    "label": "选项1",
+                }
+            },
+        }
+        self.lc.save_event_db(learned)
+
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            saved_base = json.load(f)
+        self.assertEqual(saved_base, self.base_db)
+
+        self.assertTrue(os.path.isfile(self.local_path))
+        with open(self.local_path, "r", encoding="utf-8") as f:
+            overlay = json.load(f)
+        self.assertEqual(
+            overlay,
+            {
+                "100": {
+                    "branches": {
+                        "1": learned["100"]["branches"]["1"],
+                        "2": learned["100"]["branches"]["2"],
+                    }
+                },
+                "99999": learned["99999"],
+            },
+        )
+        self.assertNotIn("name", overlay["100"])
+        self.assertEqual(overlay["100"]["branches"]["1"]["random_max_prop"], 100)
+
+        reloaded = self.lc.load_event_db()
+        self.assertEqual(reloaded["100"]["name"], "官方事件")
+        self.assertEqual(reloaded["100"]["branches"]["2"]["coins"], 30)
+        self.assertEqual(reloaded["99999"]["name"], "本地新学事件")
+
+    def test_merge_read_preserves_baseline_extension_fields(self):
+        overlay = {
+            "100": {
+                "branches": {
+                    "1": {
+                        "count": 9,
+                        "ps": 15,
+                        "coins": 0,
+                        "props": {},
+                        "max_props": {},
+                        "label": "选项1",
+                    }
+                }
+            }
+        }
+        with open(self.local_path, "w", encoding="utf-8") as f:
+            json.dump(overlay, f, ensure_ascii=False, indent=2)
+
+        merged = self.lc.load_event_db()
+        branch = merged["100"]["branches"]["1"]
+        self.assertEqual(branch["count"], 9)
+        self.assertEqual(branch["ps"], 15)
+        self.assertEqual(branch["random_max_prop"], 100)
+        self.assertEqual(merged["100"]["name"], "官方事件")
+
+    def test_no_diff_does_not_create_empty_local_file(self):
+        loaded = self.lc.load_event_db()
+        self.lc.save_event_db(loaded)
+        self.assertFalse(os.path.exists(self.local_path))
+
+    def test_corrupt_local_overlay_falls_back_to_baseline(self):
+        with open(self.local_path, "w", encoding="utf-8") as f:
+            f.write("{not-json")
+        loaded = self.lc.load_event_db()
+        self.assertEqual(loaded["100"]["name"], "官方事件")
+        self.assertEqual(loaded["100"]["branches"]["1"]["random_max_prop"], 100)
+        with open(self.local_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{not-json")
+
+    def test_monkeypatch_events_file_derives_sibling_local_json(self):
+        root_local = os.path.join(ROOT_DIR, "data", "event_choices.local.json")
+        existed_before = os.path.exists(root_local)
+        bytes_before = open(root_local, "rb").read() if existed_before else None
+
+        derived = self.lc.get_effective_local_events_file()
+        self.assertEqual(os.path.normcase(derived), os.path.normcase(self.local_path))
+        learned = self.lc.load_event_db()
+        learned["100"]["branches"]["1"]["count"] = 8
+        self.lc.save_event_db(learned)
+        self.assertTrue(os.path.isfile(self.local_path))
+        if existed_before:
+            self.assertEqual(open(root_local, "rb").read(), bytes_before)
+        else:
+            self.assertFalse(os.path.exists(root_local))
 
 
 if __name__ == "__main__":

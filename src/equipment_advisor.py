@@ -2562,8 +2562,6 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
                 "borrow_friends": list(item.get("borrow_friends") or []),
             })
 
-    active_pat = (rec.get("owned_pattern") if used_owned else rec.get("bis_pattern")) or {}
-    formation_short, formation_tone = _format_hud_pattern_short(active_pat)
     wish_short = _format_hud_wish_short(rec.get("wish_headline", ""))
 
     cid = int(c.get("id", 0))
@@ -2581,19 +2579,11 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
                 ),
             })
 
-    # 拼装极简底栏 Pango 富文本：训练位分布与星愿合并为清爽单行，仅有预警时追加次行
+    # 拼装极简底栏 Pango 富文本：仅保留通用毕业说明 / 星愿（已移除过时的配装阵型展示），有预警时追加次行
     footer_parts: list[str] = []
-    if used_owned:
-        if formation_short:
-            pat_col = "#047857" if formation_tone == "green" else "#334155"
-            footer_parts.append(
-                f"<span size='small' foreground='#64748B'>分布：</span>"
-                f"<span size='small' foreground='{pat_col}' weight='bold'>{html.escape(formation_short)}</span>"
-            )
-    else:
-        pat_suffix = f" · 分布：{html.escape(formation_short)}" if formation_short else ""
+    if not used_owned:
         footer_parts.append(
-            f"<span size='small' foreground='#1D4ED8'>通用毕业 5 卡推荐{pat_suffix}</span>"
+            "<span size='small' foreground='#1D4ED8'>通用毕业 5 卡推荐</span>"
         )
 
     if wish_short:
@@ -2613,8 +2603,8 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
         "icon_items": icon_items,
         "used_owned": used_owned,
         "is_generic_equip": not used_owned,
-        "formation_short": formation_short,
-        "formation_tone": formation_tone,
+        "formation_short": "",
+        "formation_tone": "neutral",
         "wish_short": wish_short,
         "alerts": alerts,
         "tip_markup": "\n".join(lines),

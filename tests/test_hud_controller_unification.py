@@ -771,12 +771,12 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertIn("ui.view.education.education_train_view_v3", st["active_ui_views"])
 
     def test_pre_edu_initactor_visibility_and_character_switch_regressions(self):
-        """回归测试：选人配装面板在离开编队/自动育成/笔记库/战术板后必须隐藏，且 A->B 改选（含跨行与预览包）必须即时更新且不重绘旧角。"""
+        """回归测试：选人配装面板前 2 步（训练核心/选择队友）隐藏、后 2 步（选笔记/选器材）显示，离开后清空，且 A->B 改选即时同步且不重绘旧角。"""
         import edu_state_machine as esm
         import linux_diegetic_hud as ldh
 
         st = esm.make_initial_state()
-        # 1. 大厅常驻栈底，进入选人并先选 A(1046)，再改选 B(1023)
+        # 1. 大厅常驻栈底，进入第 1 步「训练核心」并先选 A(1046)，再改选 B(1023)：后台追踪 pre_edu_char_id 但不弹配装卡
         esm.update_ui_state_from_line(
             st, "[UIManager] <color=cyan>OpenUIView</color> 1 true ui.view.lobby.lobby_main_view\n"
         )
@@ -787,14 +787,14 @@ class TestHudControllerUnification(unittest.TestCase):
             st, "[NETWORK] request_call: education.cs_edu_initactor_record {initactor_cfg_id = 1046}\n"
         )
         self.assertTrue(r_a["changed"])
-        self.assertEqual(r_a["mode"], "initactor")
+        self.assertEqual(r_a["mode"], "hidden")
         self.assertEqual(st["pre_edu_char_id"], 1046)
 
         r_b = esm.update_ui_state_from_line(
             st, "[NETWORK] request_call: education.cs_edu_initactor_record {initactor_cfg_id = 1023}\n"
         )
         self.assertTrue(r_b["changed"])
-        self.assertEqual(r_b["mode"], "initactor")
+        self.assertEqual(r_b["mode"], "hidden")
         self.assertEqual(st["pre_edu_char_id"], 1023)
 
         # 2. 跨行 cs_edu_initactor_record（含嵌套子表）与 cs_preview_auto_education 改选 C(1019) -> D(1038)
@@ -812,49 +812,78 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertTrue(r_d["changed"])
         self.assertEqual(st["pre_edu_char_id"], 1038)
 
-        # 3. 选人界面中长按角色打开详情页 initactor_main_view_v4 临时隐藏，关闭后自动恢复
+        # 3. 第 2 步「选择队友」仍不弹配装卡；进入第 3 步「选择笔记」与第 4 步「选择器材」立即显示配装卡
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>OpenUIView</color> 3 true ui.view.card.initactor_v2.initactor_main_view_v4\n"
+            st, "[UIManager] <color=cyan>OpenUIView</color> 3 true ui.view.education.formation.ui_education_formation_teammate_panel_v2\n"
         )
         self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
+        r_note = esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 4 true ui.view.education.formation.formation_train_note_select_view\n"
+        )
+        self.assertTrue(r_note["changed"])
+        self.assertEqual(r_note["mode"], "initactor")
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>CloseUIView</color> 4 ui.view.card.initactor_v2.initactor_main_view_v4\n"
+            st, "[UIManager] <color=cyan>OpenUIView</color> 5 true ui.view.education.formation.formation_support_select_view_v2\n"
         )
         self.assertEqual(esm.compute_active_hud_view_mode(st), "initactor")
 
-        # 4. 多步编队按实机顺序关闭（主面板先关、队友/笔记/器材后关）后必须清零并隐藏
+        # 3b. 选笔记/器材界面中打开角色详情页 initactor_main_view_v4 临时隐藏，关闭后自动恢复
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>OpenUIView</color> 5 true ui.view.education.formation.ui_education_formation_teammate_panel_v2\n"
+            st, "[UIManager] <color=cyan>OpenUIView</color> 6 true ui.view.card.initactor_v2.initactor_main_view_v4\n"
         )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>OpenUIView</color> 6 true ui.view.education.formation.formation_train_note_select_view\n"
+            st, "[UIManager] <color=cyan>CloseUIView</color> 7 ui.view.card.initactor_v2.initactor_main_view_v4\n"
         )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "initactor")
+
+        # 3c. 从选器材退回选笔记仍显示，再退回「选择队友」立即隐藏但保留 pre_edu_char_id
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>CloseUIView</color> 7 ui.view.education.formation.ui_education_formation_main_player_panel_v2\n"
+            st, "[UIManager] <color=cyan>CloseUIView</color> 8 ui.view.education.formation.formation_support_select_view_v2\n"
         )
         self.assertEqual(esm.compute_active_hud_view_mode(st), "initactor")
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>CloseUIView</color> 8 ui.view.education.formation.ui_education_formation_teammate_panel_v2\n"
+            st, "[UIManager] <color=cyan>CloseUIView</color> 9 ui.view.education.formation.formation_train_note_select_view\n"
+        )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
+        self.assertEqual(st["pre_edu_char_id"], 1038)
+
+        # 4. 再次进入选笔记后，多步编队按实机顺序全部关闭必须清零并隐藏
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>OpenUIView</color> 10 true ui.view.education.formation.formation_train_note_select_view\n"
         )
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>CloseUIView</color> 9 ui.view.education.formation.formation_train_note_select_view\n"
+            st, "[UIManager] <color=cyan>CloseUIView</color> 11 ui.view.education.formation.ui_education_formation_main_player_panel_v2\n"
+        )
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "initactor")
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>CloseUIView</color> 12 ui.view.education.formation.ui_education_formation_teammate_panel_v2\n"
+        )
+        esm.update_ui_state_from_line(
+            st, "[UIManager] <color=cyan>CloseUIView</color> 13 ui.view.education.formation.formation_train_note_select_view\n"
         )
         self.assertIsNone(st["pre_edu_char_id"])
         self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
 
+        # 4b. 笔记本回收站弹窗虽在 education.formation 命名空间下，绝不误判为配装视图
+        st_rec = esm.make_initial_state()
+        st_rec["pre_edu_char_id"] = 1011
+        st_rec["active_ui_views"] = {"ui.view.education.formation.train_note_recycle_view"}
+        self.assertEqual(esm.compute_active_hud_view_mode(st_rec), "hidden")
+
         # 5. 自动育成开局 (cs_start_auto_education) 后进入笔记库/战术板必须保持 hidden
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>OpenUIView</color> 10 true ui.view.education.formation.ui_education_formation_main_player_panel_v2\n"
+            st, "[UIManager] <color=cyan>OpenUIView</color> 14 true ui.view.education.formation.ui_education_formation_main_player_panel_v2\n"
         )
         esm.update_ui_state_from_line(
             st, "[NETWORK] request_call: education.cs_edu_initactor_record {initactor_cfg_id = 1023}\n"
         )
-        self.assertEqual(esm.compute_active_hud_view_mode(st), "initactor")
+        self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
         esm.update_ui_state_from_line(st, "[NETWORK] request_call: education.cs_start_auto_education {\n")
         self.assertIsNone(st["pre_edu_char_id"])
         self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
         esm.update_ui_state_from_line(
-            st, "[UIManager] <color=cyan>OpenUIView</color> 11 true ui.view.train_note.train_note_main_view_v2\n"
+            st, "[UIManager] <color=cyan>OpenUIView</color> 15 true ui.view.train_note.train_note_main_view_v2\n"
         )
         self.assertEqual(esm.compute_active_hud_view_mode(st), "hidden")
 
@@ -877,7 +906,7 @@ class TestHudControllerUnification(unittest.TestCase):
         hud.refresh_scene_overlay = lambda s: refreshed.append(s)
         # 角色已改成 1023 -> 不得重绘 1046
         st_b = esm.make_initial_state()
-        st_b["active_ui_views"] = {"ui.view.education.formation.ui_education_formation_main_player_panel_v2"}
+        st_b["active_ui_views"] = {"ui.view.education.formation.formation_train_note_select_view"}
         st_b["pre_edu_char_id"] = 1023
         hud.set_hud_config({"style": "badge"}, state=st_b)
         self.assertEqual(rendered, [])
@@ -1402,6 +1431,89 @@ class TestHudControllerUnification(unittest.TestCase):
             "[12-31 00:53:35]:[INFO][UIManager] OpenUIView ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
         )
         self.assertEqual(ev_reopen["mode"], "store")
+
+    def test_store_repeat_buy_keep_store_open_restores_store_without_reopen_event(self):
+        """实机原地连买（_StepRepeatBuy）：进 110 瞬隐，全程不发 CloseUIView/OpenUIView store_view，切回状态 1/16 带 keep_store_open=true 必须立刻恢复 store。"""
+        st = live_coach.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["ycjm_scene"] = "ycjm01"
+        st["round"] = 7
+        st["exp_round"] = 9
+        st["active_ui_views"] = {
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_train_view",
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
+        }
+        st["store_open"] = True
+        st["edu_state_id"] = 1
+        self.assertEqual(live_coach.compute_active_hud_view_mode(st), "store")
+
+        seq = [
+            "[12-31 17:15:32]:[INFO][EDU_MODEL]_SwitchState 进入状态:    110    {",
+            "  buy_num = 1,",
+            "  store_item_id = 31112",
+            "}",
+            "[12-31 17:15:32]:[INFO][UIManager] OpenUIView 1092942 true ui.view.education.chapter.blizzard.edu_chapter_blizzard_effect_animation_popup_view",
+            "[12-31 17:15:32]:[INFO][UIManager] CloseUIView 1093020 ui.view.education.chapter.blizzard.edu_chapter_blizzard_effect_animation_popup_view TipsRoot",
+            "[12-31 17:15:32]:[INFO][EDU_MODEL]_SwitchState 离开状态:    110",
+            "[12-31 17:15:32]:[INFO][EDU_MODEL]_SwitchState 进入状态:    1    {",
+            "  after_store_buy = true,",
+            "  edu_common_effect_list = {},",
+            "  keep_store_open = true,",
+            "  show_store = false,",
+            "  store_reopen_item_id = 31112,",
+            "}",
+        ]
+        modes = []
+        for ln in seq:
+            ev = live_coach.update_ui_state_from_line(st, ln)
+            modes.append(ev["mode"])
+        # 进 110 到看到 keep_store_open=true 前全部保持 hidden，绝不闪出 ycjm01；命中 keep_store_open=true 立即回 store
+        self.assertTrue(all(m == "hidden" for m in modes[:10]), f"恢复前出现误切屏: {modes[:10]}")
+        self.assertEqual(modes[10], "store")
+        self.assertEqual(modes[-1], "store")
+        self.assertTrue(st["store_open"])
+        self.assertIn(
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
+            st["active_ui_views"],
+        )
+
+        # 比赛日（edu_state_id == 16）原地连买（含超 16 行多行参数表）同样零闪现并恢复 store
+        st_m = live_coach.make_initial_state()
+        st_m["chapter_cfg_id"] = 6
+        st_m["ycjm_scene"] = "ycjm01"
+        st_m["round_type"] = 0
+        st_m["edu_state_id"] = 16
+        st_m["store_open"] = True
+        st_m["active_ui_views"] = {
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_train_view",
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
+        }
+        m_seq = [
+            "[12-31 17:16:00]:[INFO][EDU_MODEL]_SwitchState 进入状态:    110    {",
+            "  buy_num = 1,",
+            "}",
+            "[12-31 17:16:01]:[INFO][EDU_MODEL]_SwitchState 进入状态:    16    {",
+            "  after_store_buy = true,",
+            "  edu_common_effect_list = {",
+            *[f"    item_{k} = {k}," for k in range(20)],
+            "  },",
+            "  keep_store_open = true,",
+            "  show_store = false,",
+            "}",
+        ]
+        m_modes = [live_coach.update_ui_state_from_line(st_m, ln)["mode"] for ln in m_seq]
+        self.assertTrue(all(m == "hidden" for m in m_modes[:-3]), f"比赛日连买前误闪 match_ready: {m_modes}")
+        self.assertEqual(m_modes[-3], "store")
+        self.assertEqual(m_modes[-1], "store")
+        self.assertTrue(st_m["store_open"])
+
+        # 手动关闭商店后正常回到 match_ready
+        ev_close = live_coach.update_ui_state_from_line(
+            st_m,
+            "[12-31 17:16:05]:[INFO][UIManager] CloseUIView 1094000 ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view NormalRoot",
+        )
+        self.assertEqual(ev_close["mode"], "match_ready")
+        self.assertFalse(st_m["store_open"])
 
     def test_store_to_hidden_immediate_hide_skips_debounce_but_normal_keeps_80ms(self):
         """从 store 点击购买切入 hidden（状态 110）必须 0ms 立即隐藏，避免 80ms 拖尾盖住动画；普通场景仍走 80ms 防抖。"""

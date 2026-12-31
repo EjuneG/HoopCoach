@@ -1735,6 +1735,109 @@ class TestStoreOcrAndDualFactorConvergence(unittest.TestCase):
         rep_txt = rcd.format_review_report(ev_prob, {"dict_version": "1"}, use_color=False)
         self.assertIn("PROBABILISTIC_CANDIDATE", rep_txt)
 
+    def test_hud_status_placeholder_titles_and_aurora_30309_catalog(self) -> None:
+        for bad_t in ("识卡中", "识卡中...", "识别中", "解析中", "加载中"):
+            self.assertTrue(
+                cd.is_polluted_gasha_ocr_title(bad_t, cfg_id=30320),
+                f"gasha 应拦截 HUD 占位状态字: {bad_t}",
+            )
+            self.assertTrue(
+                cd.is_polluted_store_ocr_title(bad_t, item_id=31220),
+                f"store 应拦截 HUD 占位状态字: {bad_t}",
+            )
+        # 正常词条不受影响
+        self.assertFalse(cd.is_polluted_gasha_ocr_title("极光献祭", cfg_id=30309))
+        self.assertFalse(cd.is_polluted_store_ocr_title("拉丝昆布汁", item_id=31216))
+
+        # 雪原「极光献祭」30309 静态映射与 +12/+24 升阶全覆盖
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30309), (30901, 0))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30321), (30901, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30333), (30901, 2))
+        self.assertEqual(
+            cc.resolve_blizzard_gashapon_base_and_tier(30321, trans_id_list=[30309, 30321]),
+            (30901, 1),
+        )
+
+    def test_review_min_version_filter_and_ppa_bucket_5(self) -> None:
+        try:
+            import scripts.review_crowd_dict as rcd
+        except ImportError:
+            self.skipTest("scripts.review_crowd_dict not present in public repo")
+
+        # 1) --min-version 过滤老版本脏样本并准确重算聚合计数
+        cands = [
+            {
+                "obs_key": "store:blizzard:31028",
+                "obs_kind": "store_diff",
+                "chapter_family": "blizzard",
+                "total_rows": 2,
+                "distinct_devices": 2,
+                "distinct_ip_days": 2,
+                "gold_count": 2,
+                "conflict_count": 2,
+                "latest_day": "2026-12-29",
+                "samples": [
+                    {"app_version": "0.33.0", "device_hash": "d1", "ip_day_hash": "i1", "clean_grade": "gold", "conflict_local": 1, "day": "2026-12-29", "payload": {}},
+                    {"app_version": "0.33.0", "device_hash": "d2", "ip_day_hash": "i2", "clean_grade": "gold", "conflict_local": 1, "day": "2026-12-29", "payload": {}},
+                ],
+            },
+            {
+                "obs_key": "gasha:blizzard:30309",
+                "obs_kind": "gasha_ocr",
+                "chapter_family": "blizzard",
+                "total_rows": 3,
+                "distinct_devices": 3,
+                "distinct_ip_days": 3,
+                "gold_count": 3,
+                "conflict_count": 0,
+                "latest_day": "2026-12-31",
+                "samples": [
+                    {"app_version": "0.33.0", "device_hash": "old1", "ip_day_hash": "oi1", "clean_grade": "gold", "conflict_local": 0, "day": "2026-12-28", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "title": "极光献祭", "confidence": 0.94}},
+                    {"app_version": "0.34.1", "device_hash": "new1", "ip_day_hash": "ni1", "clean_grade": "gold", "conflict_local": 0, "day": "2026-12-30", "payload": {"base_cfg_id": 30901, "upgrade_tier": 0, "title": "极光献祭", "confidence": 0.94}},
+                    {"app_version": "0.34.2", "device_hash": "new2", "ip_day_hash": "ni2", "clean_grade": "gold", "conflict_local": 0, "day": "2026-12-31", "payload": {"base_cfg_id": 30901, "upgrade_tier": 0, "title": "极光献祭", "confidence": 0.94}},
+                ],
+            },
+        ]
+        kept = rcd.filter_candidates_by_min_version(cands, "0.34.0")
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["obs_key"], "gasha:blizzard:30309")
+        self.assertEqual(kept[0]["total_rows"], 2)
+        self.assertEqual(kept[0]["distinct_devices"], 2)
+        self.assertEqual(kept[0]["latest_day"], "2026-12-31")
+        self.assertEqual(kept[0]["app_versions"], ["0.34.1", "0.34.2"])
+        rep_min = rcd.format_review_report([], {"dict_version": "0"}, use_color=False, min_version="0.34.0")
+        self.assertIn(">=v0.34.0", rep_min)
+
+        # 2) 审核台严格校验与构造提案放行 ppa_bucket=5、拦截 ppa_bucket=6
+        good_entry = {
+            "name": "雪原彩卡新品",
+            "cat": "stat",
+            "orig_price": 120,
+            "mode": "random_1",
+            "gain": 70,
+            "ppa_bucket": 5,
+            "uses_store_ppa": True,
+        }
+        rcd._strict_validate_overlay_enums({"blizzard": {"39999": good_entry}, "ch5": {}}, {})
+        bad_entry = dict(good_entry, ppa_bucket=6)
+        with self.assertRaises(ValueError):
+            rcd._strict_validate_overlay_enums({"blizzard": {"39999": bad_entry}, "ch5": {}}, {})
+        built = rcd._build_store_overlay_from_ocr_consensus(
+            39999,
+            "blizzard",
+            {
+                "name": "雪原彩卡新品",
+                "cat": "stat",
+                "mode": "random_1",
+                "gain": 70,
+                "orig_price": 120,
+                "uses_store_ppa": True,
+                "ppa_bucket": 5,
+            },
+        )
+        self.assertIsNotNone(built)
+        self.assertEqual(built["ppa_bucket"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -451,6 +451,7 @@ class LQSNCoachDesktopApp:
         self._gacha_chain_auto_capture = None
         self._store_detail_auto_capture = None
         self._story_choice_auto_capture = None
+        self._formation_main_char_auto_capture = None
         self._story_event_learner = None
         self._blizzard_gasha_learned_cache: dict[int, dict] = {}
         self._blizzard_gasha_learned_diag_cache: dict[int, dict] = {}
@@ -7109,6 +7110,7 @@ class LQSNCoachDesktopApp:
         sig = (mode, data_sig)
         sig_str = repr(sig)
         data_sig_str = repr(data_sig)
+        self._sync_formation_main_char_auto_capture(state, mode)
         if not force and sig_str == self._last_rendered_sig:
             self.hud.refresh_scene_overlay(state)
             return
@@ -8450,6 +8452,83 @@ class LQSNCoachDesktopApp:
         if ctrl is not None:
             ctrl.cancel_pending()
 
+    def _get_formation_main_char_auto_capture(self):
+        ctrl = getattr(self, "_formation_main_char_auto_capture", None)
+        if ctrl is None:
+            try:
+                import formation_visual_parser
+
+                def _is_pending(expected_seq: int) -> bool:
+                    if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+                        return False
+                    st = self.mirror.state
+                    return bool(
+                        formation_visual_parser.is_teammate_panel_top_active(st)
+                        and int(st.get("pre_edu_teammate_seq", 0) or 0) == int(expected_seq)
+                    )
+
+                def _on_resolved(tm_seq: int, char_id: int, parsed: dict) -> None:
+                    if getattr(self, "_closing", False):
+                        return
+                    try:
+                        root_w = getattr(self, "root", None)
+                        if root_w is not None:
+                            root_w.after(
+                                0,
+                                lambda s=int(tm_seq), cid=int(char_id), p=dict(parsed or {}): self._on_formation_main_char_ocr_resolved(
+                                    s, cid, p
+                                ),
+                            )
+                    except Exception:
+                        pass
+
+                ctrl = formation_visual_parser.FormationMainCharAutoCaptureController(
+                    on_resolved=_on_resolved,
+                    is_still_pending=_is_pending,
+                )
+                self._formation_main_char_auto_capture = ctrl
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.init_formation_main_char_auto_capture", exc)
+                return None
+        return ctrl
+
+    def _sync_formation_main_char_auto_capture(self, state: dict, mode: str) -> None:
+        if getattr(self, "_closing", False):
+            return
+        tm_seq = int(state.get("pre_edu_teammate_seq", 0) or 0)
+        if tm_seq > 0 and not state.get("ycjm_scene"):
+            try:
+                import formation_visual_parser
+
+                if formation_visual_parser.is_teammate_panel_top_active(state):
+                    ctrl = self._get_formation_main_char_auto_capture()
+                    if ctrl is not None:
+                        ctrl.trigger_for_teammate_panel(tm_seq)
+                    return
+            except Exception as exc:
+                storage_io.log_throttled_error("win_launcher.sync_formation_main_char_ocr", exc)
+        ctrl = getattr(self, "_formation_main_char_auto_capture", None)
+        if ctrl is not None:
+            ctrl.cancel_pending()
+
+    def _on_formation_main_char_ocr_resolved(self, tm_seq: int, char_id: int, parsed: dict) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
+            return
+        try:
+            import formation_visual_parser
+
+            if formation_visual_parser.apply_visual_pre_edu_char_to_state(
+                self.mirror.state,
+                int(char_id),
+                expected_teammate_seq=int(tm_seq),
+                parsed=parsed,
+            ):
+                if hasattr(self.mirror, "_set_cur_main_actor_id"):
+                    self.mirror._set_cur_main_actor_id(int(char_id))
+                self._render_current_state(force=True)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.on_formation_main_char_ocr_resolved", exc)
+
     def _on_story_choice_ocr_resolved(self, ev_id: str, ev_seq: int, parsed: dict) -> None:
         if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
             return
@@ -8720,7 +8799,7 @@ class LQSNCoachDesktopApp:
             setattr(self, t_attr, None)
 
         # 显式关闭可能仍挂在实例上的视觉扫描会话（释放异步 OCR 队列与工作线程）
-        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture", "_gacha_chain_auto_capture", "_store_detail_auto_capture", "_story_choice_auto_capture"):
+        for sess_attr in ("_note_scan_session", "_equip_scan_session", "_support_scan_session", "_rainbow_auto_capture", "_roster_detail_auto_capture", "_gacha_chain_auto_capture", "_store_detail_auto_capture", "_story_choice_auto_capture", "_formation_main_char_auto_capture"):
             sess = getattr(self, sess_attr, None)
             if sess is not None:
                 try:

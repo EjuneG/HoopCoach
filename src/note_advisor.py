@@ -294,7 +294,9 @@ def normalize_harmony_entries(note_or_entries, harmony_targets: Optional[dict] =
         if tk not in out:
             out[tk] = t_stars
         elif max(t_stars) > max(out[tk]):
-            out[tk] = sorted(out[tk] + [max(t_stars)], reverse=True)[:10]
+            # harmony_targets 是最高星投影而非额外词条：当其高于旧 harmony_entries 最高星时，
+            # 替换原最高星而非追加，防止单条低星更新为高星后被双计为 [2, 1] / [3, 1]。
+            out[tk] = sorted([max(t_stars)] + out[tk][1:], reverse=True)[:10]
     return out
 
 
@@ -1988,12 +1990,18 @@ def sync_note_and_actor_pool(
             for vk, vn in borrowed_notes.items():
                 if not str(vk).startswith("v_") or not isinstance(vn, dict):
                     continue
-                if int(vn.get("actor_id") or 0) != c_aid or abs(int(vn.get("score") or 0) - c_sc) > 1:
-                    continue
                 v_fr = str(vn.get("friend") or "").strip()
                 v_fp = str(vn.get("nickname_fingerprint") or (v_fr if _is_nickname_fp(v_fr) else "")).strip()
                 bound_fr = nickname_bindings.get(v_fp, "") if v_fp else ""
-                if (c_fr and v_fr == c_fr) or (bound_fr and c_fr == bound_fr) or _is_nickname_fp(v_fr):
+                same_friend = bool((c_fr and v_fr == c_fr) or (bound_fr and c_fr == bound_fr))
+                if int(vn.get("actor_id") or 0) == c_aid and abs(int(vn.get("score") or 0) - c_sc) <= 1:
+                    if same_friend or _is_nickname_fp(v_fr):
+                        return True
+                elif (
+                    same_friend
+                    and get_note_precision_layer(vk, vn) == "visual_front"
+                    and _same_borrow_card_stats_despite_avatar_mismatch(cand, vn)
+                ):
                     return True
             return False
 
@@ -2990,6 +2998,22 @@ def _merge_note_three_layer(
     return merged
 
 
+def _same_borrow_card_stats_despite_avatar_mismatch(gt_note: dict, vis_note: dict) -> bool:
+    """
+    同好友借用卡跨头像误识强匹配校验：
+    仅当双方 `score` 精确相等 (>0) 且正面主属性 `stat_bonuses` 与上限属性 `cap_bonuses` 均非空并完全精确一致时返回 True。
+    用于在纯正面视觉扫卡误识头像（如 1007 闪堂误识为 1011 羽田）时，保护已有高精度真值卡不被当成“换卡”踢出，
+    并在日志真值捕获后将临时视觉卡原地升格纠偏为真实 actor_id。
+    """
+    _, g_sc, g_sb, g_cb = compute_note_physical_fingerprint(gt_note)
+    _, v_sc, v_sb, v_cb = compute_note_physical_fingerprint(vis_note)
+    if g_sc <= 0 or g_sc != v_sc:
+        return False
+    if not g_sb or not g_cb or not v_sb or not v_cb:
+        return False
+    return g_sb == v_sb and g_cb == v_cb
+
+
 def _fingerprints_compatible_for_promotion(gt_note: dict, vis_note: dict) -> bool:
     """判断一条视觉临时笔记与一条日志真值笔记是否命中同一张物理卡片（支持全指纹精确命中与正面子集兼容）。"""
     g_aid, g_sc, g_sb, g_cb = compute_note_physical_fingerprint(gt_note)
@@ -3073,6 +3097,20 @@ def promote_visual_notes_in_pool(
             if g_fr and (g_fr == v_fr or (bound_fr and g_fr == bound_fr) or _is_nickname_fp(v_fr)):
                 matched_gk = gk
                 break
+        # 兜底纠偏：若纯正面视觉借用卡因立绘误识导致 actor_id 与日志真值不一致，
+        # 但同好友 + 精确同分 + 正面主属性与上限属性数值 100% 一致，仍原地升格为日志真值并清理误识临时卡
+        if matched_gk is None and get_note_precision_layer(vk, vnote) == "visual_front":
+            cands_stat_match: list[str] = []
+            bound_fr = (nickname_bindings or {}).get(v_fp_nick, "") if v_fp_nick else ""
+            for gk in gt_bor_keys:
+                gnote = borrowed_notes[gk]
+                g_fr = str(gnote.get("friend") or "").strip()
+                if not g_fr or not (g_fr == v_fr or (bound_fr and g_fr == bound_fr)):
+                    continue
+                if _same_borrow_card_stats_despite_avatar_mismatch(gnote, vnote):
+                    cands_stat_match.append(gk)
+            if len(cands_stat_match) == 1:
+                matched_gk = cands_stat_match[0]
         if matched_gk is not None:
             gt_obj = borrowed_notes[matched_gk]
             gt_obj["borrow_sources"] = _normalize_borrow_sources(
@@ -3683,6 +3721,16 @@ def merge_visual_note_scan(
                     if int(nb.get("actor_id") or 0) == inc["actor_id"] and abs(int(nb.get("score") or 0) - inc["score"]) <= 1:
                         matched_key = k
                         break
+                # 防纯正面视觉立绘误识踢飞同好友高精度真值卡：同好友 + 精确同分 + 正面双属性数值 100% 一致时，
+                # 判定为同一张物理卡并保留 log_gt / visual_detail 原真实 actor_id
+                if matched_key is None and layer == "visual_front":
+                    exact_stat_cands = [
+                        k for k in same_friend_keys
+                        if get_note_precision_layer(k, borrowed_notes[k]) in ("log_gt", "visual_detail")
+                        and _same_borrow_card_stats_despite_avatar_mismatch(borrowed_notes[k], inc)
+                    ]
+                    if len(exact_stat_cands) == 1:
+                        matched_key = exact_stat_cands[0]
                 if matched_key is None and fuzzy_same_card_key is not None:
                     matched_key = fuzzy_same_card_key
 
@@ -6612,7 +6660,7 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             friend_disp = friend_raw
         sp_tag = _format_combo_superpower_tag(n1, nb)
 
-        src_short, _ = get_borrow_source_tag(nb, ba_allowed if ba_allowed else None)
+        src_short, src_long = get_borrow_source_tag(nb, ba_allowed if ba_allowed else None)
         if src_short == "协":
             badge_prefix = "协借"
         elif src_short == "友":
@@ -6626,7 +6674,24 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         right_tag = str(cb.get("disambig_tag_2") or borrow_disambig.get(id(nb), "") or "").strip()
         left_tag_mk = f"<span foreground='#0369A1' weight='bold'>·{html.escape(left_tag)}</span>" if left_tag else ""
         right_tag_mk = f"<span foreground='#0369A1' weight='bold'>·{html.escape(right_tag)}</span>" if right_tag else ""
-        friend_mk = f"<span foreground='#526585'>（{html.escape(friend_disp)}）</span>" if friend_disp else ""
+        src_disp = "好友/协会" if src_long == "好友·协会" else src_long
+        src_fg = "#B45309" if src_short == "协" else "#047857"
+        if src_disp and friend_disp:
+            friend_mk = (
+                f"<span foreground='#526585'>（</span>"
+                f"<span foreground='{src_fg}' weight='bold'>{html.escape(src_disp)}</span>"
+                f"<span foreground='#526585'>·{html.escape(friend_disp)}）</span>"
+            )
+        elif src_disp:
+            friend_mk = (
+                f"<span foreground='#526585'>（</span>"
+                f"<span foreground='{src_fg}' weight='bold'>{html.escape(src_disp)}</span>"
+                f"<span foreground='#526585'>）</span>"
+            )
+        elif friend_disp:
+            friend_mk = f"<span foreground='#526585'>（{html.escape(friend_disp)}）</span>"
+        else:
+            friend_mk = ""
         sp_mk = f"   <span size='small' foreground='#7C3AED' weight='bold'>{html.escape(sp_tag)}</span>" if sp_tag else ""
         lines.append(
             f"<span weight='bold' foreground='{badge_color}'>★ {badge_prefix} {compat}·{html.escape(rank_nm)}</span>  "
@@ -6649,6 +6714,7 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             "right_tag": right_tag,
             "right_is_borrow": True,
             "borrow_source": src_short,
+            "borrow_source_long": src_long,
             "friend": friend_disp,
             "superpower": sp_tag,
         })

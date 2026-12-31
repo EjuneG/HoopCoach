@@ -25,9 +25,11 @@ from .primitives import (
     cmd_has_companion_npc,
     compact_potion_pair_short_name,
     count_training_days_in_window,
+    get_blizzard_onsen_r25_ps_req,
     get_store_item_meta,
     get_store_potion_effective_ps,
     get_weekday_supply_vps_scale,
+    has_blizzard_onsen_r25_full_team,
     has_doumeki_in_lineup,
     has_pending_blizzard_shop_ppa_growth,
     is_match_day_round,
@@ -252,6 +254,16 @@ def eval_weekday_stamina_potion_advice(
             if (ps_end_new + fri_camp_heal_p) >= 49
             else 0.0
         )
+        r25_safe_ps_p = (
+            get_blizzard_onsen_r25_ps_req(state)[1]
+            if (is_bliz and exp_r == 24 and has_blizzard_onsen_r25_full_team(state))
+            else 60
+        )
+        r25_risk_relieved = (
+            float(item_x.get("r25_risk_ev", 0.0) or 0.0)
+            if (ps_end_new + wk_next_heal) >= r25_safe_ps_p
+            else 0.0
+        )
         # 若本训原因下训跌破望月/克拉丽丝体力线被预扣罚分，喝药后不再跌破则同步解除
         passive_relieved = 0.0
         if lineup_th > 0 and passive_loss > 0.0:
@@ -267,6 +279,7 @@ def eval_weekday_stamina_potion_advice(
         delta_win = (
             float(rescue_info["zf_ev"])
             + sat_risk_relieved
+            + r25_risk_relieved
             + passive_relieved
             + dv_end
             - baseline_ev
@@ -303,7 +316,14 @@ def eval_weekday_stamina_potion_advice(
                     if (ps_top_tom + fri_camp_heal_p) >= 49
                     else 0.0
                 )
-                b2_top_delay = max(0.0, p_hit * (dv_tom + top_sat_relieved) + stat_ev_p - gold_opp_p)
+                top_r25_relieved = (
+                    float((top_cmd or {}).get("r25_risk_ev", 0.0) or 0.0)
+                    if (ps_top_tom + wk_next_heal) >= r25_safe_ps_p
+                    else 0.0
+                )
+                b2_top_delay = max(
+                    0.0, p_hit * (dv_tom + top_sat_relieved + top_r25_relieved) + stat_ev_p - gold_opp_p
+                )
                 # 同步补齐「今日直接裸训目标训练 + 明日再买同款药」等价对照组：
                 # 当 fail_rate==0 且裸训无周六低体/望月体力线惩罚时，今日先买药再训与今日裸训明日再买药终态等价
                 # （若今日先喝药撞顶溢出反而更亏），自然抵消伪翻盘增益；若裸训有失败率、破被动或周六风险则如实保留真实救场收益。
@@ -316,7 +336,14 @@ def eval_weekday_stamina_potion_advice(
                     strategy=strategy,
                     vps_scale_override=eff_vps_scale,
                 )
-                b2_self_total = self_raw_ev + max(0.0, p_hit * dv_self_tom + stat_ev_p - gold_opp_p)
+                self_r25_relieved = (
+                    float(item_x.get("r25_risk_ev", 0.0) or 0.0)
+                    if (ps_self_tom + wk_next_heal) >= r25_safe_ps_p
+                    else 0.0
+                )
+                b2_self_total = self_raw_ev + max(
+                    0.0, p_hit * (dv_self_tom + self_r25_relieved) + stat_ev_p - gold_opp_p
+                )
                 b2_self_delay = max(0.0, b2_self_total - baseline_ev)
                 b2_extra = max(b2_top_delay, b2_self_delay)
                 net_val -= b2_extra

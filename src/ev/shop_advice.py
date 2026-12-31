@@ -39,6 +39,7 @@ from .primitives import (
     get_blizzard_store_eff_ppa,
     get_crit_ready_equipment_count,
     get_days_until_shop_refresh,
+    get_effective_season_enhance_total_lv,
     get_remaining_trains,
     get_store_item_meta,
     get_store_potion_effective_ps,
@@ -2971,13 +2972,13 @@ def plan_final_match_shop_clearance(
         iprice = max(0, int(it.get("price", 0) or 0))
         if iid <= 0 or inum <= 0 or iid in seen_ids:
             continue
-        if iid == BLIZZARD_STORE_FREE_GIFT_ID:
+        if iid in (BLIZZARD_STORE_FREE_GIFT_ID, 31227):
             shelf_has_gift5 = True
-        elif iid == 31223:
+        elif iid in (31223, 31228):
             shelf_has_gift15 = True
-        elif iid == 31224:
+        elif iid in (31224, 31229):
             shelf_has_gift30 = True
-        elif iid == 31226:
+        elif iid in (31226, 31231):
             shelf_has_gift60 = True
 
         meta = get_store_item_meta(iid, state)
@@ -3180,11 +3181,28 @@ def plan_final_match_shop_clearance(
     if has_hinata_clr and len(viable_cands) > 1:
         viable_cands.sort(key=lambda x: (int(x["price"]), -float(x["unit_ev"]), int(x["id"])))
 
-    # 雪原买满赠礼（5件 31222 / 15件 31223 / 30件 31224 / 60件 31226 神秘补给箱）跳档奖励
+    # 雪原买满赠礼（5件 31222/31227 / 15件 31223/31228 / 30件 31224/31229 / 60件 31226/31231 补给箱）跳档奖励
     can_trigger_gift5 = bool(is_bliz and not shelf_has_gift5 and post_free_buy_cnt < int(BLIZZARD_STORE_FREE_GIFT_THRESHOLD))
     can_trigger_gift15 = bool(is_bliz and not shelf_has_gift15 and post_free_buy_cnt < 15)
     can_trigger_gift30 = bool(is_bliz and not shelf_has_gift30 and post_free_buy_cnt < 30)
     can_trigger_gift60 = bool(is_bliz and not shelf_has_gift60 and post_free_buy_cnt < 60)
+    _enh_lv = get_effective_season_enhance_total_lv(state)
+    _gift_upgraded = bool(_enh_lv is not None and _enh_lv >= 190)
+    _gift_milestones = (
+        (
+            (can_trigger_gift5, int(BLIZZARD_STORE_FREE_GIFT_THRESHOLD), 31227, "买5赠礼"),
+            (can_trigger_gift15, 15, 31228, "神秘补给箱"),
+            (can_trigger_gift30, 30, 31229, "豪华补给箱"),
+            (can_trigger_gift60, 60, 31231, "豪华补给箱"),
+        )
+        if _gift_upgraded
+        else (
+            (can_trigger_gift5, int(BLIZZARD_STORE_FREE_GIFT_THRESHOLD), BLIZZARD_STORE_FREE_GIFT_ID, "买5赠礼"),
+            (can_trigger_gift15, 15, 31223, "神秘补给箱"),
+            (can_trigger_gift30, 30, 31224, "神秘补给箱"),
+            (can_trigger_gift60, 60, 31226, "神秘补给箱"),
+        )
+    )
 
     def _gift_milestone_bonus(paid_qty: int, cur_p: dict) -> tuple[float, float, list[str]]:
         if not is_bliz or paid_qty <= 0:
@@ -3193,12 +3211,7 @@ def plan_final_match_shop_clearance(
         b_ev = 0.0
         b_real = 0.0
         names: list[str] = []
-        for can_trig, thr_cnt, g_iid, g_label in (
-            (can_trigger_gift5, int(BLIZZARD_STORE_FREE_GIFT_THRESHOLD), BLIZZARD_STORE_FREE_GIFT_ID, "买5赠礼"),
-            (can_trigger_gift15, 15, 31223, "神秘补给箱"),
-            (can_trigger_gift30, 30, 31224, "神秘补给箱"),
-            (can_trigger_gift60, 60, 31226, "神秘补给箱"),
-        ):
+        for can_trig, thr_cnt, g_iid, g_label in _gift_milestones:
             if can_trig and tot_cnt >= thr_cnt:
                 g_res = calc_shop_stat_item_ev(
                     g_iid, state, strat_eff, cur_props=cur_p, cnt=1, rem_trains_override=0

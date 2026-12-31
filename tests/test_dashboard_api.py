@@ -1649,11 +1649,16 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
 
     def test_live_api_states_skills_and_shop_gasha_payload(self):
         """回归测试：/api/live 实时透出过滤后的生效状态、按品质排序的已获技能与商店/扭蛋速览。"""
-        # 1) 状态过滤、极性纠偏与排序
+        # 1) 状态过滤、雪原中文补译、极性纠偏与排序
         fake_st = {
-            "active_states": {2, 201, 207, 280, 290, 305, 385, 9910205, 9903300},
-            "state_rounds": {2: 2, 201: -1, 207: 5, 280: 3, 290: 1},
-            "learned_skills": {200101, 1001001, 210432},
+            "active_states": {
+                2, 201, 207, 280, 290, 305, 385,
+                9910205, 9903300,
+                9306800, 9306802, 9306700, 99034, 99036, 8888888,
+                99033, 99013, 9307101,
+            },
+            "state_rounds": {2: 2, 201: -1, 207: 5, 280: 3, 290: 1, 9306800: 997, 9306802: 997, 99033: -1},
+            "learned_skills": {200101, 1001001, 210432, 6300101, 6400102, 6800103, 7800101},
             "store_items": [
                 {"id": 1001, "num": 2, "price": 60, "orig_price": 80, "frozen": True, "restock_effect_pct": 0},
             ],
@@ -1666,17 +1671,24 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
         }
         states_out = ds._build_live_states(fake_st)
         state_ids = [s["state_id"] for s in states_out]
-        # 内部系统态（9910205 建筑 / 9903300 灯祭 / 305 系统解锁 / 385 早濑开始）应被过滤
-        for hidden_id in (305, 385, 9910205, 9903300):
+        # 内部系统态、强化树编码锚点与无中文文本的未知编码状态均应被隐藏
+        for hidden_id in (305, 385, 9910205, 9903300, 9306800, 9306802, 9306700, 99034, 99036, 8888888):
             self.assertNotIn(hidden_id, state_ids)
+        # 任何展示的状态不得退化为裸编码「状态#xxxx」
+        for item in states_out:
+            self.assertFalse(item["name"].startswith("状态#"), f"unexpected raw code state: {item}")
         # 病症 2（发烧）应排在最前面
         self.assertEqual(state_ids[0], 2)
         by_sid = {s["state_id"]: s for s in states_out}
         self.assertTrue(by_sid[2]["is_illness"])
         self.assertEqual(by_sid[201]["polarity"], "buff")
         self.assertTrue(bool(by_sid[280]["conflict_note"]))
+        # 已实锤雪原状态应翻译为可读中文
+        self.assertEqual(by_sid[99033]["name"], "物超所值！")
+        self.assertEqual(by_sid[99013]["name"], "餐车 Lv.6 联动")
+        self.assertEqual(by_sid[9307101]["name"], "薪火之灯·球场 Lv.6")
 
-        # 2) 已获技能按品质（彩 > 金 > 白）排序且正确翻译中文名
+        # 2) 已获技能按品质（彩 > 金 > 白）排序，自动隐藏角色局外自带白天赋（6100101~7900103）并保留剧本白技
         skills_out = ds._build_live_skills(fake_st)
         self.assertEqual([sk["skill_id"] for sk in skills_out], [210432, 1001001, 200101])
         self.assertEqual(skills_out[0]["rarity"], "彩")
@@ -1748,6 +1760,55 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
                     self.assertEqual(got_sids, [2, 280])
                     got_skills = [sk["skill_id"] for sk in snap["edu"]["learned_skills"]]
                     self.assertEqual(got_skills, [210432, 200101])
+
+                    # 5) 回归验证：train_top 的 ev / ps_cost / fail_rate / tags 必须对齐 score_training_turn 真实字段，不得归零
+                    def _mk_cmd(idx: int, gains: dict[int, int], ps: int, fail_rate: int = 0) -> dict:
+                        return {
+                            "idx": idx,
+                            "train_type": idx,
+                            "gains": gains,
+                            "before_bonus_gains": dict(gains),
+                            "before_burst_gains": {},
+                            "total_stat_gain": sum(gains.values()),
+                            "mate_extra_gains": 0,
+                            "sup_cards": [],
+                            "clone_sup_cards": [],
+                            "sup_count": 0,
+                            "gold_count": 0,
+                            "rainbow_count": 0,
+                            "mate_ids": [],
+                            "mate_count": 0,
+                            "is_manager": False,
+                            "fail_rate": fail_rate,
+                            "ps": ps,
+                            "pt": 10,
+                            "preview_temperature": 0,
+                            "currency_tbl": {},
+                            "npc_currency_tbl": {},
+                            "extra_train_player_type": 0,
+                            "has_xiaodeng": False,
+                        }
+
+                    mon.tailer.last_train_cmds = [
+                        _mk_cmd(1, {101: 22, 105: 9}, -20, 0),
+                        _mk_cmd(2, {102: 34, 106: 12}, -22, 12),
+                        _mk_cmd(3, {103: 18, 101: 7}, -18, 0),
+                        _mk_cmd(4, {104: 18, 102: 7}, -18, 0),
+                        _mk_cmd(5, {105: 18, 103: 7}, -18, 0),
+                        _mk_cmd(6, {106: 15, 104: 6}, 4, 0),
+                    ]
+                    st_api2, _, raw_api2 = _raw_http_request(live_srv.port, "GET", "/api/live")
+                    self.assertEqual(st_api2, 200)
+                    snap2 = json.loads(raw_api2.decode("utf-8"))
+                    top_list = snap2["edu"]["train_top"]
+                    self.assertEqual(len(top_list), 3)
+                    self.assertGreater(top_list[0]["ev"], 0.0)
+                    self.assertNotEqual(top_list[0]["ps_cost"], 0)
+                    top_by_idx = {t["idx"]: t for t in top_list}
+                    if 2 in top_by_idx:
+                        self.assertEqual(top_by_idx[2]["ps_cost"], -22)
+                        self.assertEqual(top_by_idx[2]["fail_rate"], 12)
+                    self.assertNotIn("(EV 0)", snap2["edu"]["next_action"])
             finally:
                 mon.close()
 

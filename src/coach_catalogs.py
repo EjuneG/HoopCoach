@@ -44,6 +44,7 @@ HUD_CONFIG_FILE = os.path.join(CONFIG_DIR, "hud_config.json")
 HUD_CONFIG_EXAMPLE_FILE = os.path.join(CONFIG_DIR, "hud_config.example.json")
 HUD_CONFIG_SCHEMA_VERSION = 1
 EVENTS_FILE = os.path.join(BASE_DIR, "data", "event_choices.json")
+LOCAL_EVENTS_FILE = os.path.join(BASE_DIR, "data", "event_choices.local.json")
 CHAR_DB_FILE = os.path.join(BASE_DIR, "data", "hoopgirls", "characters.json")
 HUD_PID_FILE = os.path.join(tempfile.gettempdir(), "lqsn_hud.pid")
 HUD_FALLBACK_LOG = os.path.join(tempfile.gettempdir(), "lqsn_hud.log")
@@ -54,6 +55,7 @@ _DEFAULT_HUD_CONFIG_FILE = HUD_CONFIG_FILE
 _DEFAULT_CONFIG_DIR = CONFIG_DIR
 _DEFAULT_LOG_DIR = LOG_DIR
 _DEFAULT_EVENTS_FILE = EVENTS_FILE
+_DEFAULT_LOCAL_EVENTS_FILE = LOCAL_EVENTS_FILE
 _DEFAULT_STRATEGY_DIR = STRATEGY_DIR
 _DEFAULT_CUSTOM_STRATEGY_DIR = CUSTOM_STRATEGY_DIR
 
@@ -83,6 +85,27 @@ def get_effective_events_file() -> str:
         if val != _DEFAULT_EVENTS_FILE:
             return val
     return EVENTS_FILE
+
+
+def _derive_sibling_local_events_file(events_file: str) -> str:
+    stem, ext = os.path.splitext(events_file)
+    if ext:
+        return f"{stem}.local{ext}"
+    return f"{events_file}.local.json"
+
+
+def get_effective_local_events_file() -> str:
+    bridge = _FACADE_BRIDGE
+    if bridge is not None:
+        val = getattr(bridge, "LOCAL_EVENTS_FILE", _DEFAULT_LOCAL_EVENTS_FILE)
+        if val != _DEFAULT_LOCAL_EVENTS_FILE:
+            return val
+    if LOCAL_EVENTS_FILE != _DEFAULT_LOCAL_EVENTS_FILE:
+        return LOCAL_EVENTS_FILE
+    events_file = get_effective_events_file()
+    if events_file != _DEFAULT_EVENTS_FILE:
+        return _derive_sibling_local_events_file(events_file)
+    return LOCAL_EVENTS_FILE
 
 
 def get_effective_strategy_dir() -> str:
@@ -1482,23 +1505,104 @@ def load_strategy(name="training_flow"):
     return _load_builtin_strategy(raw_name)
 
 
-def load_event_db():
-    ev_file = get_effective_events_file()
-    if os.path.exists(ev_file):
-        try:
-            with open(ev_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as exc:
-            storage_io.log_throttled_error("live_coach.load_event_db", exc, context=ev_file)
-    return {}
+def _load_event_db_file(path: str, log_key: str) -> dict:
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        return {}
+    except Exception as exc:
+        storage_io.log_throttled_error(log_key, exc, context=path)
+        return {}
+
+
+def _merge_event_dbs(base_db: dict, local_db: dict) -> dict:
+    merged = copy.deepcopy(base_db if isinstance(base_db, dict) else {})
+    if not isinstance(local_db, dict):
+        return merged
+    for ev_id, local_entry in local_db.items():
+        if not isinstance(local_entry, dict):
+            continue
+        base_entry = merged.get(ev_id)
+        if ev_id not in merged or not isinstance(base_entry, dict):
+            merged[ev_id] = copy.deepcopy(local_entry)
+            continue
+        for key, value in local_entry.items():
+            if key == "branches":
+                continue
+            base_entry[key] = copy.deepcopy(value)
+        local_branches = local_entry.get("branches")
+        if not isinstance(local_branches, dict):
+            continue
+        base_branches = base_entry.get("branches")
+        if not isinstance(base_branches, dict):
+            base_branches = {}
+            base_entry["branches"] = base_branches
+        for br_id, local_br in local_branches.items():
+            base_br = base_branches.get(br_id)
+            if isinstance(base_br, dict) and isinstance(local_br, dict):
+                base_branches[br_id] = {**base_br, **copy.deepcopy(local_br)}
+            else:
+                base_branches[br_id] = copy.deepcopy(local_br)
+    return merged
+
+
+def _diff_event_db_against_base(event_db: dict, base_db: dict) -> dict:
+    overlay: dict = {}
+    if not isinstance(event_db, dict):
+        return overlay
+    if not isinstance(base_db, dict):
+        base_db = {}
+    for ev_id, entry in event_db.items():
+        if not isinstance(entry, dict):
+            continue
+        base_entry = base_db.get(ev_id)
+        if ev_id not in base_db or not isinstance(base_entry, dict):
+            overlay[ev_id] = copy.deepcopy(entry)
+            continue
+        if entry == base_entry:
+            continue
+        entry_diff: dict = {}
+        for key, value in entry.items():
+            if key == "branches":
+                continue
+            if key not in base_entry or value != base_entry[key]:
+                entry_diff[key] = copy.deepcopy(value)
+        branches = entry.get("branches")
+        if isinstance(branches, dict):
+            base_branches = base_entry.get("branches")
+            if not isinstance(base_branches, dict):
+                base_branches = {}
+            br_diff: dict = {}
+            for br_id, br_val in branches.items():
+                if br_id not in base_branches or br_val != base_branches[br_id]:
+                    br_diff[br_id] = copy.deepcopy(br_val)
+            if br_diff:
+                entry_diff["branches"] = br_diff
+        if entry_diff:
+            overlay[ev_id] = entry_diff
+    return overlay
+
+
+def load_event_db() -> dict:
+    base_db = _load_event_db_file(get_effective_events_file(), "live_coach.load_event_db")
+    local_db = _load_event_db_file(get_effective_local_events_file(), "live_coach.load_event_db")
+    return _merge_event_dbs(base_db, local_db)
 
 
 def save_event_db(event_db: dict):
-    ev_file = get_effective_events_file()
+    local_file = get_effective_local_events_file()
     try:
-        storage_io.atomic_write_json(ev_file, event_db, indent=2, ensure_ascii=False)
+        base_db = _load_event_db_file(get_effective_events_file(), "live_coach.load_event_db")
+        local_overlay = _diff_event_db_against_base(event_db if isinstance(event_db, dict) else {}, base_db)
+        if not local_overlay and not os.path.exists(local_file):
+            return
+        storage_io.atomic_write_json(local_file, local_overlay, indent=2, ensure_ascii=False)
     except Exception as exc:
-        storage_io.log_throttled_error("live_coach.save_event_db", exc, context=ev_file)
+        storage_io.log_throttled_error("live_coach.save_event_db", exc, context=local_file)
 
 
 _EQUIP_POOL_CACHE = {"path": "", "mtime": 0.0, "whistle_awake": 1}
@@ -2964,7 +3068,7 @@ BLIZZARD_LAMP_3STAR_GIFTS: dict[str, dict[int, dict]] = {
     },
 }
 
-# 雪原商店 102 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31208/31212/31222/31223/31224/31226；12/24～12/29 实机日志与截图双交叉全量验真）
+# 雪原商店 108 种 31xxx 道具目录（31000～31130 与老剧本 92 种严格 1:1 双射 + 31200/31202/31204/31206/31208/31212/31216/31220/31222/31223/31224/31226 及强化Ⅰ升级档 31227/31228/31229/31231；12/24～12/31 实机日志与截图双交叉全量验真）
 # 重要：每项必须保留 orig_price（岚山吟子补货判定严格看 orig_price > 0，绝不看折后价！）
 # 雪原商店 PPA 精确公式（12/29 36/36 本地 + 11/11 线上零误差实锤）：
 #   raw = base + (base * store_ppa[bucket]) // 100 + (base * eff66_s2) // 100 -> >=1200 再 //2
@@ -3800,6 +3904,20 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "verified_from_log": True,
         "desc": "🥤随机1属性+30～80（期望+55，原价50金，金框吃商店PPA[4]；12/29 实机截图+25火焰泡与实买折半+60零误差实锤，众包26设备原价一致）",
     },
+    31220: {
+        "name": "苦荞茶",
+        "cat": "stat",
+        "orig_price": 100,
+        "mode": "rand_1",
+        "stat": 0,
+        "gain": 100,
+        "ps_cap_delta": -10,
+        "uses_store_ppa": True,
+        "ppa_bucket": 4,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🍵本局精力上限-10，随机1属性+100（原价100金，金框吃商店PPA[4]；12/31实机截图+100(+86)火焰泡与连买2杯ps_max 130→120→110双证）",
+    },
     31222: {
         "name": "买5赠礼(随机+20)",
         "cat": "stat",
@@ -3856,6 +3974,62 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "verified_from_log": True,
         "desc": "🎁累计买满60件赠送0元金卡随机1属性+40（原价0不触发补货，吃商店PPA[4]）",
     },
+    31227: {
+        "name": "买5赠礼(随机+30)",
+        "cat": "stat",
+        "orig_price": 0,
+        "mode": "rand_1",
+        "stat": 0,
+        "gain": 30,
+        "is_free_gift": True,
+        "uses_store_ppa": True,
+        "ppa_bucket": 2,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🎁强化Ⅰ(total_lv>=190)买满5件赠送0元随机1属性+30（原价0不触发补货，吃商店PPA[2]；12/31实机3笔零误差：+37/+58[降旗，证伪桶3·4]/+81[羽田升阶45+降旗]）",
+    },
+    31228: {
+        "name": "神秘补给箱(随机+45)",
+        "cat": "stat",
+        "orig_price": 0,
+        "mode": "rand_1",
+        "stat": 0,
+        "gain": 45,
+        "is_free_gift": True,
+        "uses_store_ppa": True,
+        "ppa_bucket": 3,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🎁强化Ⅰ(total_lv>=190)累计买满15件赠送0元紫卡随机1属性+45（原价0不触发补货，吃商店PPA[3]；12/31实机3笔零误差：+56/+51/+56[证伪桶2]）",
+    },
+    31229: {
+        "name": "豪华补给箱(随机+60)",
+        "cat": "stat",
+        "orig_price": 0,
+        "mode": "rand_1",
+        "stat": 0,
+        "gain": 60,
+        "is_free_gift": True,
+        "uses_store_ppa": True,
+        "ppa_bucket": 4,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🎁强化Ⅰ(total_lv>=190)累计买满30件赠送0元金卡随机1属性+60（原价0不触发补货，吃商店PPA[4]；Issue#67实拍+60(+46)及12/31实机3笔零误差：+115[降旗]/+110[羽田75，证伪桶2]/+46[羽田75折半，证伪桶2]）",
+    },
+    31231: {
+        "name": "豪华补给箱(随机+60)",
+        "cat": "stat",
+        "orig_price": 0,
+        "mode": "rand_1",
+        "stat": 0,
+        "gain": 60,
+        "is_free_gift": True,
+        "uses_store_ppa": True,
+        "ppa_bucket": 4,
+        "tier": "T0",
+        "verified_from_log": True,
+        "desc": "🎁强化Ⅰ(total_lv>=190)累计买满60件赠送0元金卡随机1属性+60（原价0不触发补货，吃商店PPA[4]；12/31实机3笔折半零误差：+53/+55[羽田75，证伪桶2]/+64[羽田75]）",
+    },
 }
 
 # 雪原扭蛋 30xxx 编号映射（3 份 132MB 实机日志 76 个 ID 全量交叉验真：实锤 + 双端夹逼同系列推演；73/76=96.1% 覆盖）
@@ -3906,13 +4080,14 @@ BLIZZARD_GASHAPON_ID_MAP: dict[int, int] = {
     30148: 10143,
     30149: 10144,
     30152: 10151,
-    # 雪原专属新扭蛋实锤 ID（2026-12-29 众包高置信共识 + 实机核验：
+    # 雪原专属新扭蛋实锤 ID（2026-12-29/31 众包高置信共识 + 实机核验：
     # 30301/30302/30303=蓝/紫/金「冰湖冬钓/+/++」双推，自动覆盖 +12 增强 30313..30315 与 +24 超增强 30325..30327；
-    # 30307=紫「以寒淬骨」）
+    # 30307=紫「以寒淬骨」；30309=彩「极光献祭」→30901，自动覆盖 +12 增强 30321 与 +24 超增强 30333）
     30301: 1125,
     30302: 1126,
     30303: 1127,
     30307: 30307,
+    30309: 30901,
 }
 
 

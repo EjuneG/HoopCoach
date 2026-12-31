@@ -2084,7 +2084,7 @@ def _append_sunday_work_routes(
                             )
                             tot_w_r = base_w_gain + inv_r["w_gain"]
                             slot_opp_r = _calc_w1_sun_pre_drink_slot_opp(
-                                dp, r_cand["items"], extra_budget_adj=float(gold_sun_start - dp.gold - inv_r["cost"])
+                                dp, r_cand["items"], extra_budget_adj=float(gold_sun_start + sun_wh_g_eff - dp.gold - inv_r["cost"])
                             )
                             pot_ev_r = dp.v_ps_delta(ps_sun_start, ps_b_sw, extra_w_gain=tot_w_r, cap_override=cap_eff) + float(r_cand.get("stat_ev", 0.0) or 0.0) - slot_opp_r
                             sun_wh_dir_r = _calc_wh_dir_ev(0, wh_urgent, extra_w_gain=tot_w_r, start_ps=ps_b_sw, cap_override=cap_eff, rem_slots_offset=-1)
@@ -2807,7 +2807,7 @@ def _eval_sat_work_sun_heavy_b5(
                         w_b5r = inv_b5r["w_gain"]
                         w_dir_b5r = _recalc_sat_wh_ev(w_b5r) if w_mode == "heavy" else w_dir_ev_base
                         slot_opp_b5r = _calc_w1_sun_pre_drink_slot_opp(
-                            dp, r_b5["items"], extra_budget_adj=float(gold_after_w - dp.gold - inv_b5r["cost"])
+                            dp, r_b5["items"], extra_budget_adj=float(gold_after_w + sun_wh_after_work_gold - dp.gold - inv_b5r["cost"])
                         )
                         pot_ev_b5r = dp.v_ps_delta(ps_after_w, ps_b_r, extra_w_gain=w_b5r) + float(r_b5.get("stat_ev", 0.0) or 0.0) - slot_opp_b5r
                         sun_wh_b5r = _calc_wh_dir_ev(0, False, extra_w_gain=w_b5r, start_ps=ps_b_r, cnt_offset=b5_cnt_off, rem_slots_offset=-1)
@@ -4226,6 +4226,20 @@ def _plan_r48_final_shop(
 def _has_zero_gold_pure_pot(fctx: _FinalStepCtx, pot_res: dict) -> bool:
     return any(int(x.get("id", 0) or 0) in fctx.zero_gold_pure_pot_map for x in (pot_res.get("items") or []))
 
+
+def _should_defer_w1_sun_wh_pot(dp: _WeekendDpCtx, fctx: _FinalStepCtx, pot_res: dict) -> bool:
+    if _has_zero_gold_pure_pot(fctx, pot_res):
+        return True
+    if not dp.is_bliz_dp:
+        return False
+    arashi_prof = get_arashiyama_restock_profile(dp.state)
+    if not (arashi_prof.get("active") and int(arashi_prof.get("rem_total", 0)) > 0):
+        return False
+    return any(
+        str(x.get("cat") or "") == "stamina" and not bool(x.get("is_gamble", False))
+        for x in (pot_res.get("items") or [])
+    )
+
 def _split_w1_deferred_pots(
     dp: _WeekendDpCtx,
     fctx: _FinalStepCtx,
@@ -4750,7 +4764,7 @@ def _eval_final_step_work(
                 fin_ps_pre_sun = min(ps_cap, after_wh_pre_sun + rem_regen_after_tonight)
                 if wh_urgent or fin_ps_pre_sun >= wh_ps_floor:
                     slot_opp_sun = _calc_w1_sun_pre_drink_slot_opp(
-                        dp, resc_sun["items"], extra_budget_adj=float(-inv_wh_pre["cost"])
+                        dp, resc_sun["items"], extra_budget_adj=float(wh_today_gold - inv_wh_pre["cost"])
                     )
                     pre_pot_ev_sun = (
                         v_ps_delta(ps, ps_boost_sun, extra_w_gain=w_wh_pre)
@@ -4804,7 +4818,7 @@ def _eval_final_step_work(
                 if (
                     best_ev_wh is None
                     or ev_wh_post > best_ev_wh + 0.1
-                    or (_defer_w1_free_pure_pot and _has_zero_gold_pure_pot(fctx, pot_wh) and ev_wh_post >= best_ev_wh - 0.05)
+                    or (_defer_w1_free_pure_pot and _should_defer_w1_sun_wh_pot(dp, fctx, pot_wh) and ev_wh_post >= best_ev_wh - 0.05)
                 ):
                     best_ev_wh = ev_wh_post
                     post_wh_parts = (pot_wh_post["str"], inv_wh_post["str"]) if ord_whp == "pot_first" else (inv_wh_post["str"], pot_wh_post["str"])

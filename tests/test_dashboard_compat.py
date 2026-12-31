@@ -386,6 +386,22 @@ class TestDashboardCompatibility(unittest.TestCase):
         self.assertEqual(merged["harmony_entries"]["1030"], [3, 1, 1])
         self.assertEqual(merged["harmony_bonus"], 14)
 
+        # 6. harmony_targets 升星纠偏时替换旧最高星而非追加，杜绝 [1] + 3 -> [3, 1] 重复计分
+        self.assertEqual(
+            na.normalize_harmony_entries({"harmony_entries": {"1006": [1]}, "harmony_targets": {"1006": 3}}),
+            {"1006": [3]},
+        )
+        self.assertEqual(
+            na.normalize_harmony_entries({"harmony_entries": {"1006": [2, 1]}, "harmony_targets": {"1006": 3}}),
+            {"1006": [3, 1]},
+        )
+        self.assertEqual(
+            na.calc_harmony_bonus(
+                na.normalize_harmony_entries({"harmony_entries": {"1006": [1]}, "harmony_targets": {"1006": 2}})["1006"]
+            ),
+            5,
+        )
+
     def test_superpower_scoring_highlights_and_pruning(self) -> None:
         """验证经理超能力双乘区打分、高亮点显式防吞以及无损剪枝保留 3★ 超能力。"""
         def _mk_note(nid, aid, name, score, sp_star, rank=7, layer="log_gt", harmony=None, cap=None, stat=None):

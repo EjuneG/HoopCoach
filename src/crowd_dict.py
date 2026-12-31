@@ -77,6 +77,7 @@ _POS_INT_STR_RE = re.compile(r"^[1-9][0-9]{0,8}$")
 _OBS_KEY_RE = re.compile(r"^(?:store|gasha|event|state|equip|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}$")
 _POLLUTED_GASHA_HASH_PLACEHOLDER_RE = re.compile(r"#\s*[3彐][0oO]|[3彐][0oO][0-9彐oO]{3}")
 _POLLUTED_GASHA_CODE_ONLY_RE = re.compile(r"^[#\s0-9彐oO+\-._]+$")
+_POLLUTED_OCR_HUD_STATUS_RE = re.compile(r"(?:识卡中|识别中|解析中|加载中)")
 _POLLUTED_STORE_HUD_CAPSULE_RE = re.compile(
     r"(?:先买|暂无必买|必买|建议买|不建议|商品属性大幅提升|本期商店已补给|上新时间|能力详情|剩余\s*[:：]|已售罄)"
 )
@@ -1583,6 +1584,8 @@ def is_polluted_store_ocr_title(title: Any, item_id: Optional[int] = None) -> bo
         return True
     if _POLLUTED_STORE_HUD_CAPSULE_RE.search(s):
         return True
+    if _POLLUTED_OCR_HUD_STATUS_RE.search(compact):
+        return True
     if _POLLUTED_GASHA_HASH_PLACEHOLDER_RE.search(compact):
         return True
     if _is_strict_int(item_id) and item_id >= 10000 and str(item_id) in compact:
@@ -1606,6 +1609,8 @@ def is_polluted_gasha_ocr_title(title: Any, cfg_id: Optional[int] = None) -> boo
     compact = re.sub(r"\s+", "", s)
     if not compact:
         return False
+    if _POLLUTED_OCR_HUD_STATUS_RE.search(compact):
+        return True
     if _POLLUTED_GASHA_HASH_PLACEHOLDER_RE.search(compact):
         return True
     if _is_strict_int(cfg_id) and cfg_id >= 10000 and str(cfg_id) in compact:

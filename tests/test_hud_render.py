@@ -6,6 +6,7 @@ test_hud_render.py — 贴身角标 HUD 离线渲染、设计 Token 对齐与 Q 
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import tempfile
@@ -297,6 +298,7 @@ class TestHudOfflineRenderingAndAvatars(unittest.TestCase):
                     "right_name": "稻叶",
                     "right_score": 624,
                     "right_is_borrow": True,
+                    "borrow_source": "友",
                     "friend": "流萤宝宝",
                     "superpower": "超能力 3★+2★",
                 },
@@ -338,6 +340,13 @@ class TestHudOfflineRenderingAndAvatars(unittest.TestCase):
         card_al["alerts"] = [{"tone": "rose", "text": "轮休：高级跳绳（金技不适配）"}]
         img_al = win_diegetic_hud.render_pregame_card_rgba(card_al, focus_badge="")
         self.assertGreater(img_al.size[1], img_base.size[1])
+
+        # 渠道切换（友 → 协）必须击穿缓存并产出不同像素，且不再绘制过时的阵型文案
+        card_guild = copy.deepcopy(card)
+        card_guild["rows"][0]["borrow_source"] = "协"
+        card_guild["formation_short"] = "弹2 · 意1 · 防1"
+        img_guild = win_diegetic_hud.render_pregame_card_rgba(card_guild, focus_badge="◆ 投射")
+        self.assertNotEqual(img_guild.tobytes(), img_base.tobytes())
 
         # 拖拽态与缺失头像目录优雅兜底
         with tempfile.TemporaryDirectory(prefix="hoopcoach_pregame_fb_") as empty_dir:
@@ -2121,6 +2130,7 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
                     "right_name": "榎本",
                     "right_score": 784,
                     "right_is_borrow": True,
+                    "borrow_source": "协",
                     "friend": "鸠鸠呀",
                     "superpower": "超能力 1★+3★",
                 },
@@ -2159,6 +2169,22 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         self.assertGreater(lay["nh"], lay["th"])
         self.assertEqual(len(lay["measured_rows"]), 2)
         self.assertEqual(len(lay["measured_eqs"]), 3)
+        # 借用渠道清晰展示 [协会] 且底栏彻底移除过时的「阵型」文案
+        self.assertIn("[协会]", lay["measured_rows"][0]["main_mk"])
+        self.assertIn("#B45309", lay["measured_rows"][0]["main_mk"])
+        self.assertNotIn("阵型", lay["foot_mk"])
+        self.assertIn("星愿", lay["foot_mk"])
+
+        card_friend = copy.deepcopy(card)
+        card_friend["rows"][0]["borrow_source"] = "友"
+        card_friend["wish_short"] = ""
+        card_friend["alerts"] = []
+        lay_f = ldh.measure_pregame_card_cairo(
+            cairo, Pango, PangoCairo, card_friend, gh=1372, focus_badge="◆ 投射", drag_status=""
+        )
+        self.assertIn("[好友]", lay_f["measured_rows"][0]["main_mk"])
+        self.assertIn("#047857", lay_f["measured_rows"][0]["main_mk"])
+        self.assertFalse(lay_f["has_footer"])
 
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, lay["win_w"], lay["win_h"])
         cr = cairo.Context(surf)

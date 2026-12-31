@@ -171,9 +171,11 @@ class TestBorrowQuotaRecommend(unittest.TestCase):
         card = adv_g["pregame_card"]
         self.assertTrue(card["rows"][0]["badge_text"].startswith("协借 "))
         self.assertEqual(card["rows"][0]["borrow_source"], "协")
+        self.assertEqual(card["rows"][0]["borrow_source_long"], "协会")
         self.assertIn("好友次数已用完", card["note_hint"])
         self.assertIn("协会剩 2 次", card["note_hint"])
         self.assertIn("协借 ", markup)
+        self.assertIn("协会", markup)
 
         term = na.format_character_note_advice_terminal(adv_g)
         self.assertIn("自动切换协会池", term)

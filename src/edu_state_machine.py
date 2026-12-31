@@ -285,6 +285,7 @@ _RE_UINT_TOKEN = re.compile(r"\b(\d+)\b")
 _RE_STORE_BUY_ITEM_ID = re.compile(r"\bstore_item_id\s*=\s*(\d+)")
 _RE_STORE_BUY_NUM = re.compile(r"\bbuy_num\s*=\s*(\d+)")
 _RE_SHOW_STORE_TRUE = re.compile(r"\bshow_store\s*=\s*true\b")
+_RE_KEEP_STORE_OPEN_TRUE = re.compile(r"\bkeep_store_open\s*=\s*true\b")
 _RE_RPC_RESULT = re.compile(r"\bresult\s*=\s*(true|false)")
 _RE_RPC_CODE = re.compile(r"\bcode\s*=\s*(-?\d+)")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
@@ -294,11 +295,7 @@ _UI_LINE_TRIGGER_SEARCH = re.compile(
     r"|PostAMBEvent:|PostBGMEvent:|UI节点没有对应的Transform配置:\s*公园|UnityEngineUIToggleWrap:_s_set_isOn|event_source_data"
 ).search
 
-_PRE_EDU_FORMATION_VIEW_SET = frozenset((
-    "ui_education_formation_main_player_panel_v2",
-    "ui_education_formation_main_player_panel",
-    "ui_education_formation_teammate_panel_v2",
-    "ui_education_formation_teammate_panel",
+_PRE_EDU_LOADOUT_VIEW_SET = frozenset((
     "formation_train_note_select_view",
     "formation_support_select_view_v2",
     "formation_support_select_view",
@@ -306,6 +303,12 @@ _PRE_EDU_FORMATION_VIEW_SET = frozenset((
     "education_formation_confirm_view",
     "initactor",
 ))
+_PRE_EDU_FORMATION_VIEW_SET = frozenset((
+    "ui_education_formation_main_player_panel_v2",
+    "ui_education_formation_main_player_panel",
+    "ui_education_formation_teammate_panel_v2",
+    "ui_education_formation_teammate_panel",
+)) | _PRE_EDU_LOADOUT_VIEW_SET
 _PRE_EDU_OVERLAY_BLOCK_VIEW_SET = frozenset((
     "edu_auto_main_view_v2",
     "edu_auto_main_view",
@@ -318,6 +321,21 @@ _PRE_EDU_OVERLAY_BLOCK_VIEW_SET = frozenset((
     "equipment_main_view",
     "bag_view_v2",
 ))
+_PRE_EDU_TEAMMATE_PANEL_VIEWS = frozenset((
+    "ui_education_formation_teammate_panel_v2",
+    "ui_education_formation_teammate_panel",
+))
+_PRE_EDU_TEAMMATE_COVERING_VIEW_SET = frozenset((
+    "formation_train_note_select_view",
+    "formation_support_select_view_v2",
+    "formation_support_select_view",
+    "education_formation_confirm_view_v2",
+    "education_formation_confirm_view",
+    "edu_formation_train_start_blizzard_view",
+    "formation_after_confirm_blizzard_view",
+    "message_box_view",
+    "story_view",
+)) | _PRE_EDU_OVERLAY_BLOCK_VIEW_SET
 
 
 def _is_pre_edu_formation_view(vname: Any) -> bool:
@@ -326,8 +344,6 @@ def _is_pre_edu_formation_view(vname: Any) -> bool:
     vs = vname.strip() if isinstance(vname, str) else str(vname).strip()
     if not vs:
         return False
-    if "education.formation." in vs:
-        return True
     short_v = _short_view_name(vs)
     return short_v in _PRE_EDU_FORMATION_VIEW_SET
 
@@ -490,7 +506,7 @@ _CROWD_STORE_DISCOUNT_STATE_IDS: frozenset[int] = frozenset((231, 232, 233, 234,
 _CROWD_STORE_EFFECT_STATE_IDS: frozenset[int] = frozenset((299,))
 _CROWD_GASHA_DISCOUNT_STATE_IDS: frozenset[int] = frozenset((281, 282, 327, 332, 361, 377, 455))
 _CROWD_GASHA_EFFECT_STATE_IDS: frozenset[int] = frozenset((1003,))
-_CROWD_GIFT_BOX_ITEM_IDS: frozenset[int] = frozenset((31222, 31223, 31224, 31226))
+_CROWD_GIFT_BOX_ITEM_IDS: frozenset[int] = frozenset((31222, 31223, 31224, 31226, 31227, 31228, 31229, 31231))
 # 已实证的雪原常态系统/建筑联动/强化树/温度常驻状态（绝不包含限时增益如 9306700 或未验证态如 99007/9903411）
 _CROWD_KNOWN_BLIZZARD_SYSTEM_STATE_IDS: frozenset[int] = frozenset((
     99011, 99012, 99013, 99014, 99015, 99016,  # 建筑 Lv.6 / Lv.9 自带跨建筑联动常驻态
@@ -1538,9 +1554,9 @@ def has_weekday_outing(state: Optional[dict]) -> bool:
 
 
 def get_ps_max(state: Optional[dict], extra: int = 0) -> int:
-    """获取当前真实精力上限 ps_cap（默认 130；吃到 #107 破限蛋后可升至 140+），严禁硬编码 130。"""
+    """获取当前真实精力上限 ps_cap（默认 130；#107 破限可升至 140+，雪原以寒淬骨/苦荞茶可降至 120/110 及以下），严禁硬编码 130。"""
     raw_cap = int((state or {}).get("ps_max", 130) or 130)
-    return max(130, raw_cap) + int(extra)
+    return max(50, raw_cap) + int(extra)
 
 
 def infer_exp_round(state: dict) -> int:
@@ -1747,6 +1763,7 @@ def make_initial_state():
         "travel_sub_scene": "",
         "_blz_wk_map_bgm_pending": False,
         "pre_edu_char_id": None,
+        "pre_edu_teammate_seq": 0,
         # 玩家共享匿名词典只读旁路缓冲（环形上限 16，零 I/O）
         "_crowd_events": [],
         "_crowd_pending_store_buy": None,
@@ -2393,6 +2410,8 @@ def _apply_token_shop_quest_cards(state: dict, tok: str, erm: Any) -> tuple[bool
                         slot_lvs[35] = max(slot_lvs.get(35, 0), eid_s4 - 9958480)
                 if slot_lvs:
                     cur_inf = max(cur_inf, sum(slot_lvs.values()))
+                if 9957036 in s4_set:
+                    cur_inf = max(cur_inf, 200)
                 if 9957039 in s4_set:
                     cur_inf = max(cur_inf, 110)
                 if (9957019 in s4_set) or (9957020 in s4_set) or (9957023 in s4_set):
@@ -2578,7 +2597,7 @@ def _apply_token_stamina_round_match(state: dict, tok: str, erm: Any) -> tuple[i
         psmax_m = _RE_PS_MAX.search(tok)
         if psmax_m:
             pm_val = int(psmax_m.group(1))
-            if 100 <= pm_val <= 300:
+            if 50 <= pm_val <= 300:
                 state["ps_max"] = pm_val
                 state["_ps_max_confirmed"] = True
 
@@ -2926,9 +2945,9 @@ def _apply_token_store_bldg_teambuilding(
                     else:
                         state["_store_gold_credit"] = 0
                         # 跨期刷店兜底：若本次换货包未显式携带 item_restock_tbl，且确属大换血刷店
-                        # （排除同店内仅新上架买5/15/30/60 补给箱 31222/31223/31224/31226 的情况），清空旧期补货计数防残留
+                        # （排除同店内仅新上架买5/15/30/60 补给箱 31222/31223/31224/31226 或强化Ⅰ档 31227/31228/31229/31231 的情况），清空旧期补货计数防残留
                         if "item_restock_tbl" not in store_scope:
-                            _gift_ids = {31222, 31223, 31224, 31226}
+                            _gift_ids = _CROWD_GIFT_BOX_ITEM_IDS
                             _removed_cnt = len(prev_ids - new_ids)
                             _added_non_gift_cnt = len((new_ids - prev_ids) - _gift_ids)
                             if _removed_cnt >= 2 and _added_non_gift_cnt >= 2:
@@ -4071,6 +4090,7 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
         state["_store_buy_in_flight"] = False
         state["_store_reopen_pending_ts"] = 0.0
         state["_sw1_reopen_buf_active"] = False
+        state["_store_view_before_buy"] = ""
         state["cur_skill_choices"] = []
         state["weekend_map_open"] = False
         state["travel_sub_scene"] = ""
@@ -4091,6 +4111,7 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
                     state["_store_buy_in_flight"] = False
                     state["_store_reopen_pending_ts"] = 0.0
                     state["_sw1_reopen_buf_active"] = False
+                    state["_store_view_before_buy"] = ""
                     # 购买结算动画弹窗若偶发漏 Close，重开商店即代表结算动画已结束
                     _ui_views_discard_suffix(
                         views,
@@ -4136,6 +4157,8 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
                         state["gasha_spell_popup_open"] = True
                         if state.get("gasha_is_continue"):
                             state["gasha_pool_stale"] = True
+                elif short_v in _PRE_EDU_TEAMMATE_PANEL_VIEWS and not state.get("ycjm_scene"):
+                    state["pre_edu_teammate_seq"] = int(state.get("pre_edu_teammate_seq", 0) or 0) + 1
                 elif "ui_education_formation_main_player_panel" in vname and not state.get("ycjm_scene"):
                     pass
                 elif short_v in ("edu_auto_main_view_v2", "edu_auto_main_view"):
@@ -4209,6 +4232,21 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
                         state["pre_edu_char_id"] = None
                         state["_initactor_req_buf_active"] = False
                         state["_preview_auto_req_buf_active"] = False
+                if (
+                    short_v in _PRE_EDU_TEAMMATE_COVERING_VIEW_SET
+                    and not state.get("ycjm_scene")
+                    and _ui_views_has(views, *_PRE_EDU_TEAMMATE_PANEL_VIEWS)
+                    and not _ui_views_has(views, *_PRE_EDU_TEAMMATE_COVERING_VIEW_SET)
+                ):
+                    cur_tm_seq = int(state.get("pre_edu_teammate_seq", 0) or 0)
+                    last_tm_diag = state.get("_formation_main_char_ocr_diag")
+                    already_verified = (
+                        isinstance(last_tm_diag, dict)
+                        and bool(last_tm_diag.get("ok"))
+                        and int(last_tm_diag.get("seq", -1) or -1) == cur_tm_seq
+                    )
+                    if not already_verified:
+                        state["pre_edu_teammate_seq"] = cur_tm_seq + 1
 
     # 3. 音频环境精确锚定周末外出层级（实机铁证：无加训周末开场及从扭蛋/街机退出时均发「周末主界面」直落 4 建筑大地图；
     #    进公园/餐厅三/二选一圆圈界面时不弹新 UIView，直接发「公园/餐厅」AMB 事件）
@@ -4328,23 +4366,32 @@ def _handle_ui_story_and_switch_state(
             prev_edu_st = int(state.get("edu_state_id", 0) or 0)
             st_id = int(enter_m.group(1))
             state["edu_state_id"] = st_id
+            keep_store_open_now = False
             if st_id == 110:
+                cur_store_views = [v for v in views if _short_view_name(v) in _STORE_VIEW_SET]
+                if cur_store_views:
+                    state["_store_view_before_buy"] = cur_store_views[-1]
                 state["_store_buy_in_flight"] = True
                 state["_store_reopen_pending_ts"] = 0.0
                 state["_sw1_reopen_buf_active"] = False
-            elif st_id == 1 and (prev_edu_st == 110 or bool(state.get("_store_buy_in_flight"))):
+            elif st_id in (1, 16, 104) and (prev_edu_st == 110 or bool(state.get("_store_buy_in_flight"))):
                 state["_store_buy_in_flight"] = False
-                if _RE_SHOW_STORE_TRUE.search(line):
+                if _RE_KEEP_STORE_OPEN_TRUE.search(line):
+                    keep_store_open_now = True
+                elif _RE_SHOW_STORE_TRUE.search(line):
                     state["_store_reopen_pending_ts"] = time.monotonic()
                     state["_sw1_reopen_buf_active"] = False
                 elif "{" in line and "}" not in line:
                     state["_sw1_reopen_buf_active"] = True
                     state["_sw1_reopen_buf_lines"] = 0
                     state["_sw1_reopen_buf_depth"] = line.count("{") - line.count("}")
+                else:
+                    state["_store_view_before_buy"] = ""
             else:
                 state["_store_buy_in_flight"] = False
                 state["_store_reopen_pending_ts"] = 0.0
                 state["_sw1_reopen_buf_active"] = False
+                state["_store_view_before_buy"] = ""
             if st_id in (1, 104):
                 state["in_story_choice"] = False
                 state["story_visual_ocr"] = None
@@ -4374,8 +4421,9 @@ def _handle_ui_story_and_switch_state(
             elif st_id in (2, 16, 101, 110):
                 if st_id == 2:
                     _crowd_mark_pending_dirty(state, "story_state_interleaved", flag="story_choice_interleaved")
-                state["store_open"] = False
-                _ui_views_discard_suffix(views, *STORE_VIEW_SUFFIXES, "puzzle_qmodel_view", "shoot_ball_qmodel_view")
+                if not keep_store_open_now:
+                    state["store_open"] = False
+                    _ui_views_discard_suffix(views, *STORE_VIEW_SUFFIXES, "puzzle_qmodel_view", "shoot_ball_qmodel_view")
                 if st_id == 16:
                     # 比赛日待开赛态（每周周一比赛日 & 决赛日 R43/R49）：清除周末残留与训练过场锁，防误判为周末外出
                     state["train_anim_lock"] = False
@@ -4414,6 +4462,8 @@ def _handle_ui_story_and_switch_state(
                         skill_popup_ready_hit = True
                 elif skill_buf is not None:
                     skill_buf[0] = line
+            if keep_store_open_now:
+                _restore_kept_open_store_view(state, views)
         elif leave_m:
             lv_id = int(leave_m.group(1))
             if lv_id == 2:
@@ -4458,6 +4508,9 @@ def _handle_ui_story_and_switch_state(
                 _ui_views_discard_suffix(views, "education_skill_choice_view_v2")
                 if state.get("edu_state_id") == lv_id:
                     state["edu_state_id"] = 0
+            elif lv_id == 110:
+                # 实机离开商店购买态 110 后同帧紧跟「进入状态: 1/16/...」，保持 edu_state_id=110 至下一状态接管，杜绝中间闪出假 ycjm01
+                pass
             elif state.get("edu_state_id") == lv_id:
                 state["edu_state_id"] = 0
     return skill_popup_ready_hit
@@ -4804,6 +4857,7 @@ def update_ui_state_from_line(
 
     prev_mode = compute_active_hud_view_mode(state)
     prev_pre_cid = state.get("pre_edu_char_id")
+    prev_teammate_seq = int(state.get("pre_edu_teammate_seq", 0) or 0)
     skill_popup_ready = False
     currency_changed = False
     views = state.setdefault("active_ui_views", set())
@@ -4813,14 +4867,22 @@ def update_ui_state_from_line(
         currency_changed = apply_unlock_edu_currency_line(state, line)
 
     if has_sw1_reopen_buf:
-        if _RE_SHOW_STORE_TRUE.search(line):
-            state["_store_reopen_pending_ts"] = time.monotonic()
-        sw1_cnt = int(state.get("_sw1_reopen_buf_lines", 0) or 0) + 1
-        sw1_depth = int(state.get("_sw1_reopen_buf_depth", 1) or 1) + line.count("{") - line.count("}")
-        state["_sw1_reopen_buf_lines"] = sw1_cnt
-        state["_sw1_reopen_buf_depth"] = sw1_depth
-        if sw1_depth <= 0 or sw1_cnt >= 16:
+        if line.startswith("["):
             state["_sw1_reopen_buf_active"] = False
+            state["_store_view_before_buy"] = ""
+        elif _RE_KEEP_STORE_OPEN_TRUE.search(line):
+            _restore_kept_open_store_view(state, views)
+        else:
+            if _RE_SHOW_STORE_TRUE.search(line):
+                state["_store_reopen_pending_ts"] = time.monotonic()
+            sw1_cnt = int(state.get("_sw1_reopen_buf_lines", 0) or 0) + 1
+            sw1_depth = int(state.get("_sw1_reopen_buf_depth", 1) or 1) + line.count("{") - line.count("}")
+            state["_sw1_reopen_buf_lines"] = sw1_cnt
+            state["_sw1_reopen_buf_depth"] = sw1_depth
+            if sw1_depth <= 0 or sw1_cnt >= 120:
+                state["_sw1_reopen_buf_active"] = False
+                if float(state.get("_store_reopen_pending_ts", 0.0) or 0.0) <= 0.0:
+                    state["_store_view_before_buy"] = ""
 
     buf_skill_ready, early_ret = _flush_ui_line_buffers(
         state,
@@ -4854,7 +4916,13 @@ def update_ui_state_from_line(
 
     new_mode = compute_active_hud_view_mode(state)
     return {
-        "changed": (new_mode != prev_mode) or skill_popup_ready or (state.get("pre_edu_char_id") != prev_pre_cid) or currency_changed,
+        "changed": (
+            (new_mode != prev_mode)
+            or skill_popup_ready
+            or (state.get("pre_edu_char_id") != prev_pre_cid)
+            or (int(state.get("pre_edu_teammate_seq", 0) or 0) != prev_teammate_seq)
+            or currency_changed
+        ),
         "skill_popup_ready": skill_popup_ready,
         "mode": new_mode,
     }
@@ -4875,6 +4943,28 @@ def replay_ui_state_from_text(
 
 
 _SHORT_VIEW_CACHE: dict[Any, str] = {}
+
+
+def _restore_kept_open_store_view(state: dict, views: set) -> None:
+    """原地连买（_StepRepeatBuy）切回状态 1/16/104 且 keep_store_open=true 时，商店窗全程未关且不重发 OpenUIView，恢复商店态。"""
+    prev_v = state.get("_store_view_before_buy")
+    if not isinstance(prev_v, str) or not prev_v:
+        prev_v = (
+            "ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view"
+            if is_blizzard_chapter(state)
+            else "ui.view.education.edu_store.edu_store_view"
+        )
+    views.add(prev_v)
+    state["store_open"] = True
+    state["_store_buy_in_flight"] = False
+    state["_store_reopen_pending_ts"] = 0.0
+    state["_sw1_reopen_buf_active"] = False
+    state["_store_view_before_buy"] = ""
+    _ui_views_discard_suffix(
+        views,
+        "effect_animation_popup_view",
+        "edu_chapter_blizzard_effect_animation_popup_view",
+    )
 
 
 def _short_view_name(v: Any) -> str:
@@ -4942,12 +5032,13 @@ def compute_active_hud_view_mode(state: dict) -> str:
     if short_views and not short_views.isdisjoint(_STORE_VIEW_SET):
         return "store"
 
-    # 5. 开局选人编队界面（严格校验当前确实停留在编队视图栈内，且未被角色详情/自动育成/笔记库/战术板等非编队全屏页覆盖）
+    # 5. 开局选人配装界面：前 2 步「训练核心 / 选择队友」仅静默追踪 pre_edu_char_id 与后台 OCR 校正，不弹配装卡；
+    #    仅在进入后 2 步「选择笔记 / 选择器材」及最终确认页且未被非编队全屏页覆盖时，才显示选人配装卡片。
     if state.get("pre_edu_char_id") and not state.get("ycjm_scene"):
         if short_views:
-            has_formation_view = any(_is_pre_edu_formation_view(v) for v in views)
+            has_loadout_view = not short_views.isdisjoint(_PRE_EDU_LOADOUT_VIEW_SET)
             blocked_by_non_formation = not short_views.isdisjoint(_PRE_EDU_OVERLAY_BLOCK_VIEW_SET)
-            if has_formation_view and not blocked_by_non_formation:
+            if has_loadout_view and not blocked_by_non_formation:
                 return "initactor"
         elif state.get("in_init_actor"):
             return "initactor"
@@ -4992,6 +5083,15 @@ def compute_active_hud_view_mode(state: dict) -> str:
     if ycjm not in ("ycjm01", "ycjm02") and not has_train_v3 and not has_wk_map and not has_wk_scene:
         return "hidden"
 
+    # 购买动画结束切回状态 1/16/104 且携带 show_store = true（含多行参数表读取中）：同帧紧跟 OpenUIView store_view，短窗保持隐藏防闪现一帧 ycjm01/match_ready
+    if state.get("_sw1_reopen_buf_active"):
+        return "hidden"
+    reopen_ts = float(state.get("_store_reopen_pending_ts", 0.0) or 0.0)
+    if reopen_ts > 0.0:
+        if (time.monotonic() - reopen_ts) < 0.35:
+            return "hidden"
+        state["_store_reopen_pending_ts"] = 0.0
+
     # 比赛日待开赛主界面（edu_state_id == 16 或末周决赛 R43[ch7]/R49[ch5/ch6] 且 left_round == 0）：
     # 优先级高于 round_type == 2，彻底杜绝末周带百目鬼周六加训后或周日跨周一开赛时误判为周末出行
     edu_st = int(state.get("edu_state_id", 0) or 0)
@@ -5004,15 +5104,6 @@ def compute_active_hud_view_mode(state: dict) -> str:
     # 纯剧情衔接/结算动画/老虎机/炒股/笔记继承/雪原暴风雪与建筑升级过场等非待命态 -> 保持隐藏防过场闪现
     if edu_st in _HIDDEN_EDU_STATE_IDS:
         return "hidden"
-
-    # 购买动画结束切回状态 1 且携带 show_store = true（含多行参数表读取中）：同帧紧跟 OpenUIView store_view，短窗保持隐藏防闪现一帧 ycjm01
-    if state.get("_sw1_reopen_buf_active"):
-        return "hidden"
-    reopen_ts = float(state.get("_store_reopen_pending_ts", 0.0) or 0.0)
-    if reopen_ts > 0.0:
-        if (time.monotonic() - reopen_ts) < 0.35:
-            return "hidden"
-        state["_store_reopen_pending_ts"] = 0.0
 
     if int(state.get("round_type", 1) or 1) == 2:
         if ycjm == "ycjm02" and state.get("weekend_train"):

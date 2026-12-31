@@ -216,7 +216,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(hud_badges.resolve_store_item_orig_price(shira_2star, catalog=cat), 30)
 
         # 实锤 0 元赠礼 -> 原价 0，绝不可触发岚山补货
-        for free_id in (31056, 31057, 31222, 31223, 31224, 31226):
+        for free_id in (31056, 31057, 31222, 31223, 31224, 31226, 31227, 31228, 31229, 31231):
             self.assertFalse(
                 hud_badges.can_trigger_arashiyama_restock({"id": free_id, "num": 1, "price": 0, "orig_price": None}, catalog=cat)
             )
@@ -816,10 +816,17 @@ class TestBlizzardHudBadges(unittest.TestCase):
         wk_cl = [sp for sp in specs_wk if sp.get("row_group") == "store_checklist"]
         self.assertEqual([(sp["left"], sp["right"]) for sp in wk_cl], [("①0金", "买5赠礼")])
 
-        # 4) 端到端回归：30 件(31224)与 60 件(31226)神秘补给箱周末进店正常显示「神秘补给箱」，不再回退成 道具#31224 / 道具#31226
+        # 4) 端到端回归：30 件(31224)与 60 件(31226)神秘补给箱、以及强化Ⅰ档 31227/31228/31229/31231 周末进店正常显示对应名称，不回退成 道具#ID
         import ev_engine
         strat = coach_catalogs.load_strategy("store_flow")
-        for gift_id, buy_cnt in ((31224, 30), (31226, 60)):
+        for gift_id, buy_cnt, exp_name in (
+            (31224, 30, "神秘补给箱"),
+            (31226, 60, "神秘补给箱"),
+            (31227, 5, "买5赠礼"),
+            (31228, 15, "神秘补给箱"),
+            (31229, 30, "豪华补给箱"),
+            (31231, 60, "豪华补给箱"),
+        ):
             st_g = dict(
                 st_wd,
                 exp_round=35,
@@ -838,7 +845,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
                 last_wk_adv=wk_adv_g,
             )
             flat_g = _flatten_output(specs_g, trough_g)
-            self.assertIn("神秘补给箱", flat_g)
+            self.assertIn(exp_name, flat_g)
             self.assertNotIn(f"道具#{gift_id}", flat_g)
             self.assertNotIn("随机+", flat_g)
 

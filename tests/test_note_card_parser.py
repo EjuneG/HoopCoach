@@ -852,6 +852,87 @@ class TestNoteFrontStickersAndBorders(unittest.TestCase):
         scores = sorted(int(c["score"]) for c in res_small["cards"])
         self.assertEqual(scores, [606, 611])
 
+    def test_red_card_border_bg_flood_suppresses_1011_bleed_and_match_unreleased_guard(self):
+        """
+        回归 Issue #68：
+        1. 6 阶红卡外围橙红渐变底色经边界连通剔除后，灰/白发及暖色系角色（1007 闪堂、1036 和歌、1042 远野）
+           稳定命中原角色，不被橙发带/白红球衣角色（1011 羽田）抢认；
+        2. 彩卡上红球衣角色（1001 澪奈、1012 望月）受 upper_sides 播种保护，不误吃球衣；
+        3. 像素 NCC 路径 CharacterAvatarMatcher.match() 与直方图路径对齐，隔离未实装角色（如 1044 伊吹）。
+        """
+        def _make_card_with_bg(aid: int, style: str) -> Image.Image:
+            cw, ch = 180, 200
+            card = Image.new("RGB", (cw, ch), (255, 255, 255))
+            px = card.load()
+            for y in range(int(ch * 0.50)):
+                for x in range(cw):
+                    if style == "red":
+                        t = (x / cw) * 0.4 + (y / (ch * 0.5)) * 0.6
+                        px[x, y] = (
+                            min(255, int(215 * (0.90 + 0.16 * t))),
+                            min(255, int(104 * (0.85 + 0.28 * t))),
+                            min(255, int(70 * (0.82 + 0.32 * t))),
+                        )
+                    else:
+                        t = x / cw
+                        px[x, y] = (245, 232, 130) if t < 0.35 else ((145, 235, 210) if t < 0.70 else (230, 175, 240))
+            with Image.open(find_head_path(aid)) as hd:
+                rgba = hd.convert("RGBA").resize((int(cw * 0.33), int(ch * 0.41)), Image.Resampling.BILINEAR)
+                card.paste(rgba, (int(cw * 0.085), int(ch * 0.075)), rgba)
+            return card
+
+        for aid in (1007, 1036, 1042):
+            m_red = self.matcher.match_real_card(_make_card_with_bg(aid, "red"))
+            self.assertIsNotNone(m_red, f"red card for {aid} should match")
+            self.assertEqual(m_red["actor_id"], aid)
+
+        for aid in (1001, 1012):
+            m_rb = self.matcher.match_real_card(_make_card_with_bg(aid, "rainbow"))
+            self.assertIsNotNone(m_rb, f"rainbow card for {aid} should match")
+            self.assertEqual(m_rb["actor_id"], aid)
+            self.assertGreater(m_rb["gap"], 0.10)
+
+        # 像素 NCC 路径未实装角色隔离：1044（released=False）仅略高于 1007 时不得抢认或压死 gap
+        custom_am = nvs.CharacterAvatarMatcher(heads_dir="", card_avatars_dir="", chars_file=nvs.CHAR_DB_FILE)
+        custom_am.ensure_loaded()
+        self.assertIn(1044, custom_am.unreleased_actor_ids)
+        q_img = Image.new("RGB", (32, 32), (80, 90, 100))
+        q_px = q_img.load()
+        for y in range(32):
+            for x in range(32):
+                q_px[x, y] = (40 + x * 5, 50 + y * 5, 110)
+        idxs = list(range(32 * 32))
+        cpx = ncp.img_pixels(q_img)
+        luma = [0.299 * r + 0.587 * g + 0.114 * b for (r, g, b) in cpx]
+        lm = sum(luma) / len(luma)
+        lz = [v - lm for v in luma]
+        ln = (sum(v * v for v in lz) ** 0.5) or 1.0
+        unit_q = [v / ln for v in lz]
+        # 构造与 unit_q 正交的扰动向量
+        orth = [1.0 if i % 2 == 0 else -1.0 for i in range(len(unit_q))]
+        proj = sum(a * b for a, b in zip(orth, unit_q))
+        orth = [a - proj * b for a, b in zip(orth, unit_q)]
+        on = (sum(v * v for v in orth) ** 0.5) or 1.0
+        unit_o = [v / on for v in orth]
+
+        def _mix(c_q: float) -> list[float]:
+            c_o = (max(0.0, 1.0 - c_q * c_q)) ** 0.5
+            return [c_q * a + c_o * b for a, b in zip(unit_q, unit_o)]
+
+        v_unrel = _mix(0.62)  # 1044 未实装略高于 1007，但远低于压倒性阈值 0.85
+        v_rel1 = _mix(0.60)   # 1007 已实装第一名
+        v_rel2 = _mix(0.45)   # 1011 已实装第二名
+        dummy_rgb = [0.0] * (3 * len(idxs))
+        custom_am.templates = {
+            1044: [("head", idxs, dummy_rgb, v_unrel)],
+            1007: [("head", idxs, dummy_rgb, v_rel1)],
+            1011: [("head", idxs, dummy_rgb, v_rel2)],
+        }
+        m_ncc = custom_am.match(q_img, is_gray=True, min_score=0.42, min_gap=0.015)
+        self.assertIsNotNone(m_ncc)
+        self.assertEqual(m_ncc["actor_id"], 1007)
+        self.assertGreater(m_ncc["gap"], 0.10)
+
 
 if __name__ == "__main__":
     unittest.main()

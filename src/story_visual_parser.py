@@ -45,6 +45,7 @@ _STORY_OCR_SKIP_SHARED_KINDS = frozenset({
     "skill_event",
     "blizzard_skill_event",
     "char_wish",
+    "train_fail",
 })
 
 _STORY_OCR_SKIP_EVENT_IDS = frozenset({
@@ -1115,7 +1116,7 @@ class StoryEventLearner:
     """
     Windows / Linux 双端共享的剧情事件事后日志差分自学习器：
     - 在玩家点击 `education.cs_event_branch` 时快照精力/金币/六维属性/六维上限及当次 OCR 解析；
-    - 离开剧情状态 2（或下一段剧情加载）时结算实际增量并回写 `event_choices.json`；
+    - 离开剧情状态 2（或下一段剧情加载）时结算实际增量并回写本地叠加层 `data/event_choices.local.json`，不修改静态基线 `data/event_choices.json`；
     - 若当次实时 OCR 已清晰读出「另一侧未选分支」，且库里该分支尚未录入，则顺手以 `source='ocr'` 补全另一侧，
       让下次无屏/无 OCR 场景也拥有完整双分支（而球星卡实机仍会自动按需实时读屏覆盖旧档位）。
     """

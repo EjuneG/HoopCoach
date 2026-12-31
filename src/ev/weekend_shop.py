@@ -45,6 +45,7 @@ from .shop_core import (
     calc_hinata_buy3_rebate,
     calc_recommended_free_store_qty,
     calc_shop_bond_item_ev,
+    calc_shop_ps_cap_delta_adjustment,
     calc_shop_stat_tie_score,
     can_item_consume_arashiyama_slot,
     estimate_potion_stat_ev,
@@ -379,6 +380,12 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
             item_tier_s = classify_store_stat_tier(meta)
             tot_ev *= store_mult_by_tier[item_tier_s]
 
+        ps_cap_delta = int(meta.get("ps_cap_delta", 0) or 0)
+        cap_ev_delta, cap_penalty_ev = calc_shop_ps_cap_delta_adjustment(
+            ps_cap_delta, cnt, state, strategy, rem_trains_now
+        )
+        tot_ev += cap_ev_delta
+
         raw_tot = (eff_per_stat * 6 if mode == "all_6" else (eff_per_stat * 2 if mode in ("rec_2", "dual_observed") else eff_raw_per)) * max(1, cnt)
         real_disp = int(round(tot_real)) if abs(tot_real - round(tot_real)) < 0.05 else round(tot_real, 1)
         ppa_sfx = f"·加成+{ppa_pct}%" if ppa_pct > 0 else ""
@@ -420,12 +427,17 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
             else:
                 tag = f"+{raw_tot}{st_nm}{ppa_sfx}"
 
+        if ps_cap_delta != 0:
+            cap_tot = ps_cap_delta * max(1, cnt)
+            tag += f"·上限{cap_tot:+d}"
+
         return {
             "ev": round(tot_ev, 1),
             "real_gain": tot_real,
             "raw_gain": raw_tot,
             "next_props": sim_p,
             "tag": tag,
+            "ps_cap_penalty": round(cap_penalty_ev, 1),
         }
 
     exp_r_shop = infer_exp_round(state)
@@ -1568,7 +1580,11 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
             for sit in store_items
             if isinstance(sit, dict) and int(sit.get("id", 0) or 0) > 0
         }
-        w1_budget_adj = float(int(avail_gold) - int(state.get("gold", 0) or 0))
+        # 含本回合动作即将到账的 extra_gold_after（如重/轻打工工资），保证「动作前买药」与「动作后下周一买药」
+        # 对 W1 周期总预算的岚山槽位机会成本口径完全对称，避免预买分支少算预算而误杀延后分支
+        w1_budget_adj = float(
+            int(avail_gold) + max(0, int(extra_gold_after or 0)) - int(state.get("gold", 0) or 0)
+        )
 
         avail_pots = []
         for st_it in stamina_items:

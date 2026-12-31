@@ -24,9 +24,11 @@ from .primitives import (
     get_active_nightly_ps_regen,
     get_blizzard_enhance_mat_bonus,
     get_blizzard_lamp_info,
+    get_blizzard_onsen_r25_ps_req,
     get_blizzard_temperature,
     get_store_item_meta,
     get_store_potion_effective_ps,
+    has_blizzard_onsen_r25_full_team,
     has_doumeki_in_lineup,
     has_nogami_in_lineup,
     is_blizzard_wish_gated,
@@ -225,7 +227,14 @@ def get_blizzard_schedule_context(
             if witch_burst and cid == 6:
                 weekday_heal_note = "🏮雪灯祭爆发期(训练+20%·三系加成+30%)"
             elif 22 <= exp_r <= 25:
-                weekday_heal_note = "♨️温泉合宿(R22~R25全设施Lv5)"
+                if has_blizzard_onsen_r25_full_team(state):
+                    weekday_heal_note = (
+                        "♨️温泉收官(R25全员上阵·耗体-45)"
+                        if exp_r == 25
+                        else "♨️温泉合宿(R25周四全员上阵·注意留体)"
+                    )
+                else:
+                    weekday_heal_note = "♨️温泉合宿(R22~R25全设施Lv5)"
             elif next_bliz is not None and bliz_left is not None and 1 <= bliz_left <= 4:
                 weekday_heal_note = f"❄️距R{next_bliz}暴风雪{bliz_left}回合(当前{cur_temp}°C)"
             elif cid == 7 and exp_r >= 40:
@@ -259,9 +268,16 @@ def get_blizzard_schedule_context(
     elif week_no == 3:
         next_week_trains = 5
         target_pot_ps = 128
-        safe_ps_floor = 98
-        lookahead_notes.append("♨️ 下周温泉合宿4训全Lv5(R22~R25)+周五常规训，周日建议补至 105~128 体进场")
-        hud_lookahead = "♨️ 下周温泉4训全Lv5(R22~R25) · 建议周日补足体力"
+        if has_blizzard_onsen_r25_full_team(state):
+            safe_ps_floor = 104
+            lookahead_notes.append(
+                "♨️ 下周温泉合宿4训全Lv5(R22~R25)+R25周四全员上阵(耗体-45)，周日建议补至 105~128 体进场"
+            )
+            hud_lookahead = "♨️ 下周温泉4训+R25全员上阵 · 建议周日补足体力"
+        else:
+            safe_ps_floor = 98
+            lookahead_notes.append("♨️ 下周温泉合宿4训全Lv5(R22~R25)+周五常规训，周日建议补至 105~128 体进场")
+            hud_lookahead = "♨️ 下周温泉4训全Lv5(R22~R25) · 建议周日补足体力"
     elif week_no == 4:
         next_week_trains = 4
         target_pot_ps = 124
@@ -795,7 +811,26 @@ def resolve_stamina_potential_curve(
         else:
             b4 = min(cap, max(b3, cap - 12))
             if (22 <= exp_r <= 25) if is_bliz_vps else (22 <= exp_r <= 26):
-                s1, s2, s3, s4, s5 = 1.90, 1.65, 1.45, 1.15, 0.35
+                if (
+                    is_bliz_vps
+                    and 22 <= exp_r <= 24
+                    and has_blizzard_onsen_r25_full_team(state)
+                    and not has_next_day_zero_fail_shield
+                    and get_blizzard_onsen_r25_ps_req(state)[0] >= 40
+                ):
+                    if exp_r == 24:
+                        # 200级口哨 R24 前夜：次日 R25 全员上阵耗体 -45（对比常规 -30 多耗 +15），
+                        # 拐点平滑右移 +5 并温和抬升前段斜率（R25 当天是收割日不抬斜率），严格保持单调凹。
+                        b1 = min(cap, 60 + low_lamp_shift)
+                        b2 = min(cap, max(b1, 80 + low_lamp_shift))
+                        b3 = min(cap, max(b2, 100 + low_lamp_shift))
+                        b4 = min(cap, max(b3, cap - 12))
+                        s1, s2, s3, s4, s5 = 2.10, 1.85, 1.55, 1.18, 0.35
+                    else:
+                        # 200级口哨 R22~R23 蓄水期：4天温泉总耗体额外 +15，斜率轻幅温和上调
+                        s1, s2, s3, s4, s5 = 1.98, 1.74, 1.52, 1.18, 0.35
+                else:
+                    s1, s2, s3, s4, s5 = 1.90, 1.65, 1.45, 1.15, 0.35
             elif (15 <= exp_r <= 19) or (29 <= exp_r <= 33) or (36 <= exp_r <= 39):
                 s1, s2, s3, s4, s5 = 1.80, 1.58, 1.38, 1.05, 0.32
             else:
@@ -1238,24 +1273,45 @@ def calc_weekday_shop_potion_reserve(
         return 0, ""
 
     # 货架上存在买得起的无负属性稳定补体药（排除 50% 赌狗怪味饮料与扣属性苦味饮料）
+    lineup_cids_pr = set(state.get("teammate_char_ids") or [])
+    if state.get("main_char_id"):
+        lineup_cids_pr.add(state.get("main_char_id"))
+    has_shira_pr = 1045 in lineup_cids_pr
+    _shira_free_ps_map = {
+        30043: 50, 30044: 55, 30045: 60, 30046: 62, 30047: 65, 30048: 67, 30049: 70, 30063: 70,
+    }
     safe_pots = []
+    free_pot_ps_total = 0
+    safe_zero_fails = []
     for it in store_items:
         if not is_store_item_buyable(it):
             continue
-        meta = get_store_item_meta(it.get("id"), state)
-        if (
-            not meta
-            or meta.get("cat") != "stamina"
-            or meta.get("is_gamble")
-            or int(meta.get("stat_delta", 0) or 0) < 0
-        ):
-            continue
-        pot_ps, _ = get_store_potion_effective_ps(meta, state)
+        iid_pr = int(it.get("id", 0) or 0)
         pot_price = int(it.get("price", 0) or 0)
-        if pot_ps > 0 and 0 < pot_price <= gold:
-            safe_pots.append((pot_price, pot_ps, meta.get("name", "精力药")))
-    if not safe_pots:
-        return 0, ""
+        it_num = max(1, int(it.get("num", 1) or 1))
+        meta = get_store_item_meta(iid_pr, state)
+        if not meta:
+            if has_shira_pr and pot_price <= 0 and iid_pr in _shira_free_ps_map:
+                free_pot_ps_total += _shira_free_ps_map[iid_pr] * it_num
+            continue
+        if (
+            meta.get("cat") == "stamina"
+            and not meta.get("is_gamble")
+            and int(meta.get("stat_delta", 0) or 0) >= 0
+        ):
+            pot_ps, _ = get_store_potion_effective_ps(meta, state)
+            if pot_ps > 0:
+                if pot_price <= 0:
+                    free_pot_ps_total += pot_ps * it_num
+                elif pot_price <= gold:
+                    safe_pots.append((pot_price, pot_ps, meta.get("name", "精力药"), it_num))
+        elif (
+            is_bliz_pr
+            and meta.get("cat") == "buff"
+            and meta.get("subcat") == "zero_fail"
+            and 0 < pot_price <= gold
+        ):
+            safe_zero_fails.append((pot_price, meta.get("name", "神之庇佑")))
 
     sched_ctx = get_upcoming_schedule_context(state)
     next_heal = int(sched_ctx.get("weekday_next_turn_heal", 0) or 0)
@@ -1278,12 +1334,62 @@ def calc_weekday_shop_potion_reserve(
     near_normal = min(rem_normal, 1)
     near_sat = 1 if (rem_normal == 0 and rem_sat > 0) else 0
     proj_end_ps = ps_after_cur - int(round(near_normal * per_turn_burn)) - near_sat * 5
-    if ps_after_cur >= safe_floor and proj_end_ps >= safe_floor - 5:
-        return 0, ""
 
-    deficit = max(safe_floor - ps_after_cur, safe_floor - proj_end_ps)
-    # 优先预留足够覆盖缺口（至少 45 体档或最大可用档）里最便宜的稳药，确保关键时刻买得起
-    need_pot_ps = min(deficit, 45)
-    enough_pots = [p for p in safe_pots if p[1] >= need_pot_ps]
-    chosen = min(enough_pots, key=lambda x: (x[0], -x[1])) if enough_pots else min(safe_pots, key=lambda x: (x[0], -x[1]))
-    return chosen[0], f"留药钱({chosen[2]})"
+    base_res_gold = 0
+    base_res_reason = ""
+    if safe_pots and not (ps_after_cur >= safe_floor and proj_end_ps >= safe_floor - 5):
+        deficit = max(safe_floor - ps_after_cur, safe_floor - proj_end_ps)
+        # 优先预留足够覆盖缺口（至少 45 体档或最大可用档）里最便宜的稳药，确保关键时刻买得起
+        need_pot_ps = min(deficit, 45)
+        enough_pots = [p for p in safe_pots if p[1] >= need_pot_ps]
+        chosen = (
+            min(enough_pots, key=lambda x: (x[0], -x[1]))
+            if enough_pots
+            else min(safe_pots, key=lambda x: (x[0], -x[1]))
+        )
+        base_res_gold = chosen[0]
+        base_res_reason = f"留药钱({chosen[2]})"
+
+    # 雪原 200 级强化·温泉 R22~R24 为 R25 周四全员上阵（耗体 -45）专项预留稳药钱或神之庇佑钱：
+    # - 严格仅在 has_blizzard_onsen_r25_full_team(state) 且 22 <= exp_r <= 24 时生效（<200 级与 ch5 零漂移）；
+    # - 若已挂覆盖至 R25 的神之庇佑 (205) 或货架 0 金免费稳药已足够兜底则不额外锁钱；
+    # - R22~R23 优先锁温和稳药钱（仅在 R24 前夜或 R23 残体时纳入神之庇佑预算，防 R22 满体过早锁高价护盾）。
+    r25_res_gold = 0
+    r25_res_reason = ""
+    if is_bliz_pr and 22 <= exp_r <= 24 and has_blizzard_onsen_r25_full_team(state):
+        st_rounds_pr = state.get("state_rounds") or {}
+        need_r25_days = 25 - exp_r + 1
+        has_r25_shield = (205 in act_st) and (
+            st_rounds_pr.get(205) is None or int(st_rounds_pr.get(205) or 0) >= need_r25_days
+        )
+        if not has_r25_shield:
+            _, r25_safe_raw = get_blizzard_onsen_r25_ps_req(state)
+            r25_safe_floor = max(safe_floor, r25_safe_raw)
+            mid_onsen_turns = max(0, 24 - exp_r)
+            proj_r25_start_ps = ps_after_cur - int(round(mid_onsen_turns * 32.0 * milk_mult))
+            if (proj_r25_start_ps + free_pot_ps_total) < r25_safe_floor:
+                r25_need_ps = min(60, r25_safe_floor - (proj_r25_start_ps + free_pot_ps_total))
+                # 构造单瓶与同款多瓶稳药候选
+                r25_pot_cands: list[tuple[int, int, str]] = []
+                for p_price, p_ps, p_name, p_num in safe_pots:
+                    r25_pot_cands.append((p_price, p_ps, p_name))
+                    if p_num >= 2 and p_ps < r25_need_ps and (p_price * 2) <= gold:
+                        r25_pot_cands.append((p_price * 2, p_ps * 2, f"{p_name}×2"))
+                full_rescue_cands: list[tuple[int, str]] = []
+                for c_price, c_ps, c_name in r25_pot_cands:
+                    if c_ps >= r25_need_ps:
+                        full_rescue_cands.append((c_price, f"留R25药钱({c_name})"))
+                allow_shield_reserve = (exp_r == 24) or (exp_r == 23 and ps_after_cur < 85)
+                if allow_shield_reserve and safe_zero_fails:
+                    cheapest_zf = min(safe_zero_fails, key=lambda x: x[0])
+                    full_rescue_cands.append((cheapest_zf[0], f"留R25庇佑钱({cheapest_zf[1]})"))
+                if full_rescue_cands:
+                    r25_res_gold, r25_res_reason = min(full_rescue_cands, key=lambda x: x[0])
+                elif r25_pot_cands:
+                    best_part = min(r25_pot_cands, key=lambda x: (-x[1], x[0]))
+                    r25_res_gold = best_part[0]
+                    r25_res_reason = f"留R25药钱({best_part[2]})"
+
+    if r25_res_gold > base_res_gold:
+        return r25_res_gold, r25_res_reason
+    return base_res_gold, base_res_reason
