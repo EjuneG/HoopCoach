@@ -446,6 +446,7 @@ _BLIZZARD_GASHA_BUCKET_BY_BASE_ID: dict[int, int] = {
     30057: 3,
     30303: 3,
     30307: 2,
+    30311: 2,
     30901: 4,
 }
 

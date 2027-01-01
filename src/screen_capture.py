@@ -75,6 +75,207 @@ SKIP_WINDOW_KEYWORDS = (
 _XWIN_GEOM_RE = re.compile(r"\b(\d+)x(\d+)\+-?\d+\+-?\d+")
 _LINUX_WID_CACHE: tuple[float, Optional[str]] = (0.0, None)
 _LINUX_WID_CACHE_TTL_SEC = 4.0
+_LINUX_X11_GRABBER_LOCK = threading.Lock()
+_LINUX_X11_GRABBER = None
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+    ]
+
+
+_X11_ERR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_X11_ERR_COUNT = 0
+
+
+def _x11_nonfatal_error_handler(_display, _event) -> int:
+    global _X11_ERR_COUNT
+    _X11_ERR_COUNT += 1
+    return 0
+
+
+_X11_ERR_HANDLER_CB = _X11_ERR_HANDLER_TYPE(_x11_nonfatal_error_handler)
+_X11_ERR_HANDLER_INSTALLED = False
+
+
+class _LinuxX11Grabber:
+    """Linux X11/XWayland 纯只读极速抓屏会话（复用 Display + XGetImage，比 fork import 快 ~10 倍）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._x11 = None
+        self._dpy = None
+        self._unavailable = False
+
+    def _ensure_ready(self) -> bool:
+        global _X11_ERR_HANDLER_INSTALLED
+        if self._unavailable or IS_WINDOWS or Image is None:
+            return False
+        if not os.environ.get("DISPLAY"):
+            self._unavailable = True
+            return False
+        if self._x11 is None:
+            try:
+                x11 = None
+                for lib_name in ("libX11.so.6", "libX11.so"):
+                    try:
+                        x11 = ctypes.CDLL(lib_name)
+                        break
+                    except OSError:
+                        continue
+                if x11 is None:
+                    self._unavailable = True
+                    return False
+                if not all(hasattr(x11, fn) for fn in ("XOpenDisplay", "XGetWindowAttributes", "XGetImage", "XDestroyImage", "XCloseDisplay")):
+                    self._unavailable = True
+                    return False
+                x11.XOpenDisplay.restype = ctypes.c_void_p
+                x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                x11.XGetWindowAttributes.restype = ctypes.c_int
+                x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
+                x11.XGetImage.restype = ctypes.POINTER(_XImage)
+                x11.XGetImage.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_ulong,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_uint,
+                    ctypes.c_uint,
+                    ctypes.c_ulong,
+                    ctypes.c_int,
+                ]
+                x11.XDestroyImage.restype = ctypes.c_int
+                x11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+                x11.XCloseDisplay.restype = ctypes.c_int
+                x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                if hasattr(x11, "XSetErrorHandler"):
+                    x11.XSetErrorHandler.restype = ctypes.c_void_p
+                    x11.XSetErrorHandler.argtypes = [_X11_ERR_HANDLER_TYPE]
+                    if not _X11_ERR_HANDLER_INSTALLED:
+                        x11.XSetErrorHandler(_X11_ERR_HANDLER_CB)
+                        _X11_ERR_HANDLER_INSTALLED = True
+                self._x11 = x11
+            except Exception:
+                self._unavailable = True
+                return False
+        if not self._dpy:
+            try:
+                self._dpy = self._x11.XOpenDisplay(None)
+                if not self._dpy:
+                    return False
+            except Exception:
+                self._dpy = None
+                return False
+        return True
+
+    def grab(self, wid_hex: str):
+        if not wid_hex:
+            return None
+        try:
+            wid = int(str(wid_hex).strip(), 16)
+        except Exception:
+            return None
+        with self._lock:
+            if not self._ensure_ready():
+                return None
+            x11 = self._x11
+            dpy = self._dpy
+            xim = None
+            try:
+                attr = _XWindowAttributes()
+                if not x11.XGetWindowAttributes(dpy, wid, ctypes.byref(attr)):
+                    return None
+                # IsViewable == 2
+                if attr.map_state != 2 or attr.width < 320 or attr.height < 180 or attr.depth not in (24, 32):
+                    return None
+                err_before = _X11_ERR_COUNT
+                # ZPixmap == 2, AllPlanes == 0xFFFFFFFF
+                xim = x11.XGetImage(dpy, wid, 0, 0, attr.width, attr.height, 0xFFFFFFFF, 2)
+                if not xim or _X11_ERR_COUNT != err_before:
+                    return None
+                xi = xim.contents
+                if not xi.data or xi.width < 320 or xi.height < 180 or xi.bytes_per_line <= 0:
+                    return None
+                raw_mode = "BGRX" if xi.bits_per_pixel == 32 else ("BGR" if xi.bits_per_pixel == 24 else None)
+                if raw_mode is None:
+                    return None
+                raw = ctypes.string_at(xi.data, xi.bytes_per_line * xi.height)
+                im = Image.frombuffer("RGB", (xi.width, xi.height), raw, "raw", raw_mode, xi.bytes_per_line, 1).copy()
+                if _is_mostly_black(im):
+                    return None
+                return im
+            except Exception:
+                self._reset_display_locked()
+                return None
+            finally:
+                if xim:
+                    try:
+                        x11.XDestroyImage(xim)
+                    except Exception:
+                        pass
+
+    def _reset_display_locked(self) -> None:
+        if self._dpy and self._x11 is not None:
+            try:
+                self._x11.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+        self._dpy = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset_display_locked()
+
+
+def _get_linux_x11_grabber() -> _LinuxX11Grabber:
+    global _LINUX_X11_GRABBER
+    with _LINUX_X11_GRABBER_LOCK:
+        if _LINUX_X11_GRABBER is None:
+            _LINUX_X11_GRABBER = _LinuxX11Grabber()
+        return _LINUX_X11_GRABBER
 
 
 def _is_mostly_black(img) -> bool:
@@ -585,8 +786,8 @@ def _find_linux_game_window_id() -> Optional[str]:
     return None
 
 
-def _capture_linux_game_window():
-    """Linux X11/桌面只读抓屏：优先 ImageMagick import -window (bmp:- 极速 + 4s 窗口 ID 缓存)，回退 png:- / PIL.ImageGrab。"""
+def _capture_linux_game_window(*, x11_grabber: Optional[_LinuxX11Grabber] = None):
+    """Linux X11/桌面只读抓屏：优先原生 libX11 XGetImage（~15-25ms），回退 ImageMagick import -window / PIL.ImageGrab。"""
     global _LINUX_WID_CACHE
     if IS_WINDOWS or Image is None:
         return None
@@ -596,6 +797,19 @@ def _capture_linux_game_window():
     if not wid:
         wid = _find_linux_game_window_id()
         _LINUX_WID_CACHE = (now, wid)
+    if wid:
+        grabber = x11_grabber if x11_grabber is not None else _get_linux_x11_grabber()
+        for attempt in range(2):
+            im = grabber.grab(wid)
+            if im is not None:
+                return im
+            if attempt == 0 and cached_wid == wid:
+                wid = _find_linux_game_window_id()
+                _LINUX_WID_CACHE = (time.monotonic(), wid)
+                if not wid:
+                    break
+            else:
+                break
     if wid and shutil.which("import"):
         for attempt in range(2):
             for fmt in ("bmp:-", "png:-"):
@@ -630,6 +844,209 @@ def _capture_linux_game_window():
     return None
 
 
+class WindowCaptureSession:
+    """
+    高频只读抓屏会话（用于 20+ FPS 实时跟拍，严守纯只读红线）：
+    - Linux：复用独立 X11 Display + XGetImage（~15-25ms/帧）；
+    - Windows：复用 GDI CompatibleDC / CompatibleBitmap / 像素缓冲，窗口尺寸变化时自动重建，
+      避免高频抓拍时每帧反复 CreateCompatibleDC/Bitmap 造成 GDI 与 GC 抖动；
+    - 异常或抓屏失败自动优雅回退到标准 capture_game_frame()。
+    """
+
+    def __init__(self, hwnd: Optional[int] = None) -> None:
+        self._fixed_hwnd = hwnd
+        self._x11_grabber: Optional[_LinuxX11Grabber] = None if IS_WINDOWS else _LinuxX11Grabber()
+        self._win_hwnd: Optional[int] = None
+        self._win_w: int = 0
+        self._win_h: int = 0
+        self._win_mem_dc = None
+        self._win_hbmp = None
+        self._win_old_obj = None
+        self._win_buf = None
+        self._win_bmi = None
+        self._closed = False
+
+    def __enter__(self) -> "WindowCaptureSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _release_win_gdi(self) -> None:
+        if not IS_WINDOWS:
+            return
+        try:
+            gdi32 = ctypes.windll.gdi32
+        except Exception:
+            return
+        if self._win_old_obj and self._win_mem_dc:
+            try:
+                gdi32.SelectObject(self._win_mem_dc, self._win_old_obj)
+            except Exception:
+                pass
+        if self._win_hbmp:
+            try:
+                gdi32.DeleteObject(self._win_hbmp)
+            except Exception:
+                pass
+        if self._win_mem_dc:
+            try:
+                gdi32.DeleteDC(self._win_mem_dc)
+            except Exception:
+                pass
+        self._win_old_obj = None
+        self._win_hbmp = None
+        self._win_mem_dc = None
+        self._win_buf = None
+        self._win_bmi = None
+        self._win_w = 0
+        self._win_h = 0
+        self._win_hwnd = None
+
+    def _capture_win_reused(self, hwnd: int):
+        if not IS_WINDOWS or Image is None or not hwnd:
+            return None
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        _configure_win32_capture_apis(user32=user32, gdi32=gdi32)
+
+        class _BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", ctypes.wintypes.DWORD),
+                ("biWidth", ctypes.wintypes.LONG),
+                ("biHeight", ctypes.wintypes.LONG),
+                ("biPlanes", ctypes.wintypes.WORD),
+                ("biBitCount", ctypes.wintypes.WORD),
+                ("biCompression", ctypes.wintypes.DWORD),
+                ("biSizeImage", ctypes.wintypes.DWORD),
+                ("biXPelsPerMeter", ctypes.wintypes.LONG),
+                ("biYPelsPerMeter", ctypes.wintypes.LONG),
+                ("biClrUsed", ctypes.wintypes.DWORD),
+                ("biClrImportant", ctypes.wintypes.DWORD),
+            ]
+
+        class _BITMAPINFO(ctypes.Structure):
+            _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", ctypes.wintypes.DWORD * 3)]
+
+        hwnd_dc = None
+        try:
+            wrect = ctypes.wintypes.RECT()
+            crect = ctypes.wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
+                return None
+            if not user32.GetClientRect(hwnd, ctypes.byref(crect)):
+                return None
+            win_w = wrect.right - wrect.left
+            win_h = wrect.bottom - wrect.top
+            cli_w = crect.right - crect.left
+            cli_h = crect.bottom - crect.top
+            if win_w < 320 or win_h < 200 or cli_w < 320 or cli_h < 180:
+                return None
+
+            pt = ctypes.wintypes.POINT(0, 0)
+            user32.ClientToScreen(hwnd, ctypes.byref(pt))
+            off_x = max(0, pt.x - wrect.left)
+            off_y = max(0, pt.y - wrect.top)
+
+            if self._win_hwnd != hwnd or self._win_w != win_w or self._win_h != win_h or not self._win_mem_dc:
+                self._release_win_gdi()
+                hwnd_dc = user32.GetWindowDC(hwnd)
+                if not hwnd_dc:
+                    return None
+                mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+                if not mem_dc:
+                    return None
+                hbmp = gdi32.CreateCompatibleBitmap(hwnd_dc, win_w, win_h)
+                if not hbmp:
+                    gdi32.DeleteDC(mem_dc)
+                    return None
+                old_obj = gdi32.SelectObject(mem_dc, hbmp)
+                bmi = _BITMAPINFO()
+                bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+                bmi.bmiHeader.biWidth = win_w
+                bmi.bmiHeader.biHeight = -win_h
+                bmi.bmiHeader.biPlanes = 1
+                bmi.bmiHeader.biBitCount = 32
+                bmi.bmiHeader.biCompression = 0
+                self._win_hwnd = hwnd
+                self._win_w = win_w
+                self._win_h = win_h
+                self._win_mem_dc = mem_dc
+                self._win_hbmp = hbmp
+                self._win_old_obj = old_obj
+                self._win_bmi = bmi
+                self._win_buf = ctypes.create_string_buffer(win_w * win_h * 4)
+
+            ok = user32.PrintWindow(hwnd, self._win_mem_dc, 2)
+            if not ok:
+                ok = user32.PrintWindow(hwnd, self._win_mem_dc, 0)
+            if not ok:
+                self._release_win_gdi()
+                return None
+
+            lines = gdi32.GetDIBits(
+                self._win_mem_dc,
+                self._win_hbmp,
+                0,
+                win_h,
+                self._win_buf,
+                ctypes.byref(self._win_bmi),
+                0,
+            )
+            if lines <= 0:
+                self._release_win_gdi()
+                return None
+            # frombuffer 复制一份独立图像，确保复用的底层 buf 下帧写入不会污染已入队帧
+            full_img = Image.frombuffer("RGBA", (win_w, win_h), self._win_buf, "raw", "BGRA", 0, 1).convert("RGB")
+            if off_x + cli_w <= win_w and off_y + cli_h <= win_h:
+                cli_img = full_img.crop((off_x, off_y, off_x + cli_w, off_y + cli_h))
+            else:
+                cli_img = full_img
+            if _is_mostly_black(cli_img):
+                return None
+            return cli_img
+        except Exception:
+            self._release_win_gdi()
+            return None
+        finally:
+            if hwnd_dc:
+                try:
+                    user32.ReleaseDC(hwnd, hwnd_dc)
+                except Exception:
+                    pass
+
+    def capture(self):
+        if self._closed or Image is None:
+            return None
+        if IS_WINDOWS:
+            target = self._fixed_hwnd or _find_windows_game_hwnd()
+            if not target:
+                return None
+            raw = self._capture_win_reused(target)
+            if raw is None:
+                raw = _capture_windows_hwnd_imagegrab(target)
+            if raw is None and self._fixed_hwnd is None:
+                invalidate_windows_hwnd_cache()
+                fresh = _find_windows_game_hwnd(use_cache=False)
+                if fresh and fresh != target:
+                    raw = self._capture_win_reused(fresh)
+                    if raw is None:
+                        raw = _capture_windows_hwnd_imagegrab(fresh)
+            return normalize_game_frame(raw) if raw is not None else None
+
+        raw = _capture_linux_game_window(x11_grabber=self._x11_grabber)
+        return normalize_game_frame(raw) if raw is not None else None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._release_win_gdi()
+        if self._x11_grabber is not None:
+            self._x11_grabber.close()
+            self._x11_grabber = None
+
+
 def capture_game_frame(hwnd: Optional[int] = None):
     """
     捕获当前《篮球少女》游戏窗口的一帧标准 16:9 RGB 画面（PIL.Image）。
@@ -660,6 +1077,9 @@ def capture_game_frame(hwnd: Optional[int] = None):
     if raw is None:
         return None
     return normalize_game_frame(raw)
+
+
+capture_game_frame._is_default_capture_fn = True  # type: ignore[attr-defined]
 
 
 def query_game_window_display_and_xid() -> tuple[str, str]:

@@ -366,7 +366,9 @@ def calc_gashapon_dynamic_ev(
         base_ev_u = sum(ev_dims_u) / 6.0
         open_dim_u = sum(1 for k in range(101, 107) if props.get(k, 200) < prop_max.get(k, 1600))
         mate_unit_u = round(10.0 * (open_dim_u / 6.0) + 1.0, 1)
-        return round(base_ev_u + mates * mate_unit_u, 1), f"{unk_upg_pfx}{tier_ico_u}未收录#{orig_cid}", 0
+        vis_unk_short = str((eff_vis_ovr or {}).get("short") or "").strip() if isinstance(eff_vis_ovr, dict) else ""
+        unk_label_u = vis_unk_short or f"{unk_upg_pfx}{tier_ico_u}未收录#{orig_cid}"
+        return round(base_ev_u + mates * mate_unit_u, 1), unk_label_u, 0
 
     if is_blz and blz_base_id is not None:
         cid = blz_base_id
@@ -1533,6 +1535,22 @@ def calc_gashapon_dynamic_ev(
             extra_ps_burned = eff_cost_turns * 23.0 * (float(train_cost_pct) / 100.0)
             ps_unit_cost = 0.60 if rem_turns <= 2 else (0.95 if week_no >= 5 else 1.15)
             penalty_ev += round(extra_ps_burned * ps_unit_cost, 1)
+        # 3) 步行街金/彩扭蛋概率提升伴随永久涨价（如 30311「高端购物」金/彩概率+5%、扭蛋价+15）：
+        #    按剩余周末预估购蛋颗数对冲品质提升收益与永久涨价税（后期周几乎无后续购蛋，回归 0 主角收益）
+        prob_up_pct = int(g_meta.get("gasha_high_tier_prob_pct", 0) or 0) if g_meta else 0
+        price_add_v = int(g_meta.get("gasha_price_add", 0) or 0) if g_meta else 0
+        if prob_up_pct > 0 or price_add_v > 0:
+            rem_gasha_weeks = max(0, 6 - week_no)
+            est_future_eggs = rem_gasha_weeks * (3.5 if arch_key_gd == "gacha" else 0.6)
+            if est_future_eggs > 0:
+                prob_mult = 1.50 if upg_tier >= 2 else (1.25 if upg_tier == 1 else 1.0)
+                prob_ev = est_future_eggs * (float(prob_up_pct) / 5.0) * 9.0 * prob_mult
+                price_tax_ev = est_future_eggs * float(price_add_v) * (0.55 if arch_key_gd == "gacha" else 0.40)
+                net_shop_shift = max(-60.0, min(60.0, prob_ev - price_tax_ev))
+                if net_shop_shift >= 0:
+                    stat_ev += round(net_shop_shift, 1)
+                else:
+                    penalty_ev += round(-net_shop_shift, 1)
         if g_meta and g_meta.get("lock_train_stat") and no_lock_train_super:
             # 和歌占星超增强意识/防守暴涨 (#104/#105)：训练仍可获得该属性，彻底免除锁训惩罚！
             short_tag = short_tag.replace("(锁训)", "(免锁训+推荐32)")

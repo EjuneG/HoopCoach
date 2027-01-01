@@ -238,6 +238,26 @@ html, body, * {
   font-weight: 800;
 }
 
+.nav-beta-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.nav-btn.active .nav-beta-tag {
+  color: var(--nav-active-text);
+  background: color-mix(in srgb, var(--nav-active-text) 18%, transparent);
+  border-color: color-mix(in srgb, var(--nav-active-text) 32%, transparent);
+}
+
 .live-indicator {
   width: 7px;
   height: 7px;

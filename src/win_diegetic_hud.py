@@ -38,6 +38,7 @@ from hud_badges import (
     HUD_SHADOW_RGBA,
     HUD_SKY_BLUE_RGB,
     HUD_TEXT_INK,
+    STORE_ITEM_RARITY_PALETTES,
     compute_badge_position,
     compute_game_content_box,
     layout_badge_row_positions,
@@ -376,6 +377,7 @@ def _draw_right_speed_lines(
     slant: float,
     accent_rgb_f: tuple[float, float, float],
     ss: int,
+    alphas: tuple[int, int, int] = (28, 20, 14),
 ):
     """在贴纸右端绘制极淡斜向漫画速度线（不干扰正文可读性，增强校园篮球番动感）。"""
     ar, ag, ab = _rgb_f_to_255(accent_rgb_f)
@@ -385,9 +387,9 @@ def _draw_right_speed_lines(
     right_edge = x0 + card_w
     # 3 条由右向左渐隐的斜向速度带
     stripes = (
-        (5.5 * ss, 3.8 * ss, 28),
-        (13.0 * ss, 2.4 * ss, 20),
-        (19.5 * ss, 1.5 * ss, 14),
+        (5.5 * ss, 3.8 * ss, int(alphas[0])),
+        (13.0 * ss, 2.4 * ss, int(alphas[1])),
+        (19.5 * ss, 1.5 * ss, int(alphas[2])),
     )
     for offset_r, thick, alpha in stripes:
         top_x = right_edge - offset_r + slope * 0.35
@@ -553,19 +555,23 @@ def render_badge_rgba(
     with_tail = bool(spec.get("tail", False))
     font_scale = float(spec.get("font_scale", 1.0) or 1.0)
     dpi = max(0.75, min(3.0, float(dpi_scale or 1.0)))
+    item_rarity = str(spec.get("item_rarity") or "").strip().lower()
+    if item_rarity not in STORE_ITEM_RARITY_PALETTES:
+        item_rarity = ""
 
     lm, rm = resolve_badge_markups(
         left_markup=str(spec.get("left", "") or ""),
         right_markup=str(spec.get("right", "") or ""),
         markup=str(spec.get("markup", "") or ""),
         style_key=style_key,
+        item_rarity=item_rarity,
     )
 
     base_pt = 14.2 if style_key == "best" else 13.0
     scale = max(0.82, min(1.32, (max(360, int(gh or 1080)) / 1080.0) * font_scale)) * dpi
     f_pt = round(base_pt * scale, 1)
 
-    cache_key = ("badge", lm, rm, style_key, with_tail, f_pt)
+    cache_key = ("badge", lm, rm, style_key, with_tail, f_pt, item_rarity)
     cached = _BADGE_IMG_CACHE.get(cache_key)
     if cached is not None:
         _BADGE_IMG_CACHE.move_to_end(cache_key)
@@ -573,6 +579,7 @@ def render_badge_rgba(
 
     pal = ACCENT_PALETTES[style_key]
     g_top, g_bot, border_rgba_f, l_fg, r_fg = pal
+    r_pal = STORE_ITEM_RARITY_PALETTES.get(item_rarity) if item_rarity else None
     is_black = style_key == "best"
 
     ss = 2  # 2× 超采样抗锯齿倍率
@@ -647,7 +654,7 @@ def render_badge_rgba(
     shadow_layer.paste(shadow_fill, (0, 0), shadow_mask)
     canvas = Image.alpha_composite(canvas, shadow_layer)
 
-    # 2. 画纸奶白底板 (#F8FCFF)
+    # 2. 画纸奶白底板（保持统一奶白底，不与左侧行动色块撞色）
     body_mask = _draw_card_shape_mask(x0, y0)
     pr, pg, pb = _rgb_f_to_255(HUD_PAPER_RGB)
     body_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
@@ -698,10 +705,34 @@ def render_badge_rgba(
         trim_layer.paste(trim_fill, (0, 0), clipped_trim)
         canvas = Image.alpha_composite(canvas, trim_layer)
 
-    # 3c. 右端极淡斜向漫画速度线（仅作用于右侧奶白区）
+    # 3c. 商店道具品质底边细色条 + 右端斜向漫画速度线（仅作用于右侧区）
     if has_right:
         right_zone_mask = ImageChops.subtract(body_mask, slant_mask)
-        canvas = _draw_right_speed_lines(canvas, right_zone_mask, x0, y0, card_w, card_h, slant, g_top, ss)
+        if r_pal is not None:
+            bar_h = int(round(3.0 * ss))
+            ar, ag, ab = _rgb_f_to_255(r_pal["accent_rgb"])
+            bar_mask = Image.new("L", (win_w2, win_h2), 0)
+            ImageDraw.Draw(bar_mask).rectangle(
+                [0, max(0, int(y0 + card_h - bar_h)), win_w2, int(y0 + card_h + 2 * ss)],
+                fill=255,
+            )
+            clipped_bar = ImageChops.darker(right_zone_mask, bar_mask)
+            bar_layer = Image.new("RGBA", (win_w2, win_h2), (0, 0, 0, 0))
+            bar_fill = Image.new("RGBA", (win_w2, win_h2), (ar, ag, ab, 240))
+            bar_layer.paste(bar_fill, (0, 0), clipped_bar)
+            canvas = Image.alpha_composite(canvas, bar_layer)
+        canvas = _draw_right_speed_lines(
+            canvas,
+            right_zone_mask,
+            x0,
+            y0,
+            card_w,
+            card_h,
+            slant,
+            r_pal["accent_rgb"] if r_pal else g_top,
+            ss,
+            alphas=(34, 22, 14) if r_pal else (28, 20, 14),
+        )
 
     # 4. 1.5px 深墨蓝细描边 (#142342)（统一连续轮廓，尖角无缝闭合、零锯齿）
     border_rgba = _rgba_f_to_255(border_rgba_f)
@@ -1095,8 +1126,15 @@ def render_pregame_card_rgba(
                 it.get("icon_path"),
                 bool(it.get("active", True)),
                 bool(it.get("is_borrow", False)),
+                str(it.get("borrow_source") or ""),
+                str(it.get("borrow_lender") or ""),
             )
             for it in equip_items
+        ),
+        tuple(
+            (a.get("id"), a.get("name"), a.get("borrow_source") or "")
+            for a in (card.get("borrow_alts") or [])[:2]
+            if isinstance(a, dict)
         ),
         wish_short,
         is_generic_equip,
@@ -1271,31 +1309,57 @@ def render_pregame_card_rgba(
     for it in equip_items:
         nm = _strip_unsupported_emoji(str(it.get("name") or "")[:4])
         pref = _strip_unsupported_emoji(str(it.get("pref") or "")[:1])
+        eq_id = int(it.get("id") or 0)
         is_b = bool(it.get("is_borrow", False))
+        is_assist_borrow = bool(is_b and (eq_id in (11010, 11004) or pref == "协"))
+        b_src_raw = str(it.get("borrow_source") or "").strip()
+        if is_b and b_src_raw not in ("history", "theory"):
+            has_lender = bool(str(it.get("borrow_lender") or "").strip() or (it.get("borrow_friends") or []))
+            b_src_raw = "history" if has_lender else "theory"
+        is_open_borrow = bool(is_b and b_src_raw == "theory" and not is_assist_borrow)
         is_act = bool(it.get("active", True))
-        icon_im = _load_equip_icon_rgba(str(it.get("icon_path") or ""), eq_icon_px, max(4, int(round(4 * scale * ss))))
+        icon_im = (
+            None
+            if is_open_borrow
+            else _load_equip_icon_rgba(str(it.get("icon_path") or ""), eq_icon_px, max(4, int(round(4 * scale * ss))))
+        )
 
-        fg_nm = "#047857" if is_b else (HUD_TEXT_INK if is_act else "#64748B")
-        nw_e, nh_e, ntop_e = _measure_runs(pdraw, [(nm, fg_nm, 1.0, is_b or is_act)], eq_px, black=False)
-        tag_s = "借" if is_b else (pref if (is_act and pref) else (f"{pref}·无技" if pref else "无技"))
-        tw_e, th_e, ttop_e = (
-            _measure_runs(pdraw, [(tag_s, "#FFFFFF", 1.0, True)], stat_px, black=True)
-            if tag_s
-            else (0, 0, 0)
-        )
-        tbox_w = max(stat_box_w, tw_e + int(round(7 * scale * ss))) if tag_s else 0
-        chip_w = (
-            eq_pad_l
-            + (eq_icon_px + eq_inner_gap if icon_im is not None else 0)
-            + (tbox_w + int(round(4 * scale * ss)) if (is_b and tag_s) else 0)
-            + nw_e
-            + (int(round(5 * scale * ss)) + tbox_w if (not is_b and tag_s) else 0)
-            + eq_pad_r
-        )
+        if is_open_borrow:
+            display_nm = "+ 好友/协会自选"
+            fg_nm = "#475569"
+            nw_e, nh_e, ntop_e = _measure_runs(pdraw, [(display_nm, fg_nm, 1.0, False)], eq_px, black=False)
+            tag_s = ""
+            tw_e, th_e, ttop_e, tbox_w = 0, 0, 0, 0
+            open_pad = int(round(3 * scale * ss))
+            chip_w = eq_pad_l + open_pad + nw_e + open_pad + eq_pad_r
+        else:
+            display_nm = nm
+            fg_nm = "#047857" if is_b else (HUD_TEXT_INK if is_act else "#64748B")
+            nw_e, nh_e, ntop_e = _measure_runs(pdraw, [(display_nm, fg_nm, 1.0, is_b or is_act)], eq_px, black=False)
+            tag_s = (
+                ("借用" if is_assist_borrow else "借过")
+                if is_b
+                else (pref if (is_act and pref) else (f"{pref}·无技" if pref else "无技"))
+            )
+            tw_e, th_e, ttop_e = (
+                _measure_runs(pdraw, [(tag_s, "#FFFFFF", 1.0, True)], stat_px, black=True)
+                if tag_s
+                else (0, 0, 0)
+            )
+            tbox_w = max(stat_box_w, tw_e + int(round(7 * scale * ss))) if tag_s else 0
+            chip_w = (
+                eq_pad_l
+                + (eq_icon_px + eq_inner_gap if icon_im is not None else 0)
+                + (tbox_w + int(round(4 * scale * ss)) if (is_b and tag_s) else 0)
+                + nw_e
+                + (int(round(5 * scale * ss)) + tbox_w if (not is_b and tag_s) else 0)
+                + eq_pad_r
+            )
         measured_eqs.append({
-            "name": nm,
+            "name": display_nm,
             "pref": pref,
             "is_borrow": is_b,
+            "is_open_borrow": is_open_borrow,
             "active": is_act,
             "icon": icon_im,
             "fg": fg_nm,
@@ -1312,6 +1376,25 @@ def render_pregame_card_rgba(
         total_eq_w += chip_w
     if measured_eqs:
         total_eq_w += eq_gap * (len(measured_eqs) - 1) + pad_x * 2
+
+    # 极轻 1 行历史曾借备选（仅展示真实借过记录，不放理论推荐以免误导）
+    raw_borrow_alts = [
+        a for a in (card.get("borrow_alts") or [])
+        if isinstance(a, dict)
+        and _strip_unsupported_emoji(str(a.get("name") or "").strip())
+        and str(a.get("borrow_source") or "") == "history"
+    ][:2]
+    borrow_alts_runs: list[tuple[str, str, float, bool]] = []
+    borrow_alts_w, borrow_alts_h, borrow_alts_top = 0, 0, 0
+    if raw_borrow_alts:
+        borrow_alts_runs.append(("备借（借过）：", "#64748B", 1.0, False))
+        for idx_a, a in enumerate(raw_borrow_alts):
+            if idx_a > 0:
+                borrow_alts_runs.append(("  ›  ", "#94A3B8", 0.95, False))
+            anm = _strip_unsupported_emoji(str(a.get("name") or "").strip()[:6])
+            borrow_alts_runs.append((anm, "#047857", 1.0, True))
+        borrow_alts_w, borrow_alts_h, borrow_alts_top = _measure_runs(pdraw, borrow_alts_runs, foot_px, black=False)
+        total_eq_w = max(total_eq_w, pad_x * 2 + borrow_alts_w)
 
     # 4. 测量底栏（通用推荐 / 星愿 + 可选预警行；已移除过时的配装阵型展示）
     foot_runs: list[tuple[str, str, float, bool]] = []
@@ -1388,6 +1471,12 @@ def render_pregame_card_rgba(
             cur_y += section_gap
         eq_y = cur_y
         cur_y += eq_h
+
+    borrow_alts_y = 0
+    if borrow_alts_runs:
+        cur_y += int(round(5 * scale * ss))
+        borrow_alts_y = cur_y
+        cur_y += int(round(17 * scale * ss))
 
     cur_y += body_pad_bot
     has_footer = bool(foot_runs or measured_alerts)
@@ -1630,7 +1719,32 @@ def render_pregame_card_rgba(
 
         for me in measured_eqs:
             cw = me["chip_w"]
-            if me["is_borrow"]:
+            is_ob = bool(me.get("is_open_borrow", False))
+            if is_ob:
+                c_fill = (248, 250, 252, 255)
+                c_outline = (148, 163, 184, 255)
+                ImageDraw.Draw(canvas).rounded_rectangle(
+                    [ex, ey, ex + cw, ey + eq_h],
+                    radius=eq_rad,
+                    fill=c_fill,
+                    outline=c_outline,
+                    width=max(1, int(round(1.0 * ss))),
+                )
+                tdraw = ImageDraw.Draw(canvas)
+                _draw_runs(
+                    tdraw,
+                    ex + (cw - me["nw"]) * 0.5,
+                    ey,
+                    eq_h,
+                    [(me["name"], me["fg"], 1.0, False)],
+                    eq_px,
+                    False,
+                    me["nh"],
+                    me["ntop"],
+                )
+                ex += cw + step_gap
+                continue
+            elif me["is_borrow"]:
                 c_fill = (236, 253, 245, 255)
                 c_outline = (110, 231, 183, 255)
             elif me["active"]:
@@ -1714,6 +1828,20 @@ def render_pregame_card_rgba(
                 )
 
             ex += cw + step_gap
+
+    if borrow_alts_runs:
+        tdraw = ImageDraw.Draw(canvas)
+        _draw_runs(
+            tdraw,
+            x0 + pad_x,
+            y0 + borrow_alts_y,
+            int(round(17 * scale * ss)),
+            borrow_alts_runs,
+            foot_px,
+            False,
+            borrow_alts_h,
+            borrow_alts_top,
+        )
 
     # ── 8. 底栏（阵型 ｜ 星愿 + 可选短提醒） ──
     if has_footer:
@@ -2130,6 +2258,7 @@ class Win32LayeredBadgeWindow:
             bool(spec.get("tail")),
             spec.get("font_scale"),
             spec.get("char_id"),
+            spec.get("item_rarity"),
             tx,
             ty,
             pw,

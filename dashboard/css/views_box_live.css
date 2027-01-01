@@ -870,6 +870,28 @@
   border-color: color-mix(in srgb, var(--gold) 38%, var(--border));
 }
 
+.equip-row-card.borrow.is-open-borrow {
+  background: color-mix(in srgb, var(--surface-2) 52%, var(--surface));
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--border) 95%, transparent);
+}
+
+.equip-open-borrow-ico {
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  border: 1.5px dashed color-mix(in srgb, var(--border) 95%, transparent);
+  background: color-mix(in srgb, var(--surface) 80%, transparent);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1;
+}
+
 #planner-equips-body .equip-row-card.is-lamp-core,
 #box-sub-body .equip-row-card.is-lamp-core {
   background: color-mix(in srgb, var(--ice-surface) 48%, var(--surface));
@@ -919,6 +941,61 @@
   color: var(--gold-text);
   border-color: color-mix(in srgb, var(--gold) 38%, transparent);
   font-weight: 700;
+}
+
+.badge-equip-borrow-open {
+  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
+  color: var(--text-muted);
+  border: 1px dashed color-mix(in srgb, var(--border) 95%, transparent);
+  font-weight: 600;
+}
+
+.equip-borrow-alts-bar {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.equip-borrow-alts-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.equip-borrow-alts-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.equip-borrow-alt-chip {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px dashed color-mix(in srgb, var(--border) 90%, transparent);
+  background: var(--surface);
+}
+
+.equip-borrow-alt-chip.is-history {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--gold) 42%, var(--border));
+  color: var(--text);
+}
+
+.equip-borrow-alt-chip em {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--gold-text);
+  margin-left: 2px;
 }
 
 .equip-skill-ok {
@@ -1971,6 +2048,74 @@
 
 .live-shop-row.is-soldout {
   opacity: 0.5;
+}
+
+.live-shop-row.rarity-blue {
+  border-left: 3px solid #0ea5e9;
+  background: color-mix(in srgb, #e0f2fe 58%, var(--surface-2));
+}
+
+.live-shop-row.rarity-blue .live-shop-name {
+  color: #0369a1;
+}
+
+.live-shop-row.rarity-purple {
+  border-left: 3px solid #9333ea;
+  background: color-mix(in srgb, #f3e8ff 58%, var(--surface-2));
+}
+
+.live-shop-row.rarity-purple .live-shop-name {
+  color: #6b21a8;
+}
+
+.live-shop-row.rarity-gold {
+  border-left: 3px solid #d97706;
+  background: color-mix(in srgb, #fef3c7 62%, var(--surface-2));
+}
+
+.live-shop-row.rarity-gold .live-shop-name {
+  color: #92400e;
+}
+
+.live-shop-row.rarity-rainbow {
+  border-left: 3px solid #db2777;
+  background: color-mix(in srgb, #fce7f3 58%, var(--surface-2));
+}
+
+.live-shop-row.rarity-rainbow .live-shop-name {
+  color: #9d174d;
+}
+
+[data-theme="dark"] .live-shop-row.rarity-blue {
+  background: color-mix(in srgb, #0ea5e9 14%, var(--surface-2));
+}
+
+[data-theme="dark"] .live-shop-row.rarity-blue .live-shop-name {
+  color: #7dd3fc;
+}
+
+[data-theme="dark"] .live-shop-row.rarity-purple {
+  background: color-mix(in srgb, #a855f7 15%, var(--surface-2));
+}
+
+[data-theme="dark"] .live-shop-row.rarity-purple .live-shop-name {
+  color: #d8b4fe;
+}
+
+[data-theme="dark"] .live-shop-row.rarity-gold {
+  background: color-mix(in srgb, #f59e0b 15%, var(--surface-2));
+}
+
+[data-theme="dark"] .live-shop-row.rarity-gold .live-shop-name {
+  color: #fcd34d;
+}
+
+[data-theme="dark"] .live-shop-row.rarity-rainbow {
+  background: color-mix(in srgb, #ec4899 15%, var(--surface-2));
+}
+
+[data-theme="dark"] .live-shop-row.rarity-rainbow .live-shop-name {
+  color: #f9a8d4;
 }
 
 .live-shop-name {

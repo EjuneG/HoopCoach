@@ -9,9 +9,11 @@ import math
 from typing import Optional
 
 from coach_catalogs import (
+    BLIZZARD_BUILDING_CAP_DIMS,
     BLIZZARD_BUILDING_LV3_PASSIVES,
     BLIZZARD_BUILDING_UPGRADE_REWARDS,
     BLIZZARD_BUILTIN_CROSS_BUILDING_LINKS,
+    BLIZZARD_CAMP_GACHA_PPA_DELTA_BY_LV,
     BLIZZARD_COURT_TRAIN_BONUS_BY_LV,
     BLIZZARD_CROSS_BUILDING_LINKS,
     BLIZZARD_LAMP_3STAR_GIFTS,
@@ -20,6 +22,7 @@ from coach_catalogs import (
     BLIZZARD_STORE_FREE_GIFT_ID,
     BLIZZARD_STORE_FREE_GIFT_THRESHOLD,
     BLIZZARD_STORE_ITEM_CATALOG,
+    get_blizzard_camp_eff_ppa_delta,
     get_blizzard_diner_eff_ppa_delta,
     get_blizzard_mode,
     get_blizzard_target_threshold,
@@ -30,6 +33,7 @@ from edu_state_machine import get_ps_max, infer_exp_round, is_blizzard_chapter
 from .primitives import (
     blizzard_material_reach_prob,
     blizzard_next_building_cost,
+    blizzard_upgrade_heat_deg,
     blizzard_weekday_rounds_for_state,
     calc_raw_cap_headroom,
     calc_stat_gain_ev,
@@ -61,12 +65,14 @@ from .shop_core import (
 
 
 def _get_locked_blizzard_free_mats(cid: int, exp_r: int, cur_temp: int) -> tuple[int, int]:
-    """返回即将到来且中间无赛后降温的暴风雪在当前温度下已 100% 锁定的保底全建材赠送量：
+    """返回即将到来的暴风雪在当前温度下已 100% 锁定的保底全建材赠送量：
     (before_shop_mat, after_shop_mat)。
     - R21（24/24 日志实锤严格先于 W3 周日商店 R21）：exp_r in 16..19 且 cur_temp >= -20 时，
       计入 before_shop_mat（成功 +10；已锁大成功则为 ch6 +15 / ch7 +25）；
     - R8（W1 末，晚于 W1 商店）与 R36（W5 末，晚于 W5 商店）：cur_temp >= -20 时仅计入 after_shop_mat；
-    - 未锁 -20°C、中间跨赛降温或已过 R36 时恒返 (0, 0)。
+    - W4（exp_r in 22..26，跨 R29 赛后降温 -15°C / -10°C）：当 cur_temp + drop >= -20 时，
+      锁定 R36 保底材，严格只计入 after_shop_mat（绝不放入 before_shop_mat）；
+    - 未锁 -20°C、中间跨赛降温后不达 -20°C 或已过 R36 时恒返 (0, 0)。
     """
     if cur_temp < -20:
         return 0, 0
@@ -88,6 +94,17 @@ def _get_locked_blizzard_free_mats(cid: int, exp_r: int, cur_temp: int) -> tuple
         succ_m = int(cfg.get("success_materials_each", 10) or 10)
         great_m = int(cfg.get("great_materials_each", 15) or succ_m)
         return 0, (great_m if cur_temp >= g_t else succ_m)
+    if 22 <= exp_r <= 26:
+        mode = get_blizzard_mode(cid) or BLIZZARD_MODES[7]
+        drop = int(mode.get("post_match_temp_drop", -15 if cid == 6 else -10))
+        eff_temp = cur_temp + drop
+        if eff_temp < -20:
+            return 0, 0
+        cfg = get_blizzard_target_threshold(cid, 36)
+        g_t = int(cfg.get("great_min_temp", 5))
+        succ_m = int(cfg.get("success_materials_each", 10) or 10)
+        great_m = int(cfg.get("great_materials_each", 15) or succ_m)
+        return 0, (great_m if eff_temp >= g_t else succ_m)
     return 0, 0
 
 
@@ -244,9 +261,6 @@ def calc_blizzard_temperature_ev(
                         if mki in (21, 22, 23) and mvi > 0:
                             mat_g_t[mki] = mat_g_t.get(mki, 0) + mvi
                 if mat_g_t:
-                    def _up_deg(lv_i: int) -> int:
-                        return 5 if lv_i in (3, 6, 9) else (3 if lv_i in (8, 10) else 4)
-
                     carry_adj = 0
                     for mki, mvi in mat_g_t.items():
                         clv = max(0, int(b_lvs_t.get(mki, 0) or 0))
@@ -254,8 +268,8 @@ def calc_blizzard_temperature_ev(
                         _, _, ups_now = _advance_building_stock(cid, clv, cst, mvi, mat_key=mki, state=state)
                         _, _, ups_storm = _advance_building_stock(cid, clv, cst, storm_m, mat_key=mki, state=state)
                         _, _, ups_both = _advance_building_stock(cid, clv, cst, mvi + storm_m, mat_key=mki, state=state)
-                        deg_now = sum(_up_deg(u) for u in ups_now)
-                        deg_net = sum(_up_deg(u) for u in ups_both) - sum(_up_deg(u) for u in ups_storm)
+                        deg_now = sum(blizzard_upgrade_heat_deg(u) for u in ups_now)
+                        deg_net = sum(blizzard_upgrade_heat_deg(u) for u in ups_both) - sum(blizzard_upgrade_heat_deg(u) for u in ups_storm)
                         carry_adj += deg_net - deg_now
                     eff_carry_dt = max(0, delta_t + carry_adj)
         if eff_carry_dt > 0:
@@ -316,6 +330,19 @@ def calc_blizzard_temperature_ev(
                     if mk_i in (21, 22, 23) and mv_i > 0:
                         mat_gains_r[mk_i] = mat_gains_r.get(mk_i, 0) + mv_i
 
+            # 预先推进本回合点击后的真实建筑等级与余料（含升级与溢出结转），供 A 段 (-20°C 救场线) 与 B 段 (大成功线) 共用，
+            # 根治将本回合已升掉的廉价建筑级数在未来模拟中重复升一遍的双计假阳性
+            b_lvs_carry = state.get("building_levels_by_mat") or {}
+            b_mats_carry = state.get("building_materials") or {}
+            post_lvs_g = {k: max(0, int(b_lvs_carry.get(k, 0) or 0)) for k in (21, 22, 23)}
+            post_mats_g = {k: max(0, int(b_mats_carry.get(k, 0) or 0)) for k in (21, 22, 23)}
+            for mk_c, gm_c in mat_gains_r.items():
+                nlv_c, nst_c, _ = _advance_building_stock(
+                    cid, post_lvs_g[mk_c], post_mats_g[mk_c], gm_c, mat_key=mk_c, state=state
+                )
+                post_lvs_g[mk_c] = nlv_c
+                post_mats_g[mk_c] = nst_c
+
             # A. -20°C 成功线（直接升温 + delta_t==0 低费蓄水）
             if eff_cur < -20:
                 gap_succ = max(1, -20 - eff_cur)
@@ -360,8 +387,14 @@ def calc_blizzard_temperature_ev(
                             if not hud_tags:
                                 hud_tags.append("锁-20°C")
                         else:
-                            # 留 8°C（2 级小灯/事件）救场窗，绝不因常规贪心略差而过早摆烂归零
-                            rescue_reachable = (eff_new + max_future_heat + 8.0) >= -20.0
+                            # 留 8°C（2 级小灯/事件）救场窗，并改用升级后建筑状态防与 delta_t 双计
+                            max_future_heat_after = estimate_blizzard_max_future_heat(
+                                state,
+                                future_wd_rounds,
+                                override_levels=post_lvs_g,
+                                override_mats=post_mats_g,
+                            )
+                            rescue_reachable = (eff_new + max_future_heat_after + 8.0) >= -20.0
                             reach_scale = 1.0 if rescue_reachable else 0.55
                             frac_succ = min(1.0, float(deg_succ) / float(gap_succ))
                             urgent_bonus = (
@@ -378,16 +411,12 @@ def calc_blizzard_temperature_ev(
                 if mat_gains_r and eff_new < -20:
                     b_lvs_r = state.get("building_levels_by_mat") or {}
                     b_mats_r = state.get("building_materials") or {}
-                    if rem_heat_turns >= 2:
-                        urg_u = min(24.0, abs(slack_if_skip) * 2.5) if must_now_succ else 0.0
-                        one_up_ev = eff_succ_line_ev * min(1.0, 4.0 / float(gap_succ)) * w_push + urg_u
-                    else:
-                        # 最后 1 训全图 delta_t==0 时，为暴风雪后快速破极寒保留低费蓄水价值
-                        one_up_ev = 85.0 if cid == 6 else 45.0
+                    urg_u = min(24.0, abs(slack_if_skip) * 2.5) if (rem_heat_turns >= 2 and must_now_succ) else 0.0
                     best_r_contrib = 0.0
                     best_r_mk: Optional[int] = None
                     best_r_after = 0
                     raw_res_sum = 0.0
+                    max_one_up_ev = 0.0
                     for mk_i, gain_m in mat_gains_r.items():
                         cur_lv_r = max(0, int(b_lvs_r.get(mk_i, 0) or 0))
                         cur_st_r = max(0, int(b_mats_r.get(mk_i, 0) or 0))
@@ -397,10 +426,18 @@ def calc_blizzard_temperature_ev(
                         # 本回合已触发升级的建筑已计入 delta_t，严禁在蓄水侧重复计价
                         if cur_st_r + gain_m >= int(c_need_r):
                             continue
+                        up_deg_r = float(blizzard_upgrade_heat_deg(cur_lv_r + 1))
+                        if rem_heat_turns >= 2:
+                            one_up_ev = eff_succ_line_ev * min(1.0, up_deg_r / float(gap_succ)) * w_push + urg_u
+                        else:
+                            # 最后 1 训全图 delta_t==0 时，为暴风雪后快速破极寒保留低费蓄水价值
+                            one_up_ev = (85.0 if cid == 6 else 45.0) * (up_deg_r / 4.0)
+                        if one_up_ev > max_one_up_ev:
+                            max_one_up_ev = one_up_ev
                         rem_gap_r = max(1, int(c_need_r) - cur_st_r)
                         prog_frac = min(1.0, float(gain_m) / float(rem_gap_r))
                         rem_after_r = max(0, rem_gap_r - gain_m)
-                        # 单位建材拉温效率（1 级固定 +4°C，25 材低费档满权 1.0，38/48/58/70 材高费档按 25/c_need 自然衰减）
+                        # 单位建材拉温效率（25 材低费档满权 1.0，38/48/58/70 材高费档按 25/c_need 自然衰减；严格保留不动防与 up_deg_r 平方双计）
                         cost_eff = 1.0 if int(c_need_r) <= 25 else max(0.32, 25.0 / float(c_need_r))
                         if rem_heat_turns == 2:
                             # 只剩最后 1 训可点爆：下回合点不爆的高费无底洞大幅折杀（阈值随强化产材加成平滑联动）
@@ -424,7 +461,7 @@ def calc_blizzard_temperature_ev(
                             best_r_contrib = contrib_i
                             best_r_mk = mk_i
                             best_r_after = rem_after_r
-                    reserve_heat_ev = min(one_up_ev * 1.15, raw_res_sum)
+                    reserve_heat_ev = min(max_one_up_ev * 1.15, raw_res_sum) if max_one_up_ev > 0.0 else 0.0
                     if reserve_heat_ev > 0.0:
                         sprint_ev += reserve_heat_ev
                         if delta_t == 0 and reserve_heat_ev >= 14.0 and best_r_mk in BLIZZARD_MATERIAL_TO_BUILDING:
@@ -436,18 +473,6 @@ def calc_blizzard_temperature_ev(
             # B. 大成功线（直接升温 delta_t > 0 + 建材蓄水 delta_t == 0 双轨）：按剧本分轨读取（大师 ch6 R8/R21/R36 统一 5°C；普通 ch7 R21 0°C）
             bliz_round_cfg = get_blizzard_target_threshold(cid, next_bliz)
             great_min_temp = int(bliz_round_cfg.get("great_min_temp", 5 if (cid == 6 or next_bliz in (8, 36)) else 0))
-            # 按本回合点击后的真实建筑等级与余料（含升级推进与溢出结转）模拟未来升温上限，
-            # 根治将本回合已升掉的廉价建筑在未来重复升一遍的双计假阳性（同时保留升级溢出余料）
-            b_lvs_carry = state.get("building_levels_by_mat") or {}
-            b_mats_carry = state.get("building_materials") or {}
-            post_lvs_g = {k: max(0, int(b_lvs_carry.get(k, 0) or 0)) for k in (21, 22, 23)}
-            post_mats_g = {k: max(0, int(b_mats_carry.get(k, 0) or 0)) for k in (21, 22, 23)}
-            for mk_c, gm_c in mat_gains_r.items():
-                nlv_c, nst_c, _ = _advance_building_stock(
-                    cid, post_lvs_g[mk_c], post_mats_g[mk_c], gm_c, mat_key=mk_c, state=state
-                )
-                post_lvs_g[mk_c] = nlv_c
-                post_mats_g[mk_c] = nst_c
             max_great_heat = estimate_blizzard_max_future_heat(
                 state,
                 future_wd_rounds,
@@ -458,15 +483,10 @@ def calc_blizzard_temperature_ev(
             max_great_heat_skip = estimate_blizzard_max_future_heat(
                 state, future_wd_rounds, optimistic_for_great=True
             )
-            # rem_heat_turns == 2（只剩最后 1 训，如 W3 周四）：仅留 1.0/0.8°C 覆盖单级 Lv3/6/9 (+5°C vs 均4.3°C) 舍入余量，
-            # 严禁塞 4.0°C 虚空缓冲把物理不可达（如 -1°C 差 6°C 冲 +5°C）误判为可达并白送假「蓄水冲大成功」；
-            # rem_heat_turns >= 3（剩 2+ 训）保留多轮小灯容错。
-            if rem_heat_turns >= 3:
-                great_rescue_buf = 4.0 if cid == 6 else 2.0
-            elif rem_heat_turns == 2:
-                great_rescue_buf = 1.0 if cid == 6 else 0.8
-            else:
-                great_rescue_buf = 0.0
+            # rem_heat_turns >= 3（剩 2+ 训）保留多轮小灯容错；
+            # rem_heat_turns == 2（只剩最后 1 训，如 W3 周四）：Exact DP 已按逐级升温真源精确计入 +5°C，
+            # 缓冲归零为 0.0，彻底消除物理不可达（如 -1°C 差 6°C 冲 +5°C）时的假阳性「蓄水冲大成功」。
+            great_rescue_buf = (4.0 if cid == 6 else 2.0) if rem_heat_turns >= 3 else 0.0
             great_reachable = (
                 eff_cur < great_min_temp
                 and (
@@ -570,10 +590,10 @@ def calc_blizzard_temperature_ev(
                     b_lvs_g = state.get("building_levels_by_mat") or {}
                     b_mats_g = state.get("building_materials") or {}
                     w_res_g = 0.56 if must_heat_now else 0.36
-                    one_up_g_ev = great_delta_ev * min(1.0, 4.0 / float(gap_great)) * w_res_g
                     # 若 eff_new < -20 已在 A 段享受全额 -20°C 保底蓄水，大成功蓄水仅叠温和边际（0.35×）防双计
                     overlap_g_scale = 1.0 if eff_new >= -20 else 0.35
                     raw_g_res_sum = 0.0
+                    max_one_up_g_ev = 0.0
                     for mk_i, gain_m in mat_gains_r.items():
                         cur_lv_g = max(0, int(b_lvs_g.get(mk_i, 0) or 0))
                         cur_st_g = max(0, int(b_mats_g.get(mk_i, 0) or 0))
@@ -582,6 +602,10 @@ def calc_blizzard_temperature_ev(
                             continue
                         if cur_st_g + gain_m >= int(c_need_g):
                             continue
+                        up_deg_g = float(blizzard_upgrade_heat_deg(cur_lv_g + 1))
+                        one_up_g_ev = great_delta_ev * min(1.0, up_deg_g / float(gap_great)) * w_res_g
+                        if one_up_g_ev > max_one_up_g_ev:
+                            max_one_up_g_ev = one_up_g_ev
                         rem_gap_g = max(1, int(c_need_g) - cur_st_g)
                         prog_frac_g = min(1.0, float(gain_m) / float(rem_gap_g))
                         rem_after_g = max(0, rem_gap_g - gain_m)
@@ -597,7 +621,11 @@ def calc_blizzard_temperature_ev(
                                 else (0.55 if rem_after_g <= (34.0 + enh_mat_d2) else 0.25)
                             )
                         raw_g_res_sum += one_up_g_ev * prog_frac_g * feas_disc_g * cost_eff_g * overlap_g_scale
-                    great_reserve_ev = min(one_up_g_ev * 1.15 * overlap_g_scale, raw_g_res_sum)
+                    great_reserve_ev = (
+                        min(max_one_up_g_ev * 1.15 * overlap_g_scale, raw_g_res_sum)
+                        if max_one_up_g_ev > 0.0
+                        else 0.0
+                    )
                     if great_reserve_ev > 0.0:
                         sprint_ev += great_reserve_ev
                         reserve_heat_ev += great_reserve_ev
@@ -865,21 +893,30 @@ def calc_blizzard_building_material_ev(
     # 80~179 级 (+3) 实测基线：W1~W3 温泉前单刀常态 16 材、W4+ 温泉加持后均值 18 材；随 60/80/180/250 级强化加成自动偏移
     mat_avg_gain = max(10.0, (16.0 if exp_r <= 21 else 18.0) + get_blizzard_enhance_mat_delta(state))
 
-    # 小灯同框推荐喂养建筑（商店流=22餐车 / 扭蛋流=21营舍 / 训练·小游戏流=23球场）
-    xd_preferred_mk = 22 if arch_key == "store" else (21 if arch_key == "gacha" else 23)
-
-    def _compress_guaranteed_onetime(onetime_val: float, *, mk_i: int = 0, target_lv: int = 0) -> float:
-        """早中期（剩余平日充裕、跳过仍几乎必然升到该级）对不会过期的一次性断崖大礼包
-        （如 3★薪火之灯 Lv.6 双推荐+50）施加低机会成本替代上界凹折减；
-        临近末班车（rem_wd_after <= 3）、末班车挽损（1B / dp_end_res），以及
-        非小灯推荐喂养建筑的 3★ Lv.9 巨额终局馈赠（如商店流 3★ 营舍 Lv.9 全属性+180，跳过并非自然必然达成）
-        始终保留全额 onetime。"""
-        if onetime_val <= 75.0 or rem_wd_after <= 3:
+    def _compress_guaranteed_onetime(
+        onetime_val: float,
+        *,
+        mk_i: int = 0,
+        target_lv: int = 0,
+        cost_mats: int = 0,
+        p_skip: Optional[float] = None,
+    ) -> float:
+        """早中期对不会过期的一次性断崖大礼包施加统一机会成本替代上界凹折减：
+        - 按自然跳过可达概率 p_skip 在 [0.65, 0.95] 区间平滑过渡，彻底取消 3★ Lv.9 静态硬豁免；
+        - 拐点 ot_knee = max(75.0, 95.0 * min(1.0, turns_need / 2.8))，兼顾低费防虚高与高费长周期档位；
+        - 临近末班车（rem_wd_after <= 3）或跳过自然不可达（p_skip <= 0.65）始终保留全额 onetime。"""
+        t_p = 1.0 if p_skip is None else max(0.0, min(1.0, (float(p_skip) - 0.65) / 0.30))
+        if rem_wd_after <= 3 or t_p <= 0.0:
             return onetime_val
-        if lamp_3star and target_lv == 9 and mk_i in (21, 22, 23) and mk_i != xd_preferred_mk:
+        eff_cost = float(cost_mats) if cost_mats > 0 else mat_avg_gain * 2.0
+        turns_need = eff_cost / max(1.0, mat_avg_gain)
+        s_turn = min(1.0, turns_need / 2.8)
+        ot_knee = max(75.0, 95.0 * s_turn)
+        if onetime_val <= ot_knee:
             return onetime_val
-        slope = max(0.25, 1.0 - 0.15 * float(rem_wd_after - 3))
-        return 75.0 + (onetime_val - 75.0) * slope
+        base_slope = max(0.25, 1.0 - 0.15 * float(rem_wd_after - 3))
+        eff_slope = 1.0 - t_p * (1.0 - base_slope)
+        return ot_knee + (onetime_val - ot_knee) * eff_slope
 
     def _compress_guaranteed_static(
         onetime_val: float,
@@ -888,26 +925,29 @@ def calc_blizzard_building_material_ev(
         mk_i: int = 0,
         target_lv: int = 0,
         cost_mats: int = 0,
+        p_skip: Optional[float] = None,
     ) -> float:
-        """早中期（rem_wd_after >= 6，跳过仍几乎必然升到该级）对不会过期的常驻总包
-        （compressed(onetime) + long_passive）施加按回合数标定的联合替代成本上界凹折减：
-        - 替代上界 rep_cap = max(135.0, (cost_mats / mat_avg_gain) * 105.0) 与补齐该级所需回合数成正比，
-          彻底消除 140/180 级降耗（如 38→30 材）反而把单材 EV 倒挂抬升 +27% 的悖论；
-        - 同步避免 onetime（3★ Lv.6 双推荐+50）与 long_passive（营舍 Lv.6 +23% 远期商店 PPA）分开压缩后
-          叠加仍逼近 ~280 EV 导致早中期纯白板单建筑材料碾压单彩+冲温或三彩；
-        - W6/W7 冲刺（rem_wd_after <= 5）、末班车全额挽损及非小灯推荐的 3★ Lv.9 终局巨奖不施加联合折减。"""
-        ot_c = _compress_guaranteed_onetime(onetime_val, mk_i=mk_i, target_lv=target_lv)
+        """早中期（rem_wd_after >= 6）对不会过期的常驻总包
+        （compressed(onetime) + long_passive）施加按回合数与 p_skip 联合标定的替代成本上界凹折减：
+        - 替代上界 rep_cap = max(135.0, 294.0 * min(1.0, turns_need / 2.8))（turns_need <= 2.8 严等于 turns_need * 105.0），
+          既消除 140/180 级降耗单材 EV 倒挂悖论，又封顶高费长周期档位避免无限上浮；
+        - 按自然跳过可达概率 p_skip 在 [0.65, 0.95] 平滑启用压缩，W6/W7 冲刺（rem_wd_after <= 5）或跳过不可达时不折减。"""
+        ot_c = _compress_guaranteed_onetime(
+            onetime_val, mk_i=mk_i, target_lv=target_lv, cost_mats=cost_mats, p_skip=p_skip
+        )
         raw_guar = ot_c + long_passive_val
-        if rem_wd_after <= 5:
-            return raw_guar
-        if lamp_3star and target_lv == 9 and mk_i in (21, 22, 23) and mk_i != xd_preferred_mk:
+        t_p = 1.0 if p_skip is None else max(0.0, min(1.0, (float(p_skip) - 0.65) / 0.30))
+        if rem_wd_after <= 5 or t_p <= 0.0:
             return raw_guar
         eff_cost = float(cost_mats) if cost_mats > 0 else mat_avg_gain * 2.0
-        rep_cap = max(135.0, (eff_cost / max(1.0, mat_avg_gain)) * 105.0)
+        turns_need = eff_cost / max(1.0, mat_avg_gain)
+        s_turn = min(1.0, turns_need / 2.8)
+        rep_cap = max(135.0, 294.0 * s_turn)
         if raw_guar <= rep_cap:
             return raw_guar
-        j_slope = max(0.25, 1.0 - 0.12 * float(rem_wd_after - 5))
-        return rep_cap + (raw_guar - rep_cap) * j_slope
+        base_slope = max(0.25, 1.0 - 0.12 * float(rem_wd_after - 5))
+        eff_slope = 1.0 - t_p * (1.0 - base_slope)
+        return rep_cap + (raw_guar - rep_cap) * eff_slope
 
     def _eval_single_level_up_breakdown(mk_i: int, target_lv: int) -> dict:
         """
@@ -935,35 +975,35 @@ def calc_blizzard_building_material_ev(
             if delta_pct > 0.0:
                 total_store_ppa_delta += float(delta_pct)
 
-        # 1) 直接升级奖励（目录按 3★薪火之灯 ×1.2 记，无灯按 /1.2 折回；显式 {} 表示 0 直接奖励，严禁用 or 回落）
+        # 1) 直接升级奖励（目录 Lv.1~9 按 3★薪火之灯 ×1.2 记，无灯按 /1.2 折回；r3 实锤 Lv.10+ 不受 3★ 灯缩放；显式 {} 表示 0 直接奖励）
+        #    Lv.8(+80) / Lv.11(+120) 双上限按 BLIZZARD_BUILDING_CAP_DIMS 固定分配（球场=投射/意识、餐车=体能/防守、营舍=弹跳/运控）
+        eff_lamp_scale = lamp_stat_scale if target_lv <= 9 else 1.0
+        cap_dims = BLIZZARD_BUILDING_CAP_DIMS.get(mk_i) or (rec_stats[:2] if len(rec_stats) >= 2 else (101, 102))
         if mk_i == 23:  # 球场
             court_tbl = BLIZZARD_BUILDING_UPGRADE_REWARDS["court"]
-            rew = court_tbl[target_lv] if target_lv in court_tbl else {"stat": 18}
+            rew = court_tbl[target_lv] if target_lv in court_tbl else ({} if target_lv >= 10 else {"stat": 18})
             if rew.get("stat"):
-                onetime += _rand_stat_ev(float(rew["stat"]) * lamp_stat_scale)
+                onetime += _rand_stat_ev(float(rew["stat"]) * eff_lamp_scale)
             if rew.get("dual_prop_max"):
                 cap_g = int(rew["dual_prop_max"])
-                dims = rec_stats[:2] if len(rec_stats) >= 2 else [101, 102]
-                onetime += sum(calc_blizzard_cap_ev_single(dk, cap_g, state, strategy, rem_trains) for dk in dims)
+                onetime += sum(calc_blizzard_cap_ev_single(dk, cap_g, state, strategy, rem_trains) for dk in cap_dims)
         elif mk_i == 22:  # 餐车
             diner_tbl = BLIZZARD_BUILDING_UPGRADE_REWARDS["diner"]
-            rew = diner_tbl[target_lv] if target_lv in diner_tbl else {"gold": 24}
+            rew = diner_tbl[target_lv] if target_lv in diner_tbl else ({"gold": 20} if target_lv >= 10 else {"gold": 24})
             if rew.get("gold"):
-                total_gold_reward += float(rew["gold"]) * lamp_stat_scale
+                total_gold_reward += float(rew["gold"]) * eff_lamp_scale
             if rew.get("dual_prop_max"):
                 cap_g = int(rew["dual_prop_max"])
-                dims = rec_stats[:2] if len(rec_stats) >= 2 else [101, 102]
-                onetime += sum(calc_blizzard_cap_ev_single(dk, cap_g, state, strategy, rem_trains) for dk in dims)
+                onetime += sum(calc_blizzard_cap_ev_single(dk, cap_g, state, strategy, rem_trains) for dk in cap_dims)
         else:  # 21 营舍
             camp_key = "camp_ch6" if cid == 6 else "camp_ch7"
             camp_tbl = BLIZZARD_BUILDING_UPGRADE_REWARDS[camp_key]
-            rew = camp_tbl[target_lv] if target_lv in camp_tbl else {"stat": 18}
+            rew = camp_tbl[target_lv] if target_lv in camp_tbl else ({} if (cid == 6 and target_lv >= 10) else {"stat": 18})
             if rew.get("stat"):
-                onetime += _rand_stat_ev(float(rew["stat"]) * lamp_stat_scale)
+                onetime += _rand_stat_ev(float(rew["stat"]) * eff_lamp_scale)
             if rew.get("dual_prop_max"):
                 cap_g = int(rew["dual_prop_max"])
-                dims = rec_stats[:2] if len(rec_stats) >= 2 else [101, 102]
-                onetime += sum(calc_blizzard_cap_ev_single(dk, cap_g, state, strategy, rem_trains) for dk in dims)
+                onetime += sum(calc_blizzard_cap_ev_single(dk, cap_g, state, strategy, rem_trains) for dk in cap_dims)
 
         # 2) 3★ 薪火之灯 3/6/9 级馈赠
         if lamp_3star and target_lv in (3, 6, 9):
@@ -1034,7 +1074,8 @@ def calc_blizzard_building_material_ev(
                 tr_r = eff_pct_delta * per_pct_rate
                 long_passive += rem_trains * tr_r
                 per_train_rate += tr_r
-            else:
+            elif target_lv != 11:
+                # Lv.11 为纯投射/意识双上限 +120（0% 训练加成），不再虚给训练被动
                 tr_r = 0.15 if arch_key == "training" else 0.08
                 long_passive += rem_trains * tr_r
                 per_train_rate += tr_r
@@ -1048,33 +1089,31 @@ def calc_blizzard_building_material_ev(
             diner_ppa_delta = get_blizzard_diner_eff_ppa_delta(target_lv, enh_lv_i)
             _add_store_ppa_delta(diner_ppa_delta)
         else:
-            if arch_key == "gacha":
-                _diner_lv_now = int(b_lvs.get(22, 0) or 0)
-                if target_lv <= 5:
-                    if exp_r <= 5 and _diner_lv_now < 3 and target_lv <= 3:
-                        # W1 扭蛋流低营舍蓄水期不抽常规属性蛋，餐车未达 Lv3 前下调营舍早期固定 gPPA
-                        camp_eff_wks = min(rem_wks, 2.2)
-                        camp_rate = 4.5
+            camp_ppa_delta = get_blizzard_camp_eff_ppa_delta(target_lv, enh_lv_i)
+            if camp_ppa_delta > 0.0:
+                if arch_key == "gacha":
+                    _diner_lv_now = int(b_lvs.get(22, 0) or 0)
+                    if target_lv <= 5:
+                        if exp_r <= 5 and _diner_lv_now < 3 and target_lv <= 3:
+                            # W1 扭蛋流低营舍蓄水期不抽常规属性蛋，餐车未达 Lv3 前下调营舍早期固定 gPPA
+                            camp_eff_wks = min(rem_wks, 2.2)
+                            camp_rate = camp_ppa_delta * 0.75
+                        else:
+                            camp_eff_wks = min(rem_wks, 2.8)
+                            camp_rate = camp_ppa_delta * 1.35
                     else:
-                        camp_eff_wks = min(rem_wks, 2.8)
-                        camp_rate = 7.5
-                elif target_lv <= 10:
-                    camp_eff_wks = min(max(rem_wks, 2.2 if exp_r <= 40 else rem_wks), 3.6)
-                    camp_rate = 16.0 if target_lv == 10 else 13.5
-                elif target_lv == 11:
-                    camp_eff_wks = min(max(rem_wks, 1.8 if exp_r <= 40 else rem_wks), 3.0)
-                    camp_rate = 10.5
+                        camp_eff_wks = min(max(rem_wks, 2.2 if exp_r <= 40 else rem_wks), 3.6)
+                        camp_rate = camp_ppa_delta * 1.45
+                    long_passive += camp_eff_wks * camp_rate
+                    per_week_rate += camp_rate
+                elif arch_key == "minigame":
+                    camp_rate = camp_ppa_delta * 0.85
+                    long_passive += rem_wks * camp_rate
+                    per_week_rate += camp_rate
                 else:
-                    camp_eff_wks = rem_wks
-                    camp_rate = 5.0
-                long_passive += camp_eff_wks * camp_rate
-                per_week_rate += camp_rate
-            elif arch_key == "minigame":
-                long_passive += rem_wks * 6.5
-                per_week_rate += 6.5
-            else:
-                long_passive += rem_wks * 2.0
-                per_week_rate += 2.0
+                    camp_rate = camp_ppa_delta * 0.14
+                    long_passive += rem_wks * camp_rate
+                    per_week_rate += camp_rate
 
         # 3B) 三建筑 Lv.3 常驻被动一次性解锁估值（100% 日志实锤仅在 Lv.3 解锁，Lv.4~10 不加码）
         #     将「最近一期会过期的周期收益」拆到 deadline_ev/deadline_k（走 ΔP 窗口模型），其余远期入 long_passive 防双计
@@ -1104,7 +1143,7 @@ def calc_blizzard_building_material_ev(
                     if rem_fri_heals > 1:
                         long_passive += float(rem_fri_heals - 1) * 9.5
             elif mk_i == 23:
-                # 球场 Lv.3 (9910203→9406012 出现率 params=100 + 9962100 保守小额)
+                # 球场 Lv.3 (9910203→9406012 器材擅长出现率 +20% + 9962100 打工零用钱 +20)
                 v_c3 = min(
                     28.0 if arch_key == "training" else 16.0,
                     rem_trains * (1.15 if arch_key == "training" else 0.65),
@@ -1227,6 +1266,7 @@ def calc_blizzard_building_material_ev(
         sim_lv = cur_lv
         cur_sim_stock = cur_stock
         rem_gain = int(gain_m)
+        segments_3b: list[dict] = []
 
         # 1) 本回合直接触发升级的每一级：严格按实际补缺材料 used_m / c_need 守恒归属，绝不把溢出材重复算进本级！
         while rem_gain > 0:
@@ -1245,23 +1285,33 @@ def calc_blizzard_building_material_ev(
 
             bd = _eval_single_level_up_breakdown(mk_i, sim_lv)
             mat_share = min(1.0, float(used_m) / float(max(1, c_need_i)))
+            end_gap_before = max(0, gap_before - storm_tot_mat)
+            p_miss_forever = (
+                0.0 if end_gap_before <= 0 else (1.0 - blizzard_material_reach_prob(rem_wd_after, end_gap_before, avg_gain=mat_avg_gain))
+            )
+            p_skip_s1 = 1.0 - p_miss_forever
             # 终局死胡同级离散回合底线（如 3★ 营舍 Lv.9 后接 0 收益 Lv.10）：
-            # 训练按整回合离散消费，跳过最后几材未来仍须整回合（~mat_avg_gain）买单且溢出报废，故有效份额不低于 1 刀占比（封顶 0.32）
-            if lamp_3star and mk_i == 21 and sim_lv == 9 and arch_key != "gacha":
+            # 仅当跳过后仍须自行补材（end_gap_before > 0，非由暴风雪保底免费锁定）时，
+            # 训练按整回合离散消费才存在溢出报废风险，故有效份额不低于 1 刀占比（封顶 0.32）
+            if lamp_3star and mk_i == 21 and sim_lv == 9 and arch_key != "gacha" and end_gap_before > 0:
                 mat_share = max(mat_share, min(0.32, float(min(int(gain_m), int(round(mat_avg_gain)))) / float(max(1, c_need_i))))
             static_full = bd["onetime"] + bd["long_passive"]
             static_guar = _compress_guaranteed_static(
-                bd["onetime"], bd["long_passive"], mk_i=mk_i, target_lv=sim_lv, cost_mats=c_need_i
+                bd["onetime"], bd["long_passive"], mk_i=mk_i, target_lv=sim_lv, cost_mats=c_need_i, p_skip=p_skip_s1
             )
+            segments_3b.append({
+                "seg_lv": sim_lv - 1,
+                "cost_i": c_need_i,
+                "gap_before": gap_before,
+                "used_m": used_m,
+                "v_l1_guar": static_guar,
+                "w_l1": 1.0,
+            })
 
             # 1A) 纯材料边际基底（全生命周期从 0 -> c_need 严格守恒累加至 100%）
             ev_up = mat_share * static_guar
 
             # 1B) 整局末班车防错过：扣减已锁暴风雪保底送材后的剩余缺口，仅在跳过真可能凑不齐时计入全额 static_full 挽损
-            end_gap_before = max(0, gap_before - storm_tot_mat)
-            p_miss_forever = (
-                0.0 if end_gap_before <= 0 else (1.0 - blizzard_material_reach_prob(rem_wd_after, end_gap_before, avg_gain=mat_avg_gain))
-            )
             if p_miss_forever > 0.0:
                 ev_up += p_miss_forever * max(0.0, static_full - ev_up)
 
@@ -1309,18 +1359,27 @@ def calc_blizzard_building_material_ev(
                     # 终局凑齐概率 × 0.90 温和折现（扣减已锁暴风雪保底材），并在终局末班车阶段 (rem_wd_after <= 6) 与真实终局达标 ΔP（全额 onetime）取大防低估
                     end_nxt_before = max(0, nxt_gap_before - storm_tot_mat)
                     end_nxt_after = max(0, nxt_gap_after - storm_tot_mat)
+                    p_finish_before = (
+                        1.0 if end_nxt_before <= 0 else blizzard_material_reach_prob(rem_wd_after, end_nxt_before, avg_gain=mat_avg_gain)
+                    )
                     p_finish_after = (
                         1.0 if end_nxt_after <= 0 else blizzard_material_reach_prob(rem_wd_after, end_nxt_after, avg_gain=mat_avg_gain)
                     )
                     nxt_static_full = nxt_bd["onetime"] + nxt_bd["long_passive"]
                     nxt_static_guar = _compress_guaranteed_static(
-                        nxt_bd["onetime"], nxt_bd["long_passive"], mk_i=mk_i, target_lv=sim_lv + 1, cost_mats=nxt_cost_i
+                        nxt_bd["onetime"], nxt_bd["long_passive"],
+                        mk_i=mk_i, target_lv=sim_lv + 1, cost_mats=nxt_cost_i, p_skip=p_finish_before,
                     )
+                    segments_3b.append({
+                        "seg_lv": sim_lv,
+                        "cost_i": nxt_cost_i,
+                        "gap_before": nxt_gap_before,
+                        "used_m": rem_gain,
+                        "v_l1_guar": nxt_static_guar,
+                        "w_l1": 0.90 * p_finish_after,
+                    })
                     partial_ev = (frac * (0.90 * p_finish_after)) * nxt_static_guar
                     if rem_wd_after <= 6 and end_nxt_before > end_nxt_after:
-                        p_finish_before = (
-                            1.0 if end_nxt_before <= 0 else blizzard_material_reach_prob(rem_wd_after, end_nxt_before, avg_gain=mat_avg_gain)
-                        )
                         dp_end_res = max(0.0, p_finish_after - p_finish_before)
                         partial_ev = max(partial_ev, dp_end_res * nxt_static_full)
                     # 若在 R5/R19 已锁 -20°C 保底送材时，rem_gain 已把该建筑推入暴风雪必升射程，
@@ -1430,83 +1489,76 @@ def calc_blizzard_building_material_ev(
                     disc = 0.24
                 total_bldg_ev += lv3_lookahead_pool * (float(used_pre_lv2) / float(rem_to_lv3)) * disc
 
-        # 3B) 通用多级建筑「低谷穿透」上包络前瞻（cur_lv >= 6, exp_r >= 22，向后扫 4 级覆盖 Lv.9 / Lv.10 / Lv.11 / Lv.12）：
-        #     - 根治单级近视：如餐车 Lv.7->8 (0% PPA 深坑) 后紧接 Lv.9 (+270金+紫金彩+5%PPA) / Lv.10 (全桶+8%PPA) / Lv.11~12、
-        #       球场 Lv.7->8 后紧接 Lv.9 (商店+5%PPA+3★暴击+10%)、3★ 营舍 Lv.7->8 后紧接 Lv.9 (全六维+180)；
-        #     - 上包络守恒：仅针对消耗在 cur_lv->cur_lv+1 的材料 used_pre（与溢出进入后续级的 rem_gain 严格互斥零双计），
-        #       当且仅当「含后续可达高峰的摊薄单材率 > 本级既有单材率」时补齐差额，对高收益高峰级零通胀；
-        #     - 终局末班车 (rem_wd_after <= 6) 对 used_pre 区间采用严格伸缩 ΔP = P(gap - used_pre) - P(gap)，与溢出段零重叠。
-        if cur_lv >= 6 and exp_r >= 22:
-            c_l1 = blizzard_next_building_cost(cid, cur_lv, mat_key=mk_i, state=state)
-            if c_l1 and c_l1 > 0:
-                c_l1_i = int(c_l1)
-                gap_l1 = max(0, c_l1_i - cur_stock)
-                used_pre = min(int(gain_m), gap_l1)
-                if used_pre > 0:
-                    bd_l1 = _eval_single_level_up_breakdown(mk_i, cur_lv + 1)
-                    v_l1_guar = _compress_guaranteed_static(
-                        bd_l1["onetime"], bd_l1["long_passive"],
-                        mk_i=mk_i, target_lv=cur_lv + 1, cost_mats=c_l1_i,
+        # 3B) 通用多级建筑「低谷穿透」分段上包络前瞻（exp_r >= 22，按每段实际消费区间 seg 独立向后扫 4 级覆盖 Lv.9~12）：
+        #     - 根治单级近视与跨级溢出断崖：无论单刀升穿 1 级还是溢出进下一级（含 cur_lv=5→6 溢出进 6→7），
+        #       均按各互斥消耗段独立计算上包络穿透，避免跨级瞬间丢失溢出段的穿透价值；
+        #     - 上包络守恒：各段仅针对自身消耗材料 used_pre，当且仅当「含后续可达高峰的摊薄单材率 > 本段既有单材率」时补齐差额；
+        #     - 远端 lv_j 压缩严格按单级满费 c_j_i 的自然可达概率 p_skip 标定，终局末班车 (rem_wd_after <= 6) 采用严格伸缩 ΔP。
+        if exp_r >= 22 and segments_3b:
+            p_chase = 0.74
+            for seg in segments_3b:
+                seg_lv = int(seg["seg_lv"])
+                used_pre = int(seg["used_m"])
+                if seg_lv < 6 or used_pre <= 0:
+                    continue
+                c_l1_i = int(seg["cost_i"])
+                gap_l1 = int(seg["gap_before"])
+                v_l1_guar = float(seg["v_l1_guar"])
+                w_l1 = float(seg["w_l1"])
+                base_rate_l1 = (w_l1 * v_l1_guar) / float(c_l1_i)
+                cum_cost = c_l1_i
+                cum_gap = gap_l1
+                cum_val = w_l1 * v_l1_guar
+                best_bundle_rate = base_rate_l1
+                dp_endgame_uplift = 0.0
+                for step_k in range(2, 6):
+                    lv_j = seg_lv + step_k
+                    c_j = blizzard_next_building_cost(cid, lv_j - 1, mat_key=mk_i, state=state)
+                    if not c_j or c_j <= 0:
+                        break
+                    c_j_i = int(c_j)
+                    cum_cost += c_j_i
+                    cum_gap += c_j_i
+                    bd_j = _eval_single_level_up_breakdown(mk_i, lv_j)
+                    v_j_full = bd_j["onetime"] + bd_j["long_passive"]
+                    end_j_single = max(0, c_j_i - storm_tot_mat)
+                    p_skip_j_nat = (
+                        1.0 if end_j_single <= 0
+                        else blizzard_material_reach_prob(rem_wd_after, end_j_single, avg_gain=mat_avg_gain)
                     )
-                    if int(gain_m) >= gap_l1:
-                        w_l1 = 1.0
-                    else:
-                        end_gap_l1 = max(0, gap_l1 - int(gain_m) - storm_tot_mat)
-                        p_fin_l1 = (
-                            1.0 if end_gap_l1 <= 0
-                            else blizzard_material_reach_prob(rem_wd_after, end_gap_l1, avg_gain=mat_avg_gain)
+                    v_j_guar = _compress_guaranteed_static(
+                        bd_j["onetime"], bd_j["long_passive"],
+                        mk_i=mk_i, target_lv=lv_j, cost_mats=c_j_i, p_skip=p_skip_j_nat,
+                    )
+                    if v_j_full <= 0.0 and v_j_guar <= 0.0:
+                        continue
+                    rem_after_pre_j = max(0, cum_gap - used_pre - storm_tot_mat)
+                    rem_skip_j = max(0, cum_gap - storm_tot_mat)
+                    p_after_pre_j = (
+                        1.0 if rem_after_pre_j <= 0 else blizzard_material_reach_prob(
+                            rem_wd_after, rem_after_pre_j, avg_gain=mat_avg_gain, base_p=p_chase
                         )
-                        w_l1 = 0.90 * p_fin_l1
-                    base_rate_l1 = (w_l1 * v_l1_guar) / float(c_l1_i)
-                    cum_cost = c_l1_i
-                    cum_gap = gap_l1
-                    cum_val = w_l1 * v_l1_guar
-                    best_bundle_rate = base_rate_l1
-                    dp_endgame_uplift = 0.0
-                    p_chase = 0.74
-                    for step_k in range(2, 6):
-                        lv_j = cur_lv + step_k
-                        c_j = blizzard_next_building_cost(cid, lv_j - 1, mat_key=mk_i, state=state)
-                        if not c_j or c_j <= 0:
-                            break
-                        c_j_i = int(c_j)
-                        cum_cost += c_j_i
-                        cum_gap += c_j_i
-                        bd_j = _eval_single_level_up_breakdown(mk_i, lv_j)
-                        v_j_full = bd_j["onetime"] + bd_j["long_passive"]
-                        v_j_guar = _compress_guaranteed_static(
-                            bd_j["onetime"], bd_j["long_passive"],
-                            mk_i=mk_i, target_lv=lv_j, cost_mats=c_j_i,
-                        )
-                        if v_j_full <= 0.0 and v_j_guar <= 0.0:
-                            continue
-                        rem_after_pre_j = max(0, cum_gap - used_pre - storm_tot_mat)
-                        rem_skip_j = max(0, cum_gap - storm_tot_mat)
-                        p_after_pre_j = (
-                            1.0 if rem_after_pre_j <= 0 else blizzard_material_reach_prob(
-                                rem_wd_after, rem_after_pre_j, avg_gain=mat_avg_gain, base_p=p_chase
+                    )
+                    if p_after_pre_j <= 1e-4:
+                        break
+                    step_disc = 0.80 ** (step_k - 1)
+                    cum_val += step_disc * p_after_pre_j * v_j_guar
+                    bundle_rate = cum_val / float(cum_cost)
+                    if bundle_rate > best_bundle_rate:
+                        best_bundle_rate = bundle_rate
+                    if rem_wd_after <= 6 and v_j_full > 0.0:
+                        p_skip_j = (
+                            1.0 if rem_skip_j <= 0 else blizzard_material_reach_prob(
+                                rem_wd_after, rem_skip_j, avg_gain=mat_avg_gain, base_p=p_chase
                             )
                         )
-                        if p_after_pre_j <= 1e-4:
-                            break
-                        step_disc = 0.80 ** (step_k - 1)
-                        cum_val += step_disc * p_after_pre_j * v_j_guar
-                        bundle_rate = cum_val / float(cum_cost)
-                        if bundle_rate > best_bundle_rate:
-                            best_bundle_rate = bundle_rate
-                        if rem_wd_after <= 6 and v_j_full > 0.0:
-                            p_skip_j = (
-                                1.0 if rem_skip_j <= 0 else blizzard_material_reach_prob(
-                                    rem_wd_after, rem_skip_j, avg_gain=mat_avg_gain, base_p=p_chase
-                                )
-                            )
-                            dp_pre_j = max(0.0, p_after_pre_j - p_skip_j)
-                            if dp_pre_j > 0.0:
-                                dp_endgame_uplift += dp_pre_j * (0.95 * (0.85 ** (step_k - 2)) * v_j_full)
-                    amort_uplift = max(0.0, best_bundle_rate - base_rate_l1) * float(used_pre)
-                    uplift_3b = max(amort_uplift, dp_endgame_uplift)
-                    if uplift_3b > 0.0:
-                        total_bldg_ev += uplift_3b
+                        dp_pre_j = max(0.0, p_after_pre_j - p_skip_j)
+                        if dp_pre_j > 0.0:
+                            dp_endgame_uplift += dp_pre_j * (0.95 * (0.85 ** (step_k - 2)) * v_j_full)
+                amort_uplift = max(0.0, best_bundle_rate - base_rate_l1) * float(used_pre)
+                uplift_3b = max(amort_uplift, dp_endgame_uplift)
+                if uplift_3b > 0.0:
+                    total_bldg_ev += uplift_3b
 
     # 小灯同框 + 器材同框（npc_currency_tbl 已全额计入上面材料估值；区分「小灯+薪火之灯同框 +13~18 材」与「小灯单站 +3 材」，扭蛋流强化营舍与同框建材节奏）
     has_xd = bool(cmd.get("has_xiaodeng"))
@@ -1584,20 +1636,19 @@ def calc_blizzard_weekday_rest_material_ev(
     bldg_sum = 0.0
     temp_sum = 0.0
     for mk in (21, 22, 23):
-        sim_lv = max(0, int(b_lvs.get(mk, 0) or 0))
-        sim_stock = max(0, int(b_mats.get(mk, 0) or 0)) + mat_qty
-        ups = 0
-        while True:
-            c_need = blizzard_next_building_cost(cid, sim_lv, mat_key=mk, state=state)
-            if c_need is None or c_need <= 0 or sim_stock < int(c_need):
-                break
-            sim_stock -= int(c_need)
-            sim_lv += 1
-            ups += 1
+        _, _, ups_list = _advance_building_stock(
+            cid,
+            max(0, int(b_lvs.get(mk, 0) or 0)),
+            max(0, int(b_mats.get(mk, 0) or 0)),
+            mat_qty,
+            mat_key=mk,
+            state=state,
+        )
+        heat_deg = sum(blizzard_upgrade_heat_deg(u) for u in ups_list)
         pseudo_cmd = {
             "currency_tbl": {mk: mat_qty},
             "npc_currency_tbl": {},
-            "preview_temperature": ups * 4,
+            "preview_temperature": heat_deg,
             "has_xiaodeng": False,
             "sup_count": 0,
         }
@@ -1661,16 +1712,11 @@ def evaluate_blizzard_activity_material_choices(
     for mk, mat_qty in entries:
         cur_lv = max(0, int(b_lvs.get(mk, 0) or 0))
         cur_stock = max(0, int(b_mats.get(mk, 0) or 0))
-        sim_lv = cur_lv
-        sim_stock = cur_stock + mat_qty
-        ups = 0
-        while True:
-            c_need = blizzard_next_building_cost(cid, sim_lv, mat_key=mk, state=state)
-            if c_need is None or c_need <= 0 or sim_stock < int(c_need):
-                break
-            sim_stock -= int(c_need)
-            sim_lv += 1
-            ups += 1
+        sim_lv, sim_stock, ups_list = _advance_building_stock(
+            cid, cur_lv, cur_stock, mat_qty, mat_key=mk, state=state
+        )
+        ups = len(ups_list)
+        heat_deg = sum(blizzard_upgrade_heat_deg(u) for u in ups_list)
         next_need_after = blizzard_next_building_cost(cid, sim_lv, mat_key=mk, state=state)
         remain_to_next = (
             max(0, int(next_need_after) - sim_stock)
@@ -1681,7 +1727,7 @@ def evaluate_blizzard_activity_material_choices(
         pseudo_cmd = {
             "currency_tbl": {mk: mat_qty},
             "npc_currency_tbl": {},
-            "preview_temperature": ups * 4,
+            "preview_temperature": heat_deg,
             "has_xiaodeng": False,
             "sup_count": 0,
         }
@@ -1693,7 +1739,7 @@ def evaluate_blizzard_activity_material_choices(
 
         bname = _BLIZZARD_MAT_SHORT_NAMES.get(mk, f"建材{mk}")
         if ups > 0:
-            short_hint = f"升Lv.{sim_lv}·+{ups * 4}°C"
+            short_hint = f"升Lv.{sim_lv}·+{heat_deg}°C"
         elif remain_to_next > 0:
             short_hint = f"差{remain_to_next}升"
         else:

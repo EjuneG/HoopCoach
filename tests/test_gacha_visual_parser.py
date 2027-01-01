@@ -1115,6 +1115,119 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         self.assertEqual(r_mg95["base_cfg_id"], 95)
         self.assertEqual(r_mg95["upgrade_tier"], 0)
 
+    def test_issue72_controller_stale_probe_recovers_and_logs_white_ratio(self) -> None:
+        """Issue #72 回归：动画遮挡超过快速重试窗(max_attempts)时，进入低频轻量白底复探直至画面稳住解锁，且诊断写入 white_ratio。"""
+        black = Image.new("RGB", (1280, 720), (10, 10, 10))
+        white_cards = Image.new("RGB", (1280, 720), (245, 245, 245))
+        calls = {"cap": 0}
+        diags: list[dict] = []
+        done_evt = threading.Event()
+        resolved_holder: dict = {}
+
+        class _Slot3Ocr:
+            def recognize_text(self, _crop, single_line=False):
+                return {"ok": True, "lines": ["弹跳专注", "消耗所有精力，训练主力获得弹跳+48", "60"]}
+
+        st = sm.make_initial_state()
+        st["gasha_is_continue"] = True
+        st["gasha_pool_stale"] = True
+        st["gasha_chain_event_seq"] = 15
+        st["gasha_dirty_slots"] = {3}
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 30140, "price": 60, "mates": 1},
+            {"idx": 2, "cfg_id": 30311, "price": 80, "mates": 1},
+            {"idx": 3, "cfg_id": 30056, "price": 100, "mates": 0},
+        ]
+
+        def _cap():
+            calls["cap"] += 1
+            # 前 4 帧全黑（超过 max_attempts=2 快速窗），第 5 帧在 stale_probe 阶段恢复白底卡片
+            return black if calls["cap"] <= 4 else white_cards
+
+        ctrl = gvp.GachaChainAutoCaptureController(
+            on_resolved=lambda seq, gl, _m: (resolved_holder.update(seq=seq, glist=gl), done_evt.set()),
+            on_diag=lambda d: diags.append(d),
+            is_event_still_pending=lambda s: st["gasha_pool_stale"] and st["gasha_chain_event_seq"] == s,
+            get_parse_context=lambda _s: (list(st["gashapon_list"]), set(st["gasha_dirty_slots"])),
+            capture_fn=_cap,
+            ocr_engine=_Slot3Ocr(),
+            initial_delay_sec=0.0,
+            retry_delay_sec=0.01,
+            max_attempts=2,
+            stale_probe_attempts=4,
+            stale_probe_interval_sec=0.01,
+        )
+        try:
+            self.assertTrue(ctrl.trigger_for_event(15))
+            self.assertTrue(done_evt.wait(timeout=2.0))
+            self.assertEqual(calls["cap"], 5)
+            self.assertEqual([g["cfg_id"] for g in resolved_holder["glist"]], [30140, 30311, 109])
+            # 首帧 not_gacha_card_scene 诊断必须记录白底率 wr= 而非空冒号
+            self.assertEqual(diags[0]["reason"], "not_gacha_card_scene")
+            self.assertTrue(all("wr=" in cr for cr in diags[0]["card_reasons"]))
+            self.assertIn("ts", diags[0])
+        finally:
+            ctrl.close()
+
+    def test_issue72_incremental_unknown_slot_fallback_and_30311_catalog(self) -> None:
+        """Issue #72 回归：1) 雪原紫卡 30311「高端购物」全链路识别与估值；2) 增量模式单槽未收录新卡在末尾降级不连坐已知 2 卡。"""
+        import coach_catalogs as cc
+        import ev_engine as ev
+
+        # 1) 30311 目录、+12/+24 升阶反解与 OCR 匹配
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30311), (30311, 0))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30323), (30311, 1))
+        self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30335), (30311, 2))
+        r_30311 = gvp.match_gacha_card_from_text(
+            ["高端购物", "步行街金色和彩色扭蛋出现概率+5%，扭蛋价格+15。队友属性中幅提升", "80"],
+            tier_color="purple",
+        )
+        self.assertTrue(r_30311["matched"])
+        self.assertEqual(r_30311["cfg_id"], 30311)
+        self.assertEqual(r_30311["price"], 80)
+
+        # 2) 增量模式单槽未收录新卡：allow_partial_unknown_fallback=True 时保留已知槽 1/2，槽 3 标 visual_unknown
+        white_cards = Image.new("RGB", (1280, 720), (245, 245, 245))
+
+        class _UnknownNewCardOcr:
+            def recognize_text(self, _crop, single_line=False):
+                return {"ok": True, "lines": ["神秘雪原新蛋", "神秘未知效果说明文字", "80"]}
+
+        base_pool = [
+            {"idx": 1, "cfg_id": 30140, "price": 60, "mates": 1},
+            {"idx": 2, "cfg_id": 30311, "price": 80, "mates": 1},
+            {"idx": 3, "cfg_id": 30056, "price": 100, "mates": 0},
+        ]
+        # 严格模式仍返回 False（确保快速窗内先重试防半帧误判）
+        res_strict = gvp.parse_gacha_chain_frame(
+            white_cards,
+            ocr_engine=_UnknownNewCardOcr(),
+            base_pool=base_pool,
+            target_slots={3},
+            allow_partial_unknown_fallback=False,
+        )
+        self.assertFalse(res_strict["ok"])
+        # 降级兜底模式解锁另外 2 张已知卡，槽 3 标记 visual_unknown 不抢头标
+        res_fb = gvp.parse_gacha_chain_frame(
+            white_cards,
+            ocr_engine=_UnknownNewCardOcr(),
+            base_pool=base_pool,
+            target_slots={3},
+            allow_partial_unknown_fallback=True,
+        )
+        self.assertTrue(res_fb["ok"])
+        self.assertEqual(res_fb["reason"], "partial_unknown_fallback")
+        self.assertEqual([g["cfg_id"] for g in res_fb["gashapon_list"][:2]], [30140, 30311])
+        unk_slot = res_fb["gashapon_list"][2]
+        self.assertTrue((unk_slot.get("visual_override") or {}).get("visual_unknown"))
+        st_b = sm.make_initial_state()
+        st_b["chapter_cfg_id"] = 6
+        _, eff_vo, is_unk = ev.resolve_blizzard_gasha_effective_entry(
+            unk_slot["cfg_id"], st_b, unk_slot["visual_override"]
+        )
+        self.assertTrue(is_unk)
+        self.assertIn("未收录", str((eff_vo or {}).get("short") or ""))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,7 +44,17 @@ export const state = {
   compatTargetPos: "",
   compatSlotA: null,
   compatSlotB: null,
-  compatSubMode: "forward",
+  compatSubMode: "plan",
+  compatPlanCrossMode: "score", // "score"（吃高相性·可托管） | "apt"（洗主力位适性·须手操）
+  compatPlanOnlyOwned: false,
+  compatPlanFocusIds: [],       // 轻量「同时在养」兼顾主力 ID 列表（最多 5 人，持久化至 localStorage）
+  compatPlanHelperOverrides: {},// { "<coreId>:<group>:<crossMode>:<partnerId>": helperCharId }
+  compatPlanShowAllSame: false,
+  compatPlanShowAllCross: false,
+  compatBreedCarrierId: 0,
+  compatBreedTargetPos: "",
+  compatBreedTargetIds: [],
+  compatBreedFilter: "ALL",
   compatFwdSearch: "",
   compatFwdPos: "ALL",
   compatFwdOnlyOwned: false,

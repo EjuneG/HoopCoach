@@ -93,6 +93,7 @@ from hud_badges import (
     HUD_SKY_BLUE_RGB,
     HUD_TEXT_INK,
     PREDICT_YCJM02_TIMEOUT_SEC,
+    STORE_ITEM_RARITY_PALETTES,
     PredictiveViewState,
     build_badges_for_mode as shared_build_badges_for_mode,
     build_live_scan_badge_specs,
@@ -213,6 +214,7 @@ class BadgePillWindow:
         self.PangoCairo = PangoCairo
         self._gdk_display = gdk_display
         self.style_key = "best"
+        self._item_rarity = ""
         self._left_markup = ""
         self._right_markup = ""
         self._with_tail = False
@@ -374,6 +376,7 @@ class BadgePillWindow:
 
         pal = self.ACCENT_PALETTES.get(self.style_key, self.ACCENT_PALETTES["second"])
         g_top, g_bot, border_rgba, _, _ = pal
+        r_pal = STORE_ITEM_RARITY_PALETTES.get(self._item_rarity) if has_right else None
 
         # 1. 轻巧 2px 硬偏移漫画贴纸阴影 (#142342)
         cr.save()
@@ -382,7 +385,7 @@ class BadgePillWindow:
         cr.fill()
         cr.restore()
 
-        # 2. 画纸奶白主体底板 (#F8FCFF)
+        # 2. 画纸奶白主体底板（保持统一奶白底，不与左侧行动色块撞色）
         _card_path(x0, y0)
         cr.set_source_rgba(HUD_PAPER_RGB[0], HUD_PAPER_RGB[1], HUD_PAPER_RGB[2], 0.99)
         cr.fill_preserve()
@@ -419,10 +422,28 @@ class BadgePillWindow:
             cr.set_source_rgba(trim_rgb[0], trim_rgb[1], trim_rgb[2], 0.96)
             cr.fill()
 
+        if has_right and r_pal is not None:
+            bar_h = 3.0
+            ac_rgb = r_pal["accent_rgb"]
+            cr.new_path()
+            cr.move_to(slant_bot_x - 1.0, y0 + card_h - bar_h)
+            cr.line_to(x0 + card_w + 2.0, y0 + card_h - bar_h)
+            cr.line_to(x0 + card_w + 2.0, y0 + card_h + 2.0)
+            cr.line_to(slant_bot_x - 2.0, y0 + card_h + 2.0)
+            cr.close_path()
+            cr.set_source_rgba(ac_rgb[0], ac_rgb[1], ac_rgb[2], 0.94)
+            cr.fill()
+
         if has_right:
             slope = max(6.0, slant * 0.85)
             right_edge = x0 + card_w
-            for offset_r, thick, alpha in ((5.5, 3.8, 0.11), (13.0, 2.4, 0.08), (19.5, 1.5, 0.055)):
+            line_rgb = r_pal["accent_rgb"] if r_pal else g_top
+            stripe_specs = (
+                ((5.5, 3.8, 0.13), (13.0, 2.4, 0.085), (19.5, 1.5, 0.055))
+                if r_pal
+                else ((5.5, 3.8, 0.11), (13.0, 2.4, 0.08), (19.5, 1.5, 0.055))
+            )
+            for offset_r, thick, alpha in stripe_specs:
                 tx_s = right_edge - offset_r + slope * 0.35
                 bx_s = right_edge - offset_r - slope * 0.65
                 cr.new_path()
@@ -431,7 +452,7 @@ class BadgePillWindow:
                 cr.line_to(bx_s + thick, y0 + card_h + 2)
                 cr.line_to(bx_s, y0 + card_h + 2)
                 cr.close_path()
-                cr.set_source_rgba(g_top[0], g_top[1], g_top[2], alpha)
+                cr.set_source_rgba(line_rgb[0], line_rgb[1], line_rgb[2], alpha)
                 cr.fill()
         cr.restore()
 
@@ -480,26 +501,32 @@ class BadgePillWindow:
         right_markup: str = "",
         with_tail: bool = False,
         font_scale: float = 1.0,
+        item_rarity: str = "",
     ) -> tuple[int, int]:
         """预计算同排居中贴纸的精确窗口像素尺寸 (pw, ph)，供 row_group 排布使用。"""
         if self._closing or not rect:
             return (40, 24)
         content_rect = compute_game_content_box(rect) or rect
         gh = content_rect[3]
+        rarity_key = str(item_rarity or "").strip().lower()
+        if rarity_key not in STORE_ITEM_RARITY_PALETTES:
+            rarity_key = ""
         lm, rm = resolve_badge_markups(
             left_markup=left_markup,
             right_markup=right_markup,
             markup=markup,
             style_key=style_key,
+            item_rarity=rarity_key,
         )
         base_pt = 14.2 if style_key == "best" else 13.0
         scale = max(0.82, min(1.32, (gh / 1080.0) * font_scale))
         f_pt = round(base_pt * scale, 1)
-        sig = (lm, rm, style_key, bool(with_tail), f_pt)
+        sig = (lm, rm, style_key, bool(with_tail), f_pt, rarity_key)
         if sig != self._render_sig:
             self._render_sig = sig
             self._prepared_dirty = True
             self.style_key = style_key
+            self._item_rarity = rarity_key
             self._left_markup = lm
             self._right_markup = rm
             self._with_tail = bool(with_tail)
@@ -526,23 +553,28 @@ class BadgePillWindow:
         font_scale: float = 1.0,
         left_of_box: tuple = None,
         override_box: Optional[tuple[int, int, int, int]] = None,
+        item_rarity: str = "",
     ) -> Optional[tuple[int, int, int, int]]:
         if self._closing or not rect:
             return None
         content_rect = compute_game_content_box(rect) or rect
         gx, gy, gw, gh = content_rect
+        rarity_key = str(item_rarity or "").strip().lower()
+        if rarity_key not in STORE_ITEM_RARITY_PALETTES:
+            rarity_key = ""
         lm, rm = resolve_badge_markups(
             left_markup=left_markup,
             right_markup=right_markup,
             markup=markup,
             style_key=style_key,
+            item_rarity=rarity_key,
         )
 
         base_pt = 14.2 if style_key == "best" else 13.0
         scale = max(0.82, min(1.32, (gh / 1080.0) * font_scale))
         f_pt = round(base_pt * scale, 1)
 
-        sig = (lm, rm, style_key, bool(with_tail), f_pt)
+        sig = (lm, rm, style_key, bool(with_tail), f_pt, rarity_key)
         prepared_dirty = bool(getattr(self, "_prepared_dirty", False))
         self._prepared_dirty = False
         sig_changed = sig != self._render_sig
@@ -550,6 +582,7 @@ class BadgePillWindow:
         if sig_changed:
             self._render_sig = sig
             self.style_key = style_key
+            self._item_rarity = rarity_key
             self._left_markup = lm
             self._right_markup = rm
             self._with_tail = bool(with_tail)
@@ -985,21 +1018,42 @@ def measure_pregame_card_cairo(
     for it in equip_items:
         nm = _clean_pregame_text(str(it.get("name") or "")[:4])
         pref = _clean_pregame_text(str(it.get("pref") or "")[:1])
+        eq_id = int(it.get("id") or 0)
         is_b = bool(it.get("is_borrow", False))
+        is_assist_borrow = bool(is_b and (eq_id in (11010, 11004) or pref == "协"))
+        b_src_raw = str(it.get("borrow_source") or "").strip()
+        if is_b and b_src_raw not in ("history", "theory"):
+            has_lender = bool(str(it.get("borrow_lender") or "").strip() or (it.get("borrow_friends") or []))
+            b_src_raw = "history" if has_lender else "theory"
+        is_open_borrow = bool(is_b and b_src_raw == "theory" and not is_assist_borrow)
         is_act = bool(it.get("active", True))
-        icon_path = str(it.get("icon_path") or "")
+        icon_path = "" if is_open_borrow else str(it.get("icon_path") or "")
         has_icon = bool(
-            has_equip_icon_fn(icon_path, eq_icon_px)
-            if callable(has_equip_icon_fn)
-            else (icon_path and os.path.isfile(icon_path))
+            (not is_open_borrow)
+            and (
+                has_equip_icon_fn(icon_path, eq_icon_px)
+                if callable(has_equip_icon_fn)
+                else (icon_path and os.path.isfile(icon_path))
+            )
         )
 
-        fg_nm = "#047857" if is_b else (HUD_TEXT_INK if is_act else "#64748B")
-        wt_nm = "Bold" if (is_b or is_act) else "Regular"
-        nm_mk = f"<span font_desc='Noto Sans CJK SC {wt_nm} {pt_eq}' foreground='{fg_nm}'>{html.escape(nm)}</span>"
+        if is_open_borrow:
+            display_nm = "+ 好友/协会自选"
+            fg_nm = "#475569"
+            wt_nm = "Medium"
+            tag_s = ""
+        else:
+            display_nm = nm
+            fg_nm = "#047857" if is_b else (HUD_TEXT_INK if is_act else "#64748B")
+            wt_nm = "Bold" if (is_b or is_act) else "Regular"
+            tag_s = (
+                ("借用" if is_assist_borrow else "借过")
+                if is_b
+                else (pref if (is_act and pref) else (f"{pref}·无技" if pref else "无技"))
+            )
+        nm_mk = f"<span font_desc='Noto Sans CJK SC {wt_nm} {pt_eq}' foreground='{fg_nm}'>{html.escape(display_nm)}</span>"
         nw_e, nh_e = _m_markup(nm_mk)
 
-        tag_s = "借" if is_b else (pref if (is_act and pref) else (f"{pref}·无技" if pref else "无技"))
         tag_mk_e = ""
         tw_e, th_e, tbox_w = 0, 0, 0
         s_bg, s_bd, s_fg = (238, 244, 255), (191, 211, 248), "#334155"
@@ -1019,17 +1073,22 @@ def measure_pregame_card_cairo(
             tw_e, th_e = _m_markup(tag_mk_e)
             tbox_w = max(stat_box_w, tw_e + int(round(6 * scale)))
 
-        chip_w = (
-            eq_pad_l
-            + (eq_icon_px + eq_inner_gap if has_icon else 0)
-            + (tbox_w + int(round(4 * scale)) if (is_b and tag_s) else 0)
-            + nw_e
-            + (int(round(5 * scale)) + tbox_w if (not is_b and tag_s) else 0)
-            + eq_pad_r
-        )
+        if is_open_borrow:
+            open_pad = int(round(3 * scale))
+            chip_w = eq_pad_l + open_pad + nw_e + open_pad + eq_pad_r
+        else:
+            chip_w = (
+                eq_pad_l
+                + (eq_icon_px + eq_inner_gap if has_icon else 0)
+                + (tbox_w + int(round(4 * scale)) if (is_b and tag_s) else 0)
+                + nw_e
+                + (int(round(5 * scale)) + tbox_w if (not is_b and tag_s) else 0)
+                + eq_pad_r
+            )
         measured_eqs.append({
             "icon_path": icon_path if has_icon else "",
             "is_borrow": is_b,
+            "is_open_borrow": is_open_borrow,
             "active": is_act,
             "nm_mk": nm_mk,
             "nw": nw_e,
@@ -1046,6 +1105,26 @@ def measure_pregame_card_cairo(
         total_eq_w += chip_w
     if measured_eqs:
         total_eq_w += eq_gap * (len(measured_eqs) - 1) + pad_x * 2
+
+    # 极轻 1 行历史曾借备选（仅展示真实借过记录，不放理论推荐以免误导）
+    raw_borrow_alts = [
+        a for a in (card.get("borrow_alts") or [])
+        if isinstance(a, dict)
+        and _clean_pregame_text(a.get("name") or "")
+        and str(a.get("borrow_source") or "") == "history"
+    ][:2]
+    borrow_alts_mk = ""
+    borrow_alts_w, borrow_alts_h = 0, 0
+    if raw_borrow_alts:
+        alt_parts = [f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#64748B'>备借（借过）：</span>"]
+        for idx_a, a in enumerate(raw_borrow_alts):
+            if idx_a > 0:
+                alt_parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#94A3B8'>  ›  </span>")
+            anm = _clean_pregame_text(str(a.get("name") or "")[:6])
+            alt_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='#047857'>{html.escape(anm)}</span>")
+        borrow_alts_mk = "".join(alt_parts)
+        borrow_alts_w, borrow_alts_h = _m_markup(borrow_alts_mk)
+        total_eq_w = max(total_eq_w, pad_x * 2 + borrow_alts_w)
 
     # 底栏（通用推荐 / 星愿 + 可选提醒；已移除过时的配装阵型展示）
     wish_short = _clean_pregame_text(card.get("wish_short") or "")
@@ -1128,6 +1207,12 @@ def measure_pregame_card_cairo(
         eq_y = cur_y
         cur_y += eq_h
 
+    borrow_alts_y = 0
+    if borrow_alts_mk:
+        cur_y += int(round(5 * scale))
+        borrow_alts_y = cur_y
+        cur_y += max(int(round(16 * scale)), borrow_alts_h + 2)
+
     cur_y += body_pad_bot
     has_footer = bool(foot_mk or measured_alerts)
     footer_y = cur_y
@@ -1193,6 +1278,9 @@ def measure_pregame_card_cairo(
         "eq_inner_gap": eq_inner_gap,
         "stat_box_h": stat_box_h,
         "measured_eqs": measured_eqs,
+        "borrow_alts_mk": borrow_alts_mk,
+        "borrow_alts_y": borrow_alts_y,
+        "borrow_alts_h": borrow_alts_h,
         "has_footer": has_footer,
         "footer_y": footer_y,
         "footer_line_h": footer_line_h,
@@ -1429,20 +1517,37 @@ def draw_pregame_card_cairo(
         for me in measured_eqs:
             cw = float(me["chip_w"])
             _cairo_rounded_rect_path(cr, ex, ey, cw, eq_h, eq_rad)
-            if me["is_borrow"]:
+            is_ob = bool(me.get("is_open_borrow", False))
+            if is_ob:
+                cr.set_source_rgba(248 / 255.0, 250 / 255.0, 252 / 255.0, 1.0)
+                cr.fill_preserve()
+                cr.save()
+                cr.set_source_rgba(148 / 255.0, 163 / 255.0, 184 / 255.0, 1.0)
+                cr.set_line_width(1.0)
+                cr.set_dash([3.5 * scale, 2.5 * scale])
+                cr.stroke()
+                cr.restore()
+                _show_mk(me["nm_mk"], ex + (cw - float(me["nw"])) * 0.5, ey + (eq_h - me["nh"]) * 0.5 - 0.5)
+                ex += cw + step_gap
+                continue
+            elif me["is_borrow"]:
                 cr.set_source_rgba(236 / 255.0, 253 / 255.0, 245 / 255.0, 1.0)
                 cr.fill_preserve()
                 cr.set_source_rgba(110 / 255.0, 231 / 255.0, 183 / 255.0, 1.0)
+                cr.set_line_width(1.0)
+                cr.stroke()
             elif me["active"]:
                 cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
                 cr.fill_preserve()
                 cr.set_source_rgba(203 / 255.0, 216 / 255.0, 240 / 255.0, 1.0)
+                cr.set_line_width(1.0)
+                cr.stroke()
             else:
                 cr.set_source_rgba(241 / 255.0, 245 / 255.0, 249 / 255.0, 1.0)
                 cr.fill_preserve()
                 cr.set_source_rgba(203 / 255.0, 213 / 255.0, 225 / 255.0, 1.0)
-            cr.set_line_width(1.0)
-            cr.stroke()
+                cr.set_line_width(1.0)
+                cr.stroke()
 
             cx = ex + eq_pad_l
             if me["icon_path"] and callable(get_equip_pixbuf_fn) and gdk_mod is not None:
@@ -1484,6 +1589,13 @@ def draw_pregame_card_cairo(
                 _show_mk(me["tag_mk"], cx + (tbw - me["tw"]) * 0.5, tby + (stat_box_h - me["th"]) * 0.5 - 0.5)
 
             ex += cw + step_gap
+
+    if layout.get("borrow_alts_mk"):
+        _show_mk(
+            layout["borrow_alts_mk"],
+            x0 + pad_x,
+            y0 + float(layout["borrow_alts_y"]) + max(0.0, (16.0 * scale - float(layout.get("borrow_alts_h") or 0.0)) * 0.5),
+        )
 
     # 7. 底栏（阵型 ｜ 星愿 + 可选提醒）
     if layout["has_footer"]:
@@ -2007,6 +2119,7 @@ class FloatingHUD(HUDControllerBase):
                         right_markup=sp.get("right", ""),
                         with_tail=bool(sp.get("tail", False)),
                         font_scale=float(sp.get("font_scale", 1.0)),
+                        item_rarity=str(sp.get("item_rarity") or ""),
                     )
                     sizes.append((pw, ph))
                 first_sp = active_specs[grp_indices[0]]
@@ -2040,6 +2153,7 @@ class FloatingHUD(HUDControllerBase):
                     font_scale=float(sp.get("font_scale", 1.0)),
                     left_of_box=(prev_box if sp.get("left_of_prev") else None),
                     override_box=override_boxes.get(idx),
+                    item_rarity=str(sp.get("item_rarity") or ""),
                 )
             else:
                 pill.hide_pill()
@@ -2082,6 +2196,7 @@ class FloatingHUD(HUDControllerBase):
             card.get("char_name"),
             len(card.get("rows") or ()),
             len(card.get("equip_items") or ()),
+            len(card.get("borrow_alts") or ()),
             card.get("formation_short"),
             card.get("wish_short"),
             len(card.get("alerts") or ()),
@@ -5194,6 +5309,32 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             is_wd_out=is_wd_out,
         )
 
+    _HUD_SLOW_FRAME_MS = 150.0
+
+    def _log_slow_ev_frame(fn_label: str, st_obj: dict, elapsed_ms: float) -> None:
+        er = int((st_obj or {}).get("exp_round") or (st_obj or {}).get("round") or 0)
+        gold = int((st_obj or {}).get("gold", 0) or 0)
+        shelf_cnt = len((st_obj or {}).get("store_items") or [])
+        print(
+            f"🐢 [HUD慢帧] {fn_label} R{er} 金{gold} 货架{shelf_cnt}件 耗时{elapsed_ms:.1f}ms"
+        )
+
+    def _timed_score_training_turn(st_obj: dict, cmds_obj: list, strat_obj: dict):
+        t0_ev = time.perf_counter()
+        res_ev = score_training_turn(st_obj, cmds_obj, strat_obj)
+        el_ms = (time.perf_counter() - t0_ev) * 1000.0
+        if el_ms > _HUD_SLOW_FRAME_MS:
+            _log_slow_ev_frame("score_training_turn", st_obj, el_ms)
+        return res_ev
+
+    def _timed_evaluate_weekend_and_shop(st_obj: dict, strat_obj: dict, **kwargs):
+        t0_ev = time.perf_counter()
+        res_ev = evaluate_weekend_and_shop(st_obj, strat_obj, **kwargs)
+        el_ms = (time.perf_counter() - t0_ev) * 1000.0
+        if el_ms > _HUD_SLOW_FRAME_MS:
+            _log_slow_ev_frame("evaluate_weekend_and_shop", st_obj, el_ms)
+        return res_ev
+
     def recompute_current_scene_for_config(new_cfg: dict):
         nonlocal hud_cfg, hud_cfg_mtime, strategy, strategy_name
         hud_cfg = new_cfg
@@ -5232,24 +5373,24 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 return
             if state.get("round_type") == 2 and (state.get("gashapon_list") or state.get("minigame_list") or state.get("weekend_train_cmds")):
                 invalidate_http_scorer()
-                wk_c = evaluate_weekend_and_shop(state, strategy)
+                wk_c = _timed_evaluate_weekend_and_shop(state, strategy)
                 if hud:
                     hud.render_weekend_advice(state, wk_c)
                 return
             if state.get("round_type", 1) == 1 and is_in_weekday_special_gasha(state):
                 invalidate_http_scorer()
-                wk_c = evaluate_weekend_and_shop(state, strategy)
+                wk_c = _timed_evaluate_weekend_and_shop(state, strategy)
                 if hud:
                     hud.render_weekend_advice(state, wk_c)
                 return
             if state.get("round_type", 1) == 1 and has_weekday_outing(state):
                 invalidate_http_scorer()
                 scored_c = (
-                    score_training_turn(state, last_train_cmds, strategy)
+                    _timed_score_training_turn(state, last_train_cmds, strategy)
                     if (last_train_cmds and len(last_train_cmds) == 6)
                     else None
                 )
-                wk_c = evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored_c)
+                wk_c = _timed_evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored_c)
                 if hud:
                     if scored_c and hasattr(hud, "_last_turn_scored"):
                         hud._last_turn_scored = scored_c
@@ -5262,7 +5403,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         hud.render_turn(state, scored_c, shop_tip_c, weekday_outing_wk=wk_c)
                 return
             if state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6:
-                scored_c = score_training_turn(state, last_train_cmds, strategy)
+                scored_c = _timed_score_training_turn(state, last_train_cmds, strategy)
                 shop_tip_c = format_weekday_shop_tip(
                     state, best_ev=scored_c[0]["score"], strategy=strategy, scored_cmds=scored_c
                 )
@@ -5279,11 +5420,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     # 预先填充当前回合的底层训练/周末缓存（即使此刻叠加打开了商店或选技能弹窗，关弹窗瞬间也有完整数据可回显）
     try:
         if state.get("round_type") == 2 and last_wk_pos >= 0:
-            wk_init = evaluate_weekend_and_shop(state, strategy)
+            wk_init = _timed_evaluate_weekend_and_shop(state, strategy)
             if hud and hasattr(hud, "_last_wk_adv"):
                 hud._last_wk_adv = wk_init
         elif last_init_cmds and last_cmds_pos > last_train_req_pos:
-            scored_init = score_training_turn(state, last_init_cmds, strategy)
+            scored_init = _timed_score_training_turn(state, last_init_cmds, strategy)
             if hud and hasattr(hud, "_last_turn_scored"):
                 hud._last_turn_scored = scored_init
 
@@ -5316,20 +5457,20 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             if hud:
                 hud.render_story_choice(state, adv)
         elif state.get("round_type") == 2 and last_wk_pos >= 0:
-            wk_adv = evaluate_weekend_and_shop(state, strategy)
+            wk_adv = _timed_evaluate_weekend_and_shop(state, strategy)
             print_weekend_advice(state, wk_adv)
             if hud:
                 hud.render_weekend_advice(state, wk_adv)
         elif state.get("round_type", 1) == 1 and is_in_weekday_special_gasha(state):
-            wk_adv = evaluate_weekend_and_shop(state, strategy)
+            wk_adv = _timed_evaluate_weekend_and_shop(state, strategy)
             print_weekend_advice(state, wk_adv, title_prefix="🎁 【经理特惠扭蛋三选一】")
             if hud:
                 hud.render_weekend_advice(state, wk_adv)
         elif last_init_cmds and last_cmds_pos > last_train_req_pos:
-            scored = score_training_turn(state, last_init_cmds, strategy)
+            scored = _timed_score_training_turn(state, last_init_cmds, strategy)
             shop_tip = format_weekday_shop_tip(state, best_ev=scored[0]["score"], strategy=strategy, scored_cmds=scored)
             wk_init_wd = (
-                evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored)
+                _timed_evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored)
                 if has_weekday_outing(state)
                 else None
             )
@@ -5574,11 +5715,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 ev_seq_ocr, g_list_ocr, meta_ocr = ocr_payload
                 if apply_visual_gacha_pool_to_state(state, g_list_ocr, expected_event_seq=ev_seq_ocr):
                     scored_for_ocr = (
-                        score_training_turn(state, last_train_cmds, strategy)
+                        _timed_score_training_turn(state, last_train_cmds, strategy)
                         if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
                         else None
                     )
-                    wk_ocr = evaluate_weekend_and_shop(
+                    wk_ocr = _timed_evaluate_weekend_and_shop(
                         state,
                         strategy,
                         weekday_train_scored=scored_for_ocr,
@@ -5606,11 +5747,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         last_blz_meta = meta_b or {}
                 if blz_any_applied:
                     scored_for_blz = (
-                        score_training_turn(state, last_train_cmds, strategy)
+                        _timed_score_training_turn(state, last_train_cmds, strategy)
                         if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
                         else None
                     )
-                    wk_blz_ocr = evaluate_weekend_and_shop(
+                    wk_blz_ocr = _timed_evaluate_weekend_and_shop(
                         state,
                         strategy,
                         weekday_train_scored=scored_for_blz,
@@ -5689,11 +5830,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                                 print(f"[商店OCR跳过回写] id={iid_st} reason={rsn_skip}")
                 if store_any_applied:
                     scored_for_st = (
-                        score_training_turn(state, last_train_cmds, strategy)
+                        _timed_score_training_turn(state, last_train_cmds, strategy)
                         if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
                         else None
                     )
-                    wk_st_ocr = evaluate_weekend_and_shop(
+                    wk_st_ocr = _timed_evaluate_weekend_and_shop(
                         state,
                         strategy,
                         weekday_train_scored=scored_for_st,
@@ -5863,11 +6004,11 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     state.get("gasha_is_continue") or state.get("gasha_pool_stale")
                 ):
                     scored_for_ch = (
-                        score_training_turn(state, last_train_cmds, strategy)
+                        _timed_score_training_turn(state, last_train_cmds, strategy)
                         if (state.get("round_type", 1) == 1 and last_train_cmds and len(last_train_cmds) == 6)
                         else None
                     )
-                    wk_ch = evaluate_weekend_and_shop(
+                    wk_ch = _timed_evaluate_weekend_and_shop(
                         state,
                         strategy,
                         weekday_train_scored=scored_for_ch,
@@ -6096,7 +6237,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             or "edu_team_building_data" in tok
                             or "pending_team_building_list" in tok
                             or "edu_mini_games_state_data" in tok
-                            or ("edu_store_info" in tok and "items_data" in tok)
+                            or ("edu_store_info" in tok and ("items_data" in tok or "item_restock_tbl" in tok))
                             or ("train_cmds" in tok and "train_cmds = {}" not in tok and bool(state.get("gashapon_list")))
                         )
                     ) or (
@@ -6143,9 +6284,13 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             }
                             pending_wk_eval = None
 
-                # 若当前正卡在一个写了一半的 [EDU_MODEL] 多行块上（例如 keep_store_open 后紧跟的 edu_store_info），
-                # 零等待顺手再追读最多 2 次，避免拆半包白等下一拍或先闪 1 帧旧角标
-                if line_cursor >= len(line_queue) and buf and extra_drain_passes < 2:
+                # 若当前正卡在一个写了一半的 [EDU_MODEL] 多行块上，或刚命中 keep_store_open=true 正等待紧跟的 edu_store_info，
+                # 零等待顺手再追读最多 2 次，尽快同拍吃进完整货架包，避免白等下一拍轮询
+                if (
+                    line_cursor >= len(line_queue)
+                    and (buf or float(state.get("_store_keep_open_sync_ts", 0.0) or 0.0) > 0.0)
+                    and extra_drain_passes < 2
+                ):
                     more_lines, partial_line = read_complete_log_lines(f, partial_line)
                     extra_drain_passes += 1
                     if more_lines:
@@ -6155,7 +6300,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             if pending_wk_eval is not None:
                 is_sp_gasha_wd = is_in_weekday_special_gasha(state)
                 scored_for_wd = (
-                    score_training_turn(state, last_train_cmds, strategy)
+                    _timed_score_training_turn(state, last_train_cmds, strategy)
                     if (
                         not is_sp_gasha_wd
                         and state.get("round_type", 1) == 1
@@ -6164,7 +6309,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     )
                     else None
                 )
-                wk_adv = evaluate_weekend_and_shop(
+                wk_adv = _timed_evaluate_weekend_and_shop(
                     state,
                     strategy,
                     weekday_train_scored=scored_for_wd,
@@ -6207,9 +6352,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             elif pending_wd_eval is not None:
                 cmds_p = pending_wd_eval["cmds"]
                 is_shop_refresh_p = bool(pending_wd_eval.get("is_shop_refresh"))
-                scored_p = score_training_turn(state, cmds_p, strategy)
+                scored_p = _timed_score_training_turn(state, cmds_p, strategy)
                 wk_wd_turn_p = (
-                    evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored_p)
+                    _timed_evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored_p)
                     if has_weekday_outing(state)
                     else None
                 )

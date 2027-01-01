@@ -985,7 +985,7 @@ export function renderPlannerNotes(opts = {}) {
           </div>
           <div class="combo-head-right">
             <span class="combo-right-meta">${esc(rightMetaTxt)}</span>
-            <button type="button" class="mini-btn btn-combo-sandbox" data-combo-idx="${idx}" title="将这组笔记直接载入相性查询沙盒进行替换微调">进沙盒 →</button>
+            <button type="button" class="mini-btn btn-combo-sandbox" data-combo-idx="${idx}" title="将这组笔记直接载入笔记规划试算沙盒进行替换微调">进沙盒 →</button>
           </div>
         </div>
         <div class="combo-pair">
@@ -1074,12 +1074,26 @@ export function renderPlannerEquips(opts = {}) {
     ? `<span class="badge badge-cap-warn badge-compact" title="${esc(capWarnTip)}">${esc(capWarnShort)}</span>`
     : "";
 
+  const isAssistEquip = (it) => {
+    const eid = Number(it.id);
+    return eid === 11010 || eid === 11004 || String(it.preferred_training || "").trim() === "协助";
+  };
+  const isOpenBorrowItem = (it) => {
+    if (!isOwned || ownedEmptyFallback || !it.is_borrow || isAssistEquip(it)) return false;
+    const bFriends = Array.isArray(it.borrow_friends) ? it.borrow_friends.filter(Boolean) : [];
+    const bLender = it.borrow_lender || (bFriends.length ? bFriends[0] : "");
+    const bSource = it.borrow_source || (bLender ? "history" : "theory");
+    return bSource === "theory";
+  };
+
   const typeCounts = {};
   list.forEach((it) => {
-    const t = String(it.preferred_training || "通用").trim();
+    const t = isOpenBorrowItem(it) ? "自选" : String(it.preferred_training || "通用").trim();
     typeCounts[t] = (typeCounts[t] || 0) + 1;
   });
   const sortedTypes = Object.entries(typeCounts).sort((a, b) => {
+    if (a[0] === "自选") return 1;
+    if (b[0] === "自选") return -1;
     if (a[0] === "协助") return 1;
     if (b[0] === "协助") return -1;
     return b[1] - a[1];
@@ -1087,10 +1101,11 @@ export function renderPlannerEquips(opts = {}) {
   const shapeChipsHtml = sortedTypes.map(([t, cnt]) => (
     `<span class="equip-pattern-chip">${esc(t)} ×${cnt}</span>`
   )).join("");
-  const skillOkCount = list.filter((it) => it.skill_ok).length;
-  const allSkillOk = list.length > 0 && skillOkCount === list.length;
-  const skillSummaryHtml = list.length
-    ? `<span class="equip-pattern-status${allSkillOk ? "" : " is-warn"}">金技 ${skillOkCount}/${list.length} 生效</span>`
+  const concreteList = list.filter((it) => !isOpenBorrowItem(it));
+  const skillOkCount = concreteList.filter((it) => it.skill_ok).length;
+  const allSkillOk = concreteList.length > 0 && skillOkCount === concreteList.length;
+  const skillSummaryHtml = concreteList.length
+    ? `<span class="equip-pattern-status${allSkillOk ? "" : " is-warn"}">金技 ${skillOkCount}/${concreteList.length} 生效</span>`
     : "";
 
   const patHtml = list.length
@@ -1105,23 +1120,53 @@ export function renderPlannerEquips(opts = {}) {
       </div>
     `
     : (capWarnBadge ? `<div class="equip-pattern-bar"><div class="equip-pattern-left">${capWarnBadge}</div></div>` : "");
+  const borrowAlts = (isOwned && !ownedEmptyFallback && Array.isArray(eq.borrow_alternatives))
+    ? eq.borrow_alternatives.filter((a) => a && a.borrow_source === "history").slice(0, 2)
+    : [];
+  const borrowAltsHtml = borrowAlts.length
+    ? `<div class="equip-borrow-alts-bar">
+        <span class="equip-borrow-alts-label">备借（借过）</span>
+        <div class="equip-borrow-alts-chips">${borrowAlts.map((a) => {
+          const tip = `历史借过${a.borrow_lender ? `（${a.borrow_lender}）` : ""}，若对方未换卡可优先借用`;
+          return `<span class="equip-borrow-alt-chip is-history" title="${esc(tip)}">${esc(a.name)}${a.pref ? `·${esc(a.pref)}` : ""}</span>`;
+        }).join("")}</div>
+      </div>`
+    : "";
   swapContentSmoothly(host, () => {
     host.innerHTML = fallbackHint + patHtml + `<div class="equip-loadout-list">${list.map((it) => {
+      if (isOpenBorrowItem(it)) {
+        return `
+      <div class="equip-row-card borrow is-open-borrow">
+        <div class="equip-open-borrow-ico" aria-hidden="true">+</div>
+        <div class="equip-row-info">
+          <div class="equip-row-title">
+            <span>好友 / 协会自选借卡</span>
+            <span class="badge badge-equip-borrow-open">自选借卡</span>
+          </div>
+          <div class="equip-row-sub">选好前 4 张后，去好友或协会助战栏挑选高破且金技生效的 SSR 即可</div>
+        </div>
+      </div>
+    `;
+      }
       const bFriends = Array.isArray(it.borrow_friends) ? it.borrow_friends.filter(Boolean) : [];
       const bLender = it.borrow_lender || (bFriends.length ? bFriends[0] : "");
-      const borrowTitle = bFriends.length ? `可借好友：${bFriends.join("、")}` : "好友满破助战借用";
+      const isLamp = Number(it.id) === 11010;
+      const isLegacy = Number(it.id) === 11004;
+      const isAssist = isAssistEquip(it);
+      const borrowVerb = isAssist ? "借用" : "借过";
+      const borrowTitle = isAssist
+        ? (bFriends.length ? `版本核心协助卡 · 历史曾借：${bFriends.join("、")}` : "版本核心协助卡，优先在好友/协会栏借满破")
+        : (bFriends.length ? `历史借过好友：${bFriends.join("、")}（若对方已换卡可在好友/协会栏自选替补）` : "历史借过记录");
       const awakeNum = Number(it.awake_level || 0);
       const borrowBadge = it.is_borrow
-        ? `<span class="badge badge-equip-borrow" title="${esc(borrowTitle)}">${bLender ? `借满破 · 找 ${esc(bLender)}` : "借满破"}</span>`
+        ? `<span class="badge badge-equip-borrow" title="${esc(borrowTitle)}">${bLender ? `${borrowVerb} · 找 ${esc(bLender)}` : borrowVerb}</span>`
         : `<span class="equip-awake-tag${awakeNum >= 3 ? " is-high" : ""}">${awakeNum}觉</span>`;
       const extraLendersHint = (it.is_borrow && bFriends.length > 1)
-        ? ` · 可借：${bFriends.slice(0, 3).join(" / ")}`
+        ? ` · 借过：${bFriends.slice(0, 3).join(" / ")}`
         : "";
       const verifyBadge = it.needs_verify
         ? `<span class="equip-quiet-tag" title="${esc(it.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>`
         : "";
-      const isLamp = Number(it.id) === 11010;
-      const isLegacy = Number(it.id) === 11004;
       const lampBadge = isLamp
         ? `<span class="badge badge-ice" title="雪原剧本T0核心协助卡：3★解锁3/6/9建筑九宫格馈赠">❄️ 雪原核心${(it.is_borrow || awakeNum >= 3) ? " · 3★馈赠" : ""}</span>`
         : (isLegacy ? '<span class="equip-quiet-tag" title="东部老剧本专属协助卡，雪原育成请改带薪火之灯">旧赛季</span>' : "");
@@ -1147,6 +1192,6 @@ export function renderPlannerEquips(opts = {}) {
         </div>
       </div>
     `;
-    }).join("")}</div>`;
+    }).join("")}</div>${borrowAltsHtml}`;
   }, { immediate: Boolean(opts.immediate) });
 }

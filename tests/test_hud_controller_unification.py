@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1433,12 +1434,17 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertEqual(ev_reopen["mode"], "store")
 
     def test_store_repeat_buy_keep_store_open_restores_store_without_reopen_event(self):
-        """实机原地连买（_StepRepeatBuy）：进 110 瞬隐，全程不发 CloseUIView/OpenUIView store_view，切回状态 1/16 带 keep_store_open=true 必须立刻恢复 store。"""
+        """实机原地连买（_StepRepeatBuy）：进 110 瞬隐，切回状态 1/16 带 keep_store_open=true 后先挂货架同步锁防抢跑旧推荐 A，待紧跟的 edu_store_info 落地再一枪切回 store。"""
         st = live_coach.make_initial_state()
         st["chapter_cfg_id"] = 6
         st["ycjm_scene"] = "ycjm01"
         st["round"] = 7
         st["exp_round"] = 9
+        st["gold"] = 250
+        st["store_items"] = [
+            {"id": 31012, "num": 2, "price": 70, "orig_price": 70, "frozen": False, "restock_effect_pct": 15},
+            {"id": 31039, "num": 2, "price": 30, "orig_price": 30, "frozen": False, "restock_effect_pct": 0},
+        ]
         st["active_ui_views"] = {
             "ui.view.education.chapter.blizzard.edu_chapter_blizzard_train_view",
             "ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
@@ -1449,8 +1455,8 @@ class TestHudControllerUnification(unittest.TestCase):
 
         seq = [
             "[12-31 17:15:32]:[INFO][EDU_MODEL]_SwitchState 进入状态:    110    {",
-            "  buy_num = 1,",
-            "  store_item_id = 31112",
+            "  buy_num = 2,",
+            "  store_item_id = 31012",
             "}",
             "[12-31 17:15:32]:[INFO][UIManager] OpenUIView 1092942 true ui.view.education.chapter.blizzard.edu_chapter_blizzard_effect_animation_popup_view",
             "[12-31 17:15:32]:[INFO][UIManager] CloseUIView 1093020 ui.view.education.chapter.blizzard.edu_chapter_blizzard_effect_animation_popup_view TipsRoot",
@@ -1460,24 +1466,52 @@ class TestHudControllerUnification(unittest.TestCase):
             "  edu_common_effect_list = {},",
             "  keep_store_open = true,",
             "  show_store = false,",
-            "  store_reopen_item_id = 31112,",
+            "  store_reopen_item_id = 31012,",
             "}",
         ]
+        # 模拟实机锁数据期间先到一包仅含 currency_list 的半包（钱扣成 110，货架仍是旧的 31012 x2）
         modes = []
-        for ln in seq:
+        for idx_ln, ln in enumerate(seq):
             ev = live_coach.update_ui_state_from_line(st, ln)
             modes.append(ev["mode"])
-        # 进 110 到看到 keep_store_open=true 前全部保持 hidden，绝不闪出 ycjm01；命中 keep_store_open=true 立即回 store
-        self.assertTrue(all(m == "hidden" for m in modes[:10]), f"恢复前出现误切屏: {modes[:10]}")
-        self.assertEqual(modes[10], "store")
-        self.assertEqual(modes[-1], "store")
+            if idx_ln == 3:
+                live_coach.update_state_from_token(
+                    st,
+                    "[EDU_MODEL] 更新育成数据 {\n  currency_list = { {key = 1,value = 110} }\n}",
+                )
+        # 进 110 到 keep_store_open=true 落地前全程保持 hidden，绝不闪出 ycjm01，也不在 edu_store_info 到达前抢跑显示旧货架 A
+        self.assertTrue(all(m == "hidden" for m in modes), f"货架包到达前出现抢跑或误切屏: {modes}")
+        self.assertEqual(st["gold"], 110)
         self.assertTrue(st["store_open"])
+        self.assertGreater(float(st.get("_store_keep_open_sync_ts", 0.0) or 0.0), 0.0)
         self.assertIn(
             "ui.view.education.chapter.blizzard.edu_chapter_blizzard_store_view",
             st["active_ui_views"],
         )
 
-        # 比赛日（edu_state_id == 16）原地连买（含超 16 行多行参数表）同样零闪现并恢复 store
+        # 紧跟 UnlockData + 完整 edu_store_info 落地：立刻清零同步锁并切回 store，且货架已是最新态（31012 售罄）
+        live_coach.update_ui_state_from_line(st, "[12-31 17:15:32]:[INFO][EDU_MODEL]UnlockData 解锁育成数据")
+        live_coach.update_state_from_token(
+            st,
+            "[EDU_MODEL] 更新育成数据 {\n"
+            "  currency_list = { {key = 1,value = 110} },\n"
+            "  edu_store_info = {\n"
+            "    cur_buy_cnt = 9,\n"
+            "    edu_store_open_status = true,\n"
+            "    item_restock_tbl = { {key = 31012,value = 2} },\n"
+            "    items_data = {\n"
+            "      [1] = { edu_item_id = 31012, edu_item_num = 0, edu_item_price = { {key = 1,value = 70} }, frozen = false, restock_item_effect_percent = 15 },\n"
+            "      [2] = { edu_item_id = 31039, edu_item_num = 2, edu_item_price = { {key = 1,value = 30} }, frozen = false, restock_item_effect_percent = 0 }\n"
+            "    }\n"
+            "  }\n"
+            "}",
+        )
+        self.assertEqual(float(st.get("_store_keep_open_sync_ts", 0.0) or 0.0), 0.0)
+        self.assertEqual(live_coach.compute_active_hud_view_mode(st), "store")
+        avail_ids = [it["id"] for it in st["store_items"] if it["num"] > 0]
+        self.assertEqual(avail_ids, [31039])
+
+        # 比赛日（edu_state_id == 16）原地连买（含超 16 行多行参数表）同样零闪现并在超时兜底/新货架落地后恢复 store
         st_m = live_coach.make_initial_state()
         st_m["chapter_cfg_id"] = 6
         st_m["ycjm_scene"] = "ycjm01"
@@ -1502,10 +1536,14 @@ class TestHudControllerUnification(unittest.TestCase):
             "}",
         ]
         m_modes = [live_coach.update_ui_state_from_line(st_m, ln)["mode"] for ln in m_seq]
-        self.assertTrue(all(m == "hidden" for m in m_modes[:-3]), f"比赛日连买前误闪 match_ready: {m_modes}")
-        self.assertEqual(m_modes[-3], "store")
-        self.assertEqual(m_modes[-1], "store")
+        self.assertTrue(all(m == "hidden" for m in m_modes), f"比赛日连买货架同步前误闪 match_ready/store: {m_modes}")
         self.assertTrue(st_m["store_open"])
+        self.assertGreater(float(st_m.get("_store_keep_open_sync_ts", 0.0) or 0.0), 0.0)
+
+        # 验证极端无后续货架包时的安全超时兜底：过期后自愈回到 store，不卡死 hidden
+        st_m["_store_keep_open_sync_ts"] = time.monotonic() - 2.0
+        self.assertEqual(live_coach.compute_active_hud_view_mode(st_m), "store")
+        self.assertEqual(float(st_m.get("_store_keep_open_sync_ts", 0.0) or 0.0), 0.0)
 
         # 手动关闭商店后正常回到 match_ready
         ev_close = live_coach.update_ui_state_from_line(

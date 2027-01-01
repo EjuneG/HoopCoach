@@ -297,6 +297,7 @@ CHAR_PINYIN_HINTS: dict[int, str] = {
     1042: "yuanye yy tong t hongmeng hm",
     1045: "baishen bs shijiu sj shengshan ss",
     1046: "xiya xy aodaila adl shengshan ss",
+    1047: "rixiang rx xun x rixiangxun rxx hinata jun hongmeng hm",
 }
 
 
@@ -570,6 +571,8 @@ def _build_live_skills(st: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _build_live_shop_and_gasha(st: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """汇总实时商店货架与扭蛋池速览（含雪原有效词条翻译）。"""
+    import hud_badges
+
     store_out: list[dict[str, Any]] = []
     for raw_it in st.get("store_items") or ():
         if not isinstance(raw_it, dict):
@@ -581,6 +584,7 @@ def _build_live_shop_and_gasha(st: dict[str, Any]) -> tuple[list[dict[str, Any]]
         raw_name = str(meta.get("name") or f"商品#{iid}")
         disp_name = ev_primitives.clean_store_item_display_name(raw_name) or raw_name
         orig_p = raw_it.get("orig_price")
+        item_rarity = hud_badges.resolve_store_item_rarity(iid, name=disp_name, state=st)
         store_out.append({
             "id": iid,
             "name": disp_name,
@@ -589,6 +593,7 @@ def _build_live_shop_and_gasha(st: dict[str, Any]) -> tuple[list[dict[str, Any]]
             "orig_price": _opt_int(orig_p),
             "frozen": bool(raw_it.get("frozen", False)),
             "restock_pct": _safe_int(raw_it.get("restock_effect_pct"), 0),
+            "rarity": item_rarity,
         })
 
     gasha_items: list[dict[str, Any]] = []
@@ -912,6 +917,7 @@ class DashboardEngine:
             "stop_event": None,
             "thread": None,
             "session": None,
+            "pipeline": None,
             "lease_token": None,
             "finalized": False,
             "started_at": 0.0,
@@ -928,6 +934,7 @@ class DashboardEngine:
             "stop_event": None,
             "thread": None,
             "session": None,
+            "pipeline": None,
             "lease_token": None,
             "finalized": False,
             "started_at": 0.0,
@@ -946,6 +953,7 @@ class DashboardEngine:
             "stop_event": None,
             "thread": None,
             "session": None,
+            "pipeline": None,
             "lease_token": None,
             "finalized": False,
             "started_at": 0.0,
@@ -2321,7 +2329,11 @@ class DashboardEngine:
                 "gold_count": int(snap.get("gold_count") or 0),
                 "min_rank": int(snap.get("min_rank") or 6),
                 "continuity_broken": bool(snap.get("continuity_broken")),
+                "continuity_gap_short": str(snap.get("continuity_gap_short") or ""),
                 "mixed_order_detected": bool(snap.get("mixed_order_detected")),
+                "scroll_speed_warn": bool(snap.get("scroll_speed_warn")),
+                "draining_queue": bool(snap.get("draining_queue")),
+                "pending_frames": int(snap.get("pending_frames") or 0),
                 "three_lights": snap.get("three_lights") or {},
                 "ssr_count": int(snap.get("ssr_count") or 0),
                 "new_count": int(snap.get("new_count") or 0),
@@ -2596,12 +2608,21 @@ class DashboardEngine:
         gold_count = int(snap.get("gold_count") or tier_counts.get("gold") or 0)
         three_lights = snap.get("three_lights") or {}
         continuity_broken = bool(snap.get("continuity_broken"))
+        continuity_gap_short = str(snap.get("continuity_gap_short") or "")
         mixed_order_detected = bool(snap.get("mixed_order_detected"))
         order_warning = str(snap.get("order_warning") or "")
+        pipeline_obj = state_dict.get("pipeline")
+        pipe_metrics = pipeline_obj.get_metrics() if (pipeline_obj is not None and hasattr(pipeline_obj, "get_metrics")) else {}
+        scroll_speed_warn = bool(pipe_metrics.get("scroll_speed_warn"))
+        draining_queue = bool(pipe_metrics.get("draining_queue"))
+        pending_frames = int(pipe_metrics.get("pending_frames") or 0)
+        capture_fps = float(pipe_metrics.get("capture_fps") or 0.0)
         continuity_warning = ""
         for binfo in three_lights.values():
             if isinstance(binfo, dict) and binfo.get("continuity_warning"):
                 continuity_warning = str(binfo["continuity_warning"])
+                if not continuity_gap_short and binfo.get("continuity_gap_short"):
+                    continuity_gap_short = str(binfo["continuity_gap_short"])
                 break
 
         recent_cards: list[dict[str, Any]] = []
@@ -2673,23 +2694,31 @@ class DashboardEngine:
             elif continuity_broken:
                 phase_state = "warn"
                 phase_hint = continuity_warning or "滑太快出现断层，请往回微滚半行接上（接上后会自动恢复绿灯）。"
+            elif scroll_speed_warn and total_cards > 0:
+                phase_state = "scanning"
+                phase_hint = f"滑得略快，稍放缓一点更稳～（已扫 {tier_summary}）{ocr_lang_tip}"
             elif total_cards == 0:
                 phase_state = "scanning"
                 extra_newbie = "（新手首屏带金卡会顺手一起收）" if min_rank == 6 else ""
-                phase_hint = f"已开启【{mode_lbl}】高频跟拍！切回游戏先点【品质排序（降序）】，往下滑至露出{cutoff_lbl}即自动完成{extra_newbie}。{ocr_lang_tip}"
+                phase_hint = f"已开启【{mode_lbl}】高速跟拍！切回游戏先点【品质排序（降序）】，顺滑往下滚至露出{cutoff_lbl}即自动完成{extra_newbie}。{ocr_lang_tip}"
             elif active_view == "formation_train_note_select_view":
                 done_txt = f"已扫完【{'/'.join(green_buckets)}】栏；" if green_buckets else ""
                 phase_state = "scanning"
-                phase_hint = f"正在跟拍（{active_view_label} · {tier_summary}）：{done_txt}露{cutoff_lbl}即自动亮绿，可切下一栏或随时点「停止并保存」。{ocr_lang_tip}"
+                phase_hint = f"正在高速跟拍（{active_view_label} · {tier_summary}）：{done_txt}露{cutoff_lbl}即自动亮绿，可切下一栏或随时点「停止并保存」。{ocr_lang_tip}"
             else:
                 phase_state = "scanning"
-                phase_hint = f"正在跟拍（{active_view_label or '笔记页'} · {tier_summary}）：往下滑至露出{cutoff_lbl}即自动完成，或随时点「停止并保存」。{ocr_lang_tip}"
+                phase_hint = f"正在高速跟拍（{active_view_label or '笔记页'} · {tier_summary}）：顺滑往下滚至露出{cutoff_lbl}即自动完成，或随时点「停止并保存」。{ocr_lang_tip}"
         else:
             if commit_res and commit_res.get("ok") and (
                 total_cards > 0 or bool(green_buckets) or int(snap.get("detail_updates_count") or 0) > 0
             ):
                 phase_state = "done"
-                done_txt = f"（核验完整：{'/'.join(green_buckets)}）" if green_buckets else "（安全增量入库）"
+                if green_buckets:
+                    done_txt = f"（核验完整：{'/'.join(green_buckets)}）"
+                elif continuity_broken:
+                    done_txt = "（已安全补录新增/更新；因中途存在跳屏断层，暂保留旧卡防误删）"
+                else:
+                    done_txt = "（安全增量入库）"
                 if auto_stop_reason == "timeout":
                     phase_hint = f"跟拍已达时长上限并自动保存：{tier_summary}（我的 {counts.get('own', 0)} / 好友 {counts.get('friend', 0)} / 协会 {counts.get('guild', 0)} 本）{done_txt}，如需补扫其余栏位可重新开启跟拍。{ocr_lang_tip}"
                 elif auto_stop_reason == "bottom":
@@ -2731,8 +2760,13 @@ class DashboardEngine:
             "three_lights": three_lights,
             "continuity_broken": continuity_broken,
             "continuity_warning": continuity_warning,
+            "continuity_gap_short": continuity_gap_short,
             "mixed_order_detected": mixed_order_detected,
             "order_warning": order_warning,
+            "scroll_speed_warn": scroll_speed_warn,
+            "draining_queue": draining_queue,
+            "pending_frames": pending_frames,
+            "capture_fps": capture_fps,
             "recent_cards": recent_cards[:18],
             "auto_stopped": auto_stopped,
             "auto_stop_reason": auto_stop_reason,
@@ -2755,10 +2789,10 @@ class DashboardEngine:
         view_type: str = "auto",
         cur_main_actor_id: Optional[int] = None,
         min_rank: Optional[int] = None,
-        interval_sec: float = 0.15,
+        interval_sec: float = 0.045,
         max_duration_sec: float = 360.0,
     ) -> dict[str, Any]:
-        """开启笔记页后台高频只读跟拍（按用户品阶偏好：仅彩 / 默认彩+红 / 彩+红+金），并实时推送游戏内 HUD。"""
+        """开启笔记页后台 20+ FPS 高速异步只读跟拍（按用户品阶偏好：仅彩 / 默认彩+红 / 彩+红+金），并实时推送游戏内 HUD。"""
         try:
             import note_visual_scanner
             import screen_capture
@@ -2815,11 +2849,34 @@ class DashboardEngine:
                         debounce_ghost_cards=True,
                         async_ocr=True,
                     )
+                    cap_interval = max(0.025, min(0.50, float(interval_sec or 0.045)))
+                    vt = str(view_type or "auto").strip() or "auto"
+
+                    def _should_auto_stop(s) -> tuple[bool, str]:
+                        if (
+                            s.active_view == "train_note_main_view_v2"
+                            and s.is_bucket_authoritative("own")
+                            and len(s.buckets["own"].cards) >= 1
+                        ):
+                            own_bs = s.buckets["own"]
+                            return True, ("cutoff" if getattr(own_bs, "gold_boundary_seen", False) else "bottom")
+                        if (
+                            s.active_view == "formation_train_note_select_view"
+                            and all(s.is_bucket_authoritative(b) for b in ("own", "friend", "guild"))
+                        ):
+                            all_cut = all(
+                                getattr(s.buckets[b], "gold_boundary_seen", False)
+                                for b in ("own", "friend", "guild")
+                            )
+                            return True, ("cutoff" if all_cut else "bottom")
+                        return False, ""
+
                     self._note_live_scan.update({
                         "active": True,
                         "finalizing": False,
                         "stop_event": stop_evt,
                         "session": session,
+                        "pipeline": None,
                         "min_rank": use_min_rank,
                         "lease_token": lease_token,
                         "finalized": False,
@@ -2837,87 +2894,87 @@ class DashboardEngine:
                     my_token = lease_token
 
                     def _worker() -> None:
-                        poll = max(0.10, min(2.0, float(interval_sec or 0.15)))
-                        deadline = time.time() + max(15.0, float(max_duration_sec or 360.0))
-                        vt = str(view_type or "auto").strip() or "auto"
                         last_pub = time.monotonic()
+                        last_speed_warn = False
                         finalized_by_worker = False
+                        use_default_cap = bool(getattr(screen_capture.capture_game_frame, "_is_default_capture_fn", False))
+
                         try:
-                            while not stop_evt.is_set():
-                                t_loop = time.monotonic()
-                                if time.time() >= deadline:
-                                    finalized_by_worker = True
-                                    self._finalize_note_live_scan(
-                                        auto_stopped=True,
-                                        auto_stop_reason="timeout",
-                                        commit=True,
-                                        expected_token=my_token,
-                                    )
-                                    return
-                                try:
-                                    img = screen_capture.capture_game_frame()
-                                    need_pub = (time.monotonic() - last_pub) >= 1.2
-                                    if img is None:
-                                        with self._live_scan_lock:
-                                            if self._note_live_scan.get("lease_token") != my_token:
-                                                return
-                                            self._note_live_scan["last_error"] = "未检测到可见的《篮球少女》游戏窗口，请切到游戏笔记页。"
-                                            snap_now = self._build_note_live_snapshot(self._note_live_scan)
-                                        if need_pub:
-                                            self._publish_hud_live_scan("note", snap_now)
-                                            last_pub = time.monotonic()
-                                    else:
-                                        feed = session.feed_image(img, view_type=vt)
-                                        with self._live_scan_lock:
-                                            if self._note_live_scan.get("lease_token") != my_token:
-                                                return
-                                            self._note_live_scan["last_error"] = ""
-                                            if feed.get("valid"):
-                                                self._note_live_scan["valid_frames"] = int(self._note_live_scan.get("valid_frames") or 0) + 1
-                                            snap_now = self._build_note_live_snapshot(self._note_live_scan)
-                                        if feed.get("changed") or feed.get("continuity_broken") or feed.get("mixed_order_detected") or need_pub:
-                                            self._publish_hud_live_scan("note", snap_now)
-                                            last_pub = time.monotonic()
-                                        # 笔记背包露出金卡边界且未断层/未混排 -> 自动完成收尾！
-                                        if (
-                                            session.active_view == "train_note_main_view_v2"
-                                            and session.is_bucket_authoritative("own")
-                                            and len(session.buckets["own"].cards) >= 1
-                                        ):
-                                            own_bs = session.buckets["own"]
-                                            stop_rsn = "cutoff" if getattr(own_bs, "gold_boundary_seen", False) else "bottom"
-                                            finalized_by_worker = True
-                                            self._finalize_note_live_scan(
-                                                auto_stopped=True,
-                                                auto_stop_reason=stop_rsn,
-                                                commit=True,
-                                                expected_token=my_token,
-                                            )
-                                            return
-                                        # 选笔记三栏若三个桶全绿 -> 自动完成收尾！
-                                        if (
-                                            session.active_view == "formation_train_note_select_view"
-                                            and all(session.is_bucket_authoritative(b) for b in ("own", "friend", "guild"))
-                                        ):
-                                            all_cut = all(
-                                                getattr(session.buckets[b], "gold_boundary_seen", False)
-                                                for b in ("own", "friend", "guild")
-                                            )
-                                            stop_rsn = "cutoff" if all_cut else "bottom"
-                                            finalized_by_worker = True
-                                            self._finalize_note_live_scan(
-                                                auto_stopped=True,
-                                                auto_stop_reason=stop_rsn,
-                                                commit=True,
-                                                expected_token=my_token,
-                                            )
-                                            return
-                                except Exception as exc:
+                            with screen_capture.WindowCaptureSession() as cap_sess:
+                                def _capture_one():
+                                    if use_default_cap and getattr(screen_capture.capture_game_frame, "_is_default_capture_fn", False):
+                                        return cap_sess.capture()
+                                    return screen_capture.capture_game_frame()
+
+                                def _on_frame(feed: dict) -> None:
+                                    nonlocal last_pub
+                                    now_t = time.monotonic()
                                     with self._live_scan_lock:
-                                        if self._note_live_scan.get("lease_token") == my_token:
-                                            self._note_live_scan["last_error"] = f"跟拍帧异常：{exc}"
-                                sleep_left = max(0.03, poll - (time.monotonic() - t_loop))
-                                stop_evt.wait(sleep_left)
+                                        if self._note_live_scan.get("lease_token") != my_token:
+                                            return
+                                        self._note_live_scan["last_error"] = ""
+                                        if feed.get("valid"):
+                                            self._note_live_scan["valid_frames"] = int(self._note_live_scan.get("valid_frames") or 0) + 1
+                                        snap_now = self._build_note_live_snapshot(self._note_live_scan)
+                                    now_warn = bool(feed.get("continuity_broken") or feed.get("mixed_order_detected"))
+                                    need_pub = (now_t - last_pub) >= 0.8 or bool(snap_now.get("scroll_speed_warn"))
+                                    if feed.get("changed") or now_warn or need_pub:
+                                        self._publish_hud_live_scan("note", snap_now)
+                                        last_pub = now_t
+
+                                def _on_err(msg: str) -> None:
+                                    nonlocal last_pub
+                                    now_t = time.monotonic()
+                                    with self._live_scan_lock:
+                                        if self._note_live_scan.get("lease_token") != my_token:
+                                            return
+                                        self._note_live_scan["last_error"] = str(msg or "")
+                                        snap_now = self._build_note_live_snapshot(self._note_live_scan)
+                                    if (now_t - last_pub) >= 1.0:
+                                        self._publish_hud_live_scan("note", snap_now)
+                                        last_pub = now_t
+
+                                pipeline = note_visual_scanner.HighSpeedNoteScanPipeline(
+                                    session,
+                                    _capture_one,
+                                    view_type=vt,
+                                    capture_interval_sec=cap_interval,
+                                    max_duration_sec=max(15.0, float(max_duration_sec or 360.0)),
+                                    on_frame_result=_on_frame,
+                                    on_capture_error=_on_err,
+                                    should_auto_stop=_should_auto_stop,
+                                )
+                                with self._live_scan_lock:
+                                    if self._note_live_scan.get("lease_token") != my_token:
+                                        return
+                                    self._note_live_scan["pipeline"] = pipeline
+                                pipeline.start()
+
+                                while not stop_evt.is_set() and not pipeline._done_evt.is_set():
+                                    stop_evt.wait(0.15)
+                                    now_t = time.monotonic()
+                                    pm = pipeline.get_metrics()
+                                    sw = bool(pm.get("scroll_speed_warn"))
+                                    if sw != last_speed_warn or (now_t - last_pub) >= 1.0:
+                                        last_speed_warn = sw
+                                        with self._live_scan_lock:
+                                            if self._note_live_scan.get("lease_token") != my_token:
+                                                break
+                                            snap_hb = self._build_note_live_snapshot(self._note_live_scan)
+                                        self._publish_hud_live_scan("note", snap_hb)
+                                        last_pub = now_t
+
+                                auto_stopped_p, stop_reason_p = pipeline.stop_and_drain(drain=True, timeout=3.0)
+
+                            if auto_stopped_p and not stop_evt.is_set():
+                                finalized_by_worker = True
+                                self._finalize_note_live_scan(
+                                    auto_stopped=True,
+                                    auto_stop_reason=stop_reason_p or "cutoff",
+                                    commit=True,
+                                    expected_token=my_token,
+                                )
+                                return
                         finally:
                             if not finalized_by_worker and not stop_evt.is_set():
                                 self._finalize_note_live_scan(auto_stopped=False, commit=False, expected_token=my_token)
@@ -3003,6 +3060,7 @@ class DashboardEngine:
                 if self._note_live_scan.get("lease_token") == lease_token:
                     if commit_res is not None:
                         self._note_live_scan["commit_result"] = commit_res
+                    self._note_live_scan["pipeline"] = None
                     self._note_live_scan["finalized"] = True
                     self._note_live_scan["finalizing"] = False
                     self._note_live_scan["active"] = False
@@ -4080,21 +4138,14 @@ class DashboardEngine:
             nid_str = str(n.get("note_id") or "")
             last_seen = str(n.get("last_seen") or "")
             origin, synced_date = note_advisor.classify_note_origin(nid_str, last_seen)
-            pos_aptitudes = {}
-            for pcode in note_advisor.VALID_POS_CODES:
-                pa = note_advisor.get_note_position_aptitude(n, pcode)
-                if pa["has_apt"]:
-                    pos_aptitudes[pcode] = {
-                        "star": pa["star"],
-                        "known": bool(pa["known"]),
-                        "trig_prob": pa["trig_prob"],
-                    }
+            native_pos = self._char_pos_code(aid)
+            apt_info = note_advisor.extract_note_pos_aptitudes(n, native_pos)
             sp_info = note_advisor.get_note_superpower_info(n)
             return {
                 "note_id": nid_str,
                 "actor_id": aid,
                 "actor_name": n.get("actor_name") or cobj.get("short_name") or str(aid),
-                "pos": self._char_pos_code(aid),
+                "pos": native_pos,
                 "head": _head_url(aid, self.head_map),
                 "rank": int(n.get("rank") or 0),
                 "is_rainbow": int(n.get("rank") or 0) >= 7,
@@ -4119,7 +4170,9 @@ class DashboardEngine:
                 "stat_bonuses": n.get("stat_bonuses") or {},
                 "cap_bonuses": n.get("cap_bonuses") or {},
                 "position_sticker": str(n.get("position_sticker") or ""),
-                "pos_aptitudes": pos_aptitudes,
+                "pos_aptitudes": apt_info["pos_aptitudes"],
+                "cross_pos_codes": apt_info["cross_pos_codes"],
+                "is_cross_pos_note": apt_info["is_cross_pos_note"],
             }
 
         own_notes = [_serialize_note(n, "own") for n in own_notes_raw.values()]
@@ -4583,6 +4636,7 @@ class DashboardEngine:
                     "total_score": round(float(it.get("total_score") or 0), 1),
                     "cap_saved_rank": round(float(it.get("cap_saved_rank") or 0.0), 1),
                     "is_borrow": bool(it.get("is_borrow", False)),
+                    "borrow_source": str(it.get("borrow_source") or ""),
                     "borrow_lender": str(it.get("borrow_lender") or ""),
                     "borrow_friends": list(it.get("borrow_friends") or []),
                     "break_level": int(it.get("break_level") or oi.get("break_level") or 0),
@@ -4656,6 +4710,18 @@ class DashboardEngine:
                 "owned_pattern": eq_adv.get("owned_pattern") or {},
                 "owned_loadout": _fmt_loadout(eq_adv.get("owned_loadout") or []),
                 "owned_benched": _fmt_loadout(eq_adv.get("owned_benched") or []),
+                "borrow_alternatives": [
+                    {
+                        "id": int(a.get("id") or 0),
+                        "name": str(a.get("name") or ""),
+                        "pref": str(a.get("pref") or ""),
+                        "icon": str(a.get("icon") or ""),
+                        "borrow_source": str(a.get("borrow_source") or "theory"),
+                        "borrow_lender": str(a.get("borrow_lender") or ""),
+                    }
+                    for a in (eq_adv.get("borrow_alternatives") or [])[:2]
+                    if a.get("name")
+                ],
                 "bis_pattern": eq_adv.get("bis_pattern") or {},
                 "bis_loadout": _fmt_loadout(eq_adv.get("bis_loadout") or []),
                 "pvp_22_pattern": eq_adv.get("pvp_22_pattern") or {},
@@ -4775,17 +4841,22 @@ class DashboardEngine:
 
     def _compute_compatibility_data(self) -> dict:
         """
-        实际计算笔记相性查询全量数据包（由带指纹缓存的 get_compatibility_json_bytes / get_compatibility_data 驱动）：
-        - characters: 全 38 名已实装球员（含拼音首字母检索词、学校、位置、已拥有状态、自备最高/好友最高笔记摘要）
-        - rel_scores: 38×38 精确角色基础关系分矩阵（源自 inheritance_rules.json）
-        - rules: 档位门槛、单次触发词条区间与专属契合星级加分真值
-        - own_notes / borrowed_notes: 完整个人与好友笔记（含 harmony_targets）
-        - breeding: 黄金三角互哺圈、刷笔记枢纽榜与两步铺路反推链
+        实际计算笔记规划全量数据包（由带指纹缓存的 get_compatibility_json_bytes / get_compatibility_data 驱动）：
+        - characters: 全已实装球员（含拼音首字母检索词、学校、位置、已拥有状态、自备最高/好友最高笔记摘要）
+        - rel_scores: 精确角色基础关系分矩阵（源自 inheritance_rules.json）
+        - rules: 档位门槛、单次触发词条区间、位置适性触发率与专属契合星级加分真值
+        - own_notes / borrowed_notes: 完整个人与好友笔记（含 harmony_targets 与 pos_aptitudes / cross_pos_codes）
+        - is_empty_pool: 是否为空池冷启动状态（前端据此保持无状态 100% 可用配方推演）
         """
         note_pool = _safe_read_json(_get_note_pool_file(), {})
         box = self.get_box()
         own_notes = box.get("own_notes") or []
         bor_notes = box.get("borrowed_notes") or []
+        raw_owned_ids = [
+            int(x) for x in (note_pool.get("owned_actors") or [])
+            if int(x) in self.chars and self.chars[int(x)].get("released", True)
+        ]
+        is_empty_pool = (len(raw_owned_ids) == 0 and len(own_notes) == 0)
 
         best_bor_by_cid: dict[int, dict] = {}
         for n in bor_notes:
@@ -4814,6 +4885,7 @@ class DashboardEngine:
                 "en_name": raw_c.get("en_name", ""),
                 "aliases": list(raw_c.get("aliases") or []),
                 "school": raw_c.get("school", ""),
+                "edu_stream": raw_c.get("edu_stream", ""),
                 "pinyin": CHAR_PINYIN_HINTS.get(cid, ""),
                 "rec_stats": [int(s) for s in rec_ids],
                 "rec_stats_names": [STAT_NAMES.get(int(s), str(s)) for s in rec_ids],
@@ -4850,22 +4922,8 @@ class DashboardEngine:
             {"required_compatibility_score": 60, "min_triggered_entries": 5, "max_triggered_entries": 11},
         ]
 
-        breeding = note_advisor.compute_breeding_cycle_data(
-            self.chars, self.rules, self.rel_scores, note_pool
-        )
-        for item in breeding.get("hub_ranking") or []:
-            item["head"] = _head_url(item.get("actor_id"), self.head_map)
-        for tri in breeding.get("triangles") or []:
-            for mem in tri.get("members") or []:
-                mem["head"] = _head_url(mem.get("actor_id"), self.head_map)
-        for loop in breeding.get("same_pos_loops") or []:
-            for mem in loop.get("members") or []:
-                mem["head"] = _head_url(mem.get("actor_id"), self.head_map)
-        for st in breeding.get("stepping_stones") or []:
-            st["target_head"] = _head_url(st.get("target_id"), self.head_map)
-            st["bridge_head"] = _head_url(st.get("bridge_id"), self.head_map)
-
         return {
+            "is_empty_pool": is_empty_pool,
             "characters": characters,
             "rel_scores": rel_matrix,
             "rules": {
@@ -4882,7 +4940,6 @@ class DashboardEngine:
             },
             "own_notes": own_notes,
             "borrowed_notes": bor_notes,
-            "breeding": breeding,
             "revision_warning": note_advisor.NOTE_REVISION_WARNING,
         }
 
@@ -6394,7 +6451,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                             req_min_rank = cand_mr
                     except Exception:
                         pass
-                interval_sec = float(body.get("interval_sec") or 0.2)
+                interval_sec = float(body.get("interval_sec") or 0.045)
                 max_dur = float(body.get("max_duration_sec") or 150.0)
                 res = engine.start_note_live_scan(
                     view_type=view_type,

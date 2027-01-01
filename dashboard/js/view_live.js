@@ -653,8 +653,9 @@ function renderShopAndGashaSectionHtml(e, pref) {
           ${storeItems.map((it) => {
             const soldOut = Number(it.num || 0) <= 0;
             const discounted = it.orig_price != null && Number(it.orig_price) > Number(it.price);
+            const rarityKey = ["blue", "purple", "gold", "rainbow"].includes(it.rarity) ? ` rarity-${it.rarity}` : "";
             return `
-              <div class="live-shop-row${soldOut ? " is-soldout" : ""}">
+              <div class="live-shop-row${rarityKey}${soldOut ? " is-soldout" : ""}">
                 <span class="live-shop-name">${it.frozen ? "🧊 " : ""}${esc(it.name)}</span>
                 <span class="live-shop-meta">
                   ${discounted ? `<span class="live-shop-orig">${it.orig_price}</span>` : ""}

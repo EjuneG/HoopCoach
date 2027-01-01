@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Optional
 
+from coach_catalogs import get_active_focus
 from edu_state_machine import (
     get_ps_max,
     infer_exp_round,
@@ -446,6 +447,10 @@ def evaluate_weekend_and_shop(
     同步支持【野上泷平日额外出行（单日单动与今日训练/休息同尺比价）】以及【羽濑川/春澄触发「再买一个」连续扭蛋实时裁决】。
     """
     strategy = resolve_turn_strategy(strategy, state)
+    raw_strategy = strategy
+    if isinstance(strategy, dict) and "_focus_override" not in strategy:
+        strategy = dict(strategy)
+        strategy["_focus_override"] = get_active_focus(raw_strategy)
     ps = state.get("ps", 130)
     ps_cap = get_ps_max(state)
     gold = state.get("gold", 0)
@@ -535,7 +540,7 @@ def evaluate_weekend_and_shop(
         ) / 100.0
         gold_keep_unit_ev = round(min(0.60, max(0.24, marg_ref)), 3)
     scored_sat_trains = (
-        score_training_turn(state, state["weekend_train_cmds"], strategy)
+        score_training_turn(state, state["weekend_train_cmds"], raw_strategy)
         if has_weekend_train
         else []
     )

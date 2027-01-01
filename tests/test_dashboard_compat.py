@@ -52,10 +52,16 @@ class TestDashboardCompatibility(unittest.TestCase):
             for partner_id in (1002, 1007, 1011, 1030, 1046):
                 expected = 0 if core_id == partner_id else int(self.rel_scores[core_id].get(partner_id, 0))
                 self.assertEqual(rel_mat[str(core_id)][str(partner_id)], expected)
-        # 规则与黄金三角存在
+        # 规则完备且已移除旧版笨重 breeding / 黄金三角字段
         self.assertGreaterEqual(len(data["rules"]["harmony_levels"]), 6)
         self.assertGreaterEqual(len(data["rules"]["entry_triggers"]), 6)
-        self.assertGreater(len(data["breeding"]["triangles"]), 0)
+        self.assertIn("pos_apt", data["rules"])
+        self.assertIn("is_empty_pool", data)
+        self.assertNotIn("breeding", data)
+        for note in (data["own_notes"][:5] + data["borrowed_notes"][:5]):
+            self.assertIn("pos_aptitudes", note)
+            self.assertIn("cross_pos_codes", note)
+            self.assertIn("is_cross_pos_note", note)
 
     def test_note_activation_matches_evaluate_compatibility(self) -> None:
         # 1. 虚拟角色推演（2★契合）
@@ -95,18 +101,24 @@ class TestDashboardCompatibility(unittest.TestCase):
             self.assertEqual(len(data["characters"]), self.released_count)
             self.assertEqual(data["own_notes"], [])
             self.assertEqual(data["borrowed_notes"], [])
-            self.assertTrue(data["breeding"]["is_empty_pool"])
-            self.assertGreater(len(data["breeding"]["triangles"]), 0)
-            self.assertGreater(len(data["breeding"]["hub_ranking"]), 0)
-            self.assertGreater(len(data["breeding"]["same_pos_loops"]), 0)
-            for lp in data["breeding"]["same_pos_loops"]:
+            self.assertTrue(data["is_empty_pool"])
+            self.assertNotIn("breeding", data)
+
+            # CLI / 底层 compute_breeding_cycle_data 仍保持空池优雅降级且不再包含黄金三角
+            empty_br = na.compute_breeding_cycle_data(
+                self.chars, self.rules, self.rel_scores, {"owned_actors": [], "own_notes": {}, "borrowed_notes": {}}
+            )
+            self.assertTrue(empty_br["is_empty_pool"])
+            self.assertNotIn("triangles", empty_br)
+            self.assertGreater(len(empty_br["hub_ranking"]), 0)
+            self.assertGreater(len(empty_br["same_pos_loops"]), 0)
+            for lp in empty_br["same_pos_loops"]:
                 self.assertEqual(lp["status"], "reference")
                 self.assertIn(lp["pos"], na.SAME_POS_ORDER)
                 self.assertIn(lp["loop_type"], ("mutual_same_pos", "same_pos_core"))
                 self.assertIn("托管陪练位建议塞入目标角色", lp["support_tip"])
                 self.assertEqual(len(lp["members"]), 3)
                 for mem in lp["members"]:
-                    self.assertIn("head", mem)
                     self.assertIn("is_same_pos", mem)
 
             rev = self.engine.get_note_activation(actor_id=1002, harmony_star=0)
@@ -246,13 +258,105 @@ class TestDashboardCompatibility(unittest.TestCase):
         bad_txt = na.format_same_pos_loop_plan(self.chars, self.rules, self.rel_scores, custom_pool, pos_filter="XX")
         self.assertIn("无效的位置参数", bad_txt)
 
-        # 4. 校验 DashboardEngine.get_compatibility_data() 为 same_pos_loops 成员补全头像
-        data = self.engine.get_compatibility_data()
-        self.assertIn("same_pos_loops", data["breeding"])
-        self.assertGreater(len(data["breeding"]["same_pos_loops"]), 0)
-        for lp in data["breeding"]["same_pos_loops"]:
-            for mem in lp["members"]:
-                self.assertTrue(mem.get("head"), f"缺少头像 URL: {mem}")
+        # 4. 校验 analyze_breeding_cycle 已删黄金三角且不破坏 strategy_planner 枢纽/铺路正则提取
+        report = na.analyze_breeding_cycle(self.chars, self.rules, self.rel_scores, custom_pool)
+        self.assertNotIn("黄金三角", report)
+        try:
+            import strategy_planner as sp
+        except ImportError:
+            sp = None
+        if sp is not None:
+            hub_ids, _ = sp._extract_breeding_cycle_hub_ids(report, self.chars)
+            self.assertGreater(len(hub_ids), 0)
+
+    def test_cross_pos_note_activation_and_note_planner_frontend_contract(self) -> None:
+        # 1. 构造野上(PF)携带 SF 2★ 跨位适性的真实笔记，验证后端统一识别与单卡反查跨位匹配
+        pf_id = next(cid for cid, c in self.chars.items() if c.get("released", True) and na.normalize_pos_code(c.get("best_pos")) == "PF")
+        sf_ids = {cid for cid, c in self.chars.items() if c.get("released", True) and na.normalize_pos_code(c.get("best_pos")) == "SF"}
+        self.assertGreater(len(sf_ids), 0)
+
+        cross_note = {
+            "note_id": "cross_sf_test_001",
+            "actor_id": pf_id,
+            "actor_name": self.chars[pf_id]["short_name"],
+            "rank": 7,
+            "score": 560,
+            "entry_num": 12,
+            "precision_layer": "log_gt",
+            "harmony_targets": {},
+            "special_entries": [
+                {"entry_id": 208, "type": 3, "name": "小前适性", "star": 2},
+            ],
+        }
+        apt_info = na.extract_note_pos_aptitudes(cross_note, "PF")
+        self.assertTrue(apt_info["is_cross_pos_note"])
+        self.assertEqual(apt_info["cross_pos_codes"], ["SF"])
+        self.assertEqual(apt_info["pos_aptitudes"]["SF"]["star"], 2)
+
+        pool = {
+            "owned_actors": [pf_id, *list(sf_ids)[:3]],
+            "own_notes": {"cross_sf_test_001": cross_note},
+            "borrowed_notes": {},
+            "min_kept_rank": 5,
+        }
+        res = na.compute_single_note_activation_data("cross_sf_test_001", self.chars, self.rules, self.rel_scores, pool)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["target_note"]["is_cross_pos_note"])
+        self.assertEqual(res["target_note"]["cross_pos_codes"], ["SF"])
+        sf_rows = [r for r in res["static_rankings"] if r["char_id"] in sf_ids]
+        self.assertGreater(len(sf_rows), 0)
+        for row in sf_rows:
+            self.assertTrue(row["matches_target_native_pos"])
+            self.assertTrue(row["matches_cross_pos_apt"])
+            self.assertEqual(row["matched_pos_apt"]["star"], 2)
+        non_sf_rows = [r for r in res["static_rankings"] if r["pos"] != "SF"]
+        for row in non_sf_rows:
+            self.assertFalse(row["matches_cross_pos_apt"])
+
+        # 2. 校验前端笔记规划三子页与去黄金三角静态契约
+        with open(os.path.join(ROOT_DIR, "dashboard", "index.html"), encoding="utf-8") as f:
+            index_html = f.read()
+        with open(os.path.join(ROOT_DIR, "dashboard", "js", "state.js"), encoding="utf-8") as f:
+            state_js = f.read()
+        with open(os.path.join(ROOT_DIR, "dashboard", "js", "view_compat.js"), encoding="utf-8") as f:
+            compat_js = f.read()
+        with open(os.path.join(ROOT_DIR, "dashboard", "css", "views_compat.css"), encoding="utf-8") as f:
+            compat_css = f.read()
+
+        self.assertIn('>笔记规划<span class="nav-beta-tag">测试版</span></button>', index_html)
+        self.assertIn('class="compat-beta-badge"', index_html)
+        self.assertNotIn('>相性查询</button>', index_html)
+        self.assertIn('id="compat-pane-plan"', index_html)
+        self.assertIn('id="compat-pane-breed"', index_html)
+        self.assertIn('id="compat-rules-popover"', index_html)
+        self.assertNotIn('id="compat-pane-breeding"', index_html)
+        self.assertNotIn('compat-mode-desc', index_html)
+        self.assertIn('compatSubMode: "plan"', state_js)
+        self.assertIn('compatPlanCrossMode: "score"', state_js)
+        self.assertIn("compatPlanFocusIds:", state_js)
+        self.assertIn("compatPlanHelperOverrides:", state_js)
+        self.assertNotIn("compatPlanPosMode", state_js)
+        self.assertIn('compatBreedCarrierId:', state_js)
+        self.assertIn("renderNoteFarmingPlan", compat_js)
+        self.assertIn("renderNoteBreedingAdvisor", compat_js)
+        self.assertIn("_rankBreedHelpers", compat_js)
+        self.assertIn("_buildHelperPopoverChoices", compat_js)
+        self.assertIn("plan-group", compat_js)
+        self.assertIn("data-plan-cross", compat_js)
+        self.assertIn("plan-helper-popover", compat_js)
+        self.assertNotIn("renderCompatBreeding", compat_js)
+        self.assertNotIn("plan-sop-list", compat_js)
+        self.assertNotIn("Top2 裸分", compat_js)
+        self.assertNotIn("父母 A", compat_js)
+        self.assertNotIn("想喂下家", compat_js)
+        self.assertNotIn("专属契合 (501)", index_html)
+        self.assertNotIn(".triangle-grid", compat_css)
+        self.assertNotIn(".stepping-list", compat_css)
+
+        # 3. 校验 /api/compatibility 返回的 characters 含 edu_stream（供「刷笔记带谁」按流派快筛）
+        payload = self.engine.get_compatibility_data()
+        streams = {c.get("edu_stream") for c in payload["characters"] if c.get("edu_stream")}
+        self.assertIn("商店流", streams)
 
     def test_note_advisor_loop_plan_cli_smoke(self) -> None:
         script = os.path.join(SRC_DIR, "note_advisor.py")

@@ -1555,8 +1555,33 @@ def _build_borrow_lender_lookup(equip_pool: Optional[dict]) -> dict[int, list[di
     return ranked
 
 
-def _attach_borrow_lenders(loadout: list[dict], lender_lookup: dict[int, list[dict]]) -> list[dict]:
-    """为配装方案中的每件器材（尤其借用卡）透传可借大佬昵称 `borrow_lender` / `borrow_friends`。"""
+def _get_verified_history_borrow_cards(equip_pool: Optional[dict]) -> dict[int, dict]:
+    """
+    提取日志实锤借用过的历史器材池（排除未校准视觉偷拍 `visual_borrow_scan` 写入的条目）。
+    仅作借卡参考信号（不强制锁死，也不假定好友未换卡）。
+    """
+    out: dict[int, dict] = {}
+    if not isinstance(equip_pool, dict):
+        return out
+    for k, card in (equip_pool.get("borrowed_cards") or {}).items():
+        if not isinstance(card, dict):
+            continue
+        if str(card.get("source") or "").strip() == "visual_borrow_scan":
+            continue
+        cid = int(card.get("cfg_id") or (int(k) if str(k).isdigit() else 0))
+        if cid <= 0:
+            continue
+        out[cid] = dict(card)
+    return out
+
+
+def _attach_borrow_lenders(
+    loadout: list[dict],
+    lender_lookup: dict[int, list[dict]],
+    history_borrow_map: Optional[dict[int, dict]] = None,
+) -> list[dict]:
+    """为配装方案中的每件器材（尤其借用卡）透传可借大佬昵称 `borrow_lender` / `borrow_friends` 与来源分层 `borrow_source`。"""
+    hist_map = history_borrow_map if isinstance(history_borrow_map, dict) else {}
     out: list[dict] = []
     for item in loadout or []:
         if not isinstance(item, dict):
@@ -1572,6 +1597,12 @@ def _attach_borrow_lenders(loadout: list[dict], lender_lookup: dict[int, list[di
         cp["borrow_lender"] = display_names[0] if display_names else ""
         cp["borrow_friends"] = display_names
         cp["borrow_lender_details"] = lenders[:3]
+        if cp.get("is_borrow"):
+            cur_src = str(cp.get("borrow_source") or "").strip()
+            if cur_src not in ("history", "theory"):
+                cp["borrow_source"] = "history" if (cid in hist_map or bool(display_names)) else "theory"
+        else:
+            cp["borrow_source"] = ""
         out.append(cp)
     return out
 
@@ -2000,8 +2031,16 @@ def _pick_best_missing_ssr(
     owned_raw: dict,
     exclude_ids: set[int],
     prefer_stat: str = "",
+    *,
+    history_borrow_map: Optional[dict[int, dict]] = None,
+    min_floor_score: float = 0.0,
 ) -> Optional[dict]:
-    """从全图鉴激活金技 SSR 中挑选 1 张高收益缺失（未拥有）器材作为好友借用卡。"""
+    """
+    从全图鉴激活金技 SSR 中挑选 1 张高收益缺失（未拥有）器材作为好友借用卡：
+    - 若历史真实借用池 (`history_borrow_map`) 中存在金技生效且分差在合理范围内的缺失 SSR（且高于自备替补底线），
+      优先主推该曾借卡（`borrow_source="history"`），提高好友栏命中率；
+    - 否则返回全图鉴理论最优缺失 SSR（`borrow_source="theory"`），由 UI 诚实呈现为「好友/协会自选」占位槽，避免强推未确认好友持有的具体卡名。
+    """
     owned_keys = {str(k) for k in (owned_raw or {}).keys()}
     missing = [
         c for c in all_candidates
@@ -2014,10 +2053,100 @@ def _pick_best_missing_ssr(
         preferred = [c for c in pool if c["equip"].get("preferred_training") == prefer_stat]
         if preferred:
             pool = preferred
-    chosen = dict(pool[0])
+
+    hist_map = history_borrow_map if isinstance(history_borrow_map, dict) else {}
+    best_theory = pool[0]
+    best_theory_score = float(best_theory.get("total_score") or 0.0)
+    chosen_base = best_theory
+    chosen_source = "history" if int(best_theory["equip"]["id"]) in hist_map else "theory"
+
+    if hist_map and chosen_source != "history":
+        hist_cands = [c for c in pool if int(c["equip"]["id"]) in hist_map]
+        if hist_cands:
+            top_hist = hist_cands[0]
+            h_score = float(top_hist.get("total_score") or 0.0)
+            # 历史曾借卡只需达到理论第一的 88%（或分差 <= 15）且不弱于自备第 4 张底线即可优先主推
+            if (h_score >= best_theory_score * 0.88 or (best_theory_score - h_score) <= 15.0) and h_score >= float(min_floor_score or 0.0):
+                chosen_base = top_hist
+                chosen_source = "history"
+
+    chosen = dict(chosen_base)
     chosen["owned_info"] = None
     chosen["is_borrow"] = True
+    chosen["borrow_source"] = chosen_source
     return chosen
+
+
+def _build_borrow_alternatives(
+    all_candidates: list[dict],
+    owned_raw: dict,
+    chosen_borrow: Optional[dict],
+    exclude_ids: set[int],
+    lender_lookup: dict[int, list[dict]],
+    history_borrow_map: dict[int, dict],
+    *,
+    limit: int = 2,
+) -> list[dict]:
+    """
+    为非协助卡借用位生成极精简的备选顺位（默认最多 2 张），防止面板被冗长清单撑满：
+    - 若主槽推了曾借卡，优先把理论第一放第 1 备选；
+    - 若主槽推了理论第一，优先把有效曾借卡（若有）和理论次优放进备选。
+    """
+    if not chosen_borrow or limit <= 0:
+        return []
+    chosen_id = int((chosen_borrow.get("equip") or {}).get("id") or 0)
+    if chosen_id in ALL_ASSIST_EQUIP_IDS:
+        return []
+    owned_keys = {str(k) for k in (owned_raw or {}).keys()}
+    pool = [
+        c for c in all_candidates
+        if str(c["equip"]["id"]) not in owned_keys
+        and int(c["equip"]["id"]) not in exclude_ids
+        and int(c["equip"]["id"]) != chosen_id
+    ]
+    if not pool:
+        return []
+
+    picked: list[dict] = []
+    picked_ids: set[int] = set()
+
+    def _add(cand: dict) -> None:
+        cid = int(cand["equip"]["id"])
+        if cid in picked_ids or len(picked) >= limit:
+            return
+        picked_ids.add(cid)
+        eq = cand["equip"]
+        lenders = lender_lookup.get(cid) or []
+        names = [str(x.get("lender_name") or "").strip() for x in lenders if str(x.get("lender_name") or "").strip()]
+        real_names = [n for n in names if not n.startswith("v_nick_")]
+        display_names = (real_names or names)[:2]
+        src = "history" if (cid in history_borrow_map or bool(display_names)) else "theory"
+        picked.append({
+            "id": cid,
+            "name": str(eq.get("name") or ""),
+            "pref": str(eq.get("preferred_training") or ""),
+            "icon": str(eq.get("icon") or ""),
+            "icon_path": str(cand.get("icon_path") or ""),
+            "borrow_source": src,
+            "borrow_lender": display_names[0] if display_names else "",
+            "borrow_friends": display_names,
+            "total_score": round(float(cand.get("total_score") or 0.0), 1),
+        })
+
+    # 若主槽是理论推荐，先看看历史曾借池里有没有高分有效备选
+    if str(chosen_borrow.get("borrow_source") or "") == "theory":
+        best_theory_sc = float(chosen_borrow.get("total_score") or 0.0)
+        for c in pool:
+            cid = int(c["equip"]["id"])
+            if cid in history_borrow_map and float(c.get("total_score") or 0.0) >= best_theory_sc * 0.80:
+                _add(c)
+                break
+    # 按理论综合分补齐至 limit 条
+    for c in pool:
+        if len(picked) >= limit:
+            break
+        _add(c)
+    return picked
 
 
 def _estimate_note_pool_best_delta_h(
@@ -2216,10 +2345,21 @@ def recommend_equipments_for_character(
         owned_scored.append(sc)
     owned_scored.sort(key=lambda x: -x["total_score"])
 
+    # 提取日志实借历史池（供借卡优先级与诚实来源分层复用）
+    history_borrow_map = _get_verified_history_borrow_cards(equip_pool)
+    lender_lookup = _build_borrow_lender_lookup(equip_pool)
+
     if has_max_owned_assist:
         owned_top3 = owned_scored[:3]
         picked_own_ids = {int(x["equip"]["id"]) for x in owned_top3}
-        borrowed_ssr = _pick_best_missing_ssr(all_candidates, owned_raw, picked_own_ids)
+        fourth_own_score = float(owned_scored[3]["total_score"]) if len(owned_scored) >= 4 else 0.0
+        borrowed_ssr = _pick_best_missing_ssr(
+            all_candidates,
+            owned_raw,
+            picked_own_ids,
+            history_borrow_map=history_borrow_map,
+            min_floor_score=fourth_own_score,
+        )
         if borrowed_ssr is not None:
             owned_score_loadout = ([assist_entry] if assist_entry else []) + owned_top3 + [borrowed_ssr]
         else:
@@ -2270,6 +2410,7 @@ def recommend_equipments_for_character(
                 cand_copy = dict(c)
                 cand_copy["owned_info"] = None
                 cand_copy["is_borrow"] = True
+                cand_copy["borrow_source"] = "history" if int(c["equip"]["id"]) in history_borrow_map else "theory"
                 borrow_candidates.append(cand_copy)
         for b_cand in borrow_candidates or [None]:
             trial_pool = list(base_own_pool)
@@ -2373,13 +2514,29 @@ def recommend_equipments_for_character(
     wish_info = guide_db.get("star_wish_guides", {}).get(str(core_id))
     roles_str = "/".join(char_obj.get("role_type") or ["通用"])
 
-    lender_lookup = _build_borrow_lender_lookup(equip_pool)
-    owned_loadout = _attach_borrow_lenders(owned_loadout, lender_lookup)
-    bis_loadout = _attach_borrow_lenders(bis_loadout, lender_lookup)
-    bis_score_loadout = _attach_borrow_lenders(bis_score_loadout, lender_lookup)
-    pvp_22_loadout = _attach_borrow_lenders(pvp_22_loadout, lender_lookup)
-    pvp_31_loadout = _attach_borrow_lenders(pvp_31_loadout, lender_lookup)
-    owned_pvp_loadout = _attach_borrow_lenders(owned_pvp_loadout, lender_lookup)
+    owned_loadout = _attach_borrow_lenders(owned_loadout, lender_lookup, history_borrow_map)
+    bis_loadout = _attach_borrow_lenders(bis_loadout, lender_lookup, history_borrow_map)
+    bis_score_loadout = _attach_borrow_lenders(bis_score_loadout, lender_lookup, history_borrow_map)
+    pvp_22_loadout = _attach_borrow_lenders(pvp_22_loadout, lender_lookup, history_borrow_map)
+    pvp_31_loadout = _attach_borrow_lenders(pvp_31_loadout, lender_lookup, history_borrow_map)
+    owned_pvp_loadout = _attach_borrow_lenders(owned_pvp_loadout, lender_lookup, history_borrow_map)
+
+    chosen_borrow_item = next(
+        (x for x in owned_loadout if x.get("is_borrow") and int(x["equip"]["id"]) not in ALL_ASSIST_EQUIP_IDS),
+        None,
+    )
+    owned_non_borrow_ids = {
+        int(x["equip"]["id"]) for x in owned_loadout if not x.get("is_borrow")
+    }
+    borrow_alternatives = _build_borrow_alternatives(
+        all_candidates,
+        owned_raw,
+        chosen_borrow_item,
+        owned_non_borrow_ids,
+        lender_lookup,
+        history_borrow_map,
+        limit=2,
+    )
 
     return {
         "character": char_obj,
@@ -2390,6 +2547,7 @@ def recommend_equipments_for_character(
         "owned_loadout": owned_loadout,
         "owned_benched": owned_benched,
         "owned_pattern": owned_pattern,
+        "borrow_alternatives": borrow_alternatives,
         "bis_loadout": bis_loadout,
         "bis_pattern": bis_pattern,
         "bis_score_loadout": bis_score_loadout,
@@ -2506,21 +2664,29 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
     alerts: list[dict] = []
 
     used_owned = bool(rec["owned_loadout"] and len(rec["owned_loadout"]) >= 2)
+    borrow_alts: list[dict] = []
     if used_owned:
         for item in rec["owned_loadout"]:
             eq = item["equip"]
-            is_b = bool(item.get("is_borrow", int(eq["id"]) == CURRENT_ASSIST_EQUIP_ID and not item.get("owned_info")))
+            eid = int(eq["id"])
+            is_assist = eid in ALL_ASSIST_EQUIP_IDS
+            is_b = bool(item.get("is_borrow", eid == CURRENT_ASSIST_EQUIP_ID and not item.get("owned_info")))
+            b_src = str(item.get("borrow_source") or ("history" if (is_b and item.get("borrow_friends")) else ("theory" if is_b else "")))
             short_nm = str(eq["name"])[:4]
             pref_c = str(eq["preferred_training"])[:1]
-            lbl_s = (
-                f"借{short_nm}"
-                if is_b
-                else (
+            if is_b:
+                if is_assist:
+                    lbl_s = f"借用{short_nm}"
+                elif b_src == "history":
+                    lbl_s = f"借过{short_nm}"
+                else:
+                    lbl_s = "+ 好友/协会自选"
+            else:
+                lbl_s = (
                     f"{short_nm}({pref_c})"
                     if item["skill_eval"]["active"]
                     else (f"{short_nm}({pref_c}·无技)" if pref_c else f"{short_nm}(无技)")
                 )
-            )
             icon_items.append({
                 "id": eq["id"],
                 "name": eq["name"],
@@ -2529,9 +2695,21 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
                 "icon_path": item["icon_path"],
                 "active": item["skill_eval"]["active"],
                 "is_borrow": is_b,
+                "borrow_source": b_src,
                 "borrow_lender": str(item.get("borrow_lender") or ""),
                 "borrow_friends": list(item.get("borrow_friends") or []),
             })
+        borrow_alts = [
+            {
+                "id": int(a.get("id") or 0),
+                "name": str(a.get("name") or ""),
+                "pref": str(a.get("pref") or ""),
+                "borrow_source": str(a.get("borrow_source") or "theory"),
+                "borrow_lender": str(a.get("borrow_lender") or ""),
+            }
+            for a in (rec.get("borrow_alternatives") or [])[:2]
+            if a.get("name") and str(a.get("borrow_source") or "") == "history"
+        ]
 
         if rec["owned_benched"]:
             b0 = rec["owned_benched"][0]
@@ -2546,10 +2724,17 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
     if not icon_items and rec["bis_loadout"]:
         for item in rec["bis_loadout"][:5]:
             eq = item["equip"]
-            is_b = (int(eq["id"]) == CURRENT_ASSIST_EQUIP_ID)
+            eid = int(eq["id"])
+            is_assist = eid in ALL_ASSIST_EQUIP_IDS
+            is_b = (eid == CURRENT_ASSIST_EQUIP_ID)
+            b_src = str(item.get("borrow_source") or ("history" if (is_b and item.get("borrow_friends")) else ("theory" if is_b else "")))
             short_nm = str(eq["name"])[:4]
             pref_c = str(eq["preferred_training"])[:1]
-            lbl_s = f"借{short_nm}" if is_b else f"{short_nm}({pref_c})"
+            lbl_s = (
+                (f"借用{short_nm}" if is_assist else (f"借过{short_nm}" if b_src == "history" else "+ 好友/协会自选"))
+                if is_b
+                else f"{short_nm}({pref_c})"
+            )
             icon_items.append({
                 "id": eq["id"],
                 "name": eq["name"],
@@ -2558,6 +2743,7 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
                 "icon_path": item["icon_path"],
                 "active": True,
                 "is_borrow": is_b,
+                "borrow_source": b_src,
                 "borrow_lender": str(item.get("borrow_lender") or ""),
                 "borrow_friends": list(item.get("borrow_friends") or []),
             })
@@ -2601,6 +2787,7 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
 
     return {
         "icon_items": icon_items,
+        "borrow_alts": borrow_alts,
         "used_owned": used_owned,
         "is_generic_equip": not used_owned,
         "formation_short": "",

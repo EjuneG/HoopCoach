@@ -387,34 +387,34 @@ STORE_ITEM_CATALOG = {
         "desc": "💰随机获得20~200零用钱(原价60金，均值约110金)",
     },
     # 训练设施直升书系列
-    13010: {"name": "1号投射设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 1, "desc": "📈1号投射训练等级+1"},
-    13020: {"name": "1号投射设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 1, "desc": "📈1号投射训练等级+2"},
-    14010: {"name": "2号弹跳设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 2, "desc": "📈2号弹跳训练等级+1"},
-    14020: {"name": "2号弹跳设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 2, "desc": "📈2号弹跳训练等级+2"},
-    15010: {"name": "3号防守设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 3, "desc": "📈3号防守训练等级+1"},
-    15020: {"name": "3号防守设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 3, "desc": "📈3号防守训练等级+2"},
-    16010: {"name": "4号体能设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 4, "desc": "📈4号体能训练等级+1"},
-    16020: {"name": "4号体能设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 4, "desc": "📈4号体能训练等级+2"},
-    17010: {"name": "5号运控设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 5, "desc": "📈5号运控训练等级+1"},
-    17020: {"name": "5号运控设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 5, "desc": "📈5号运控训练等级+2"},
-    18010: {"name": "6号意识设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 6, "desc": "📈6号意识训练等级+1"},
-    18020: {"name": "6号意识设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 6, "desc": "📈6号意识训练等级+2"},
+    13010: {"name": "1号投射设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 1, "rarity": "purple", "desc": "📈1号投射训练等级+1"},
+    13020: {"name": "1号投射设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 1, "rarity": "gold", "desc": "📈1号投射训练等级+2"},
+    14010: {"name": "2号弹跳设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 2, "rarity": "purple", "desc": "📈2号弹跳训练等级+1"},
+    14020: {"name": "2号弹跳设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 2, "rarity": "gold", "desc": "📈2号弹跳训练等级+2"},
+    15010: {"name": "3号防守设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 3, "rarity": "purple", "desc": "📈3号防守训练等级+1"},
+    15020: {"name": "3号防守设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 3, "rarity": "gold", "desc": "📈3号防守训练等级+2"},
+    16010: {"name": "4号体能设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 4, "rarity": "purple", "desc": "📈4号体能训练等级+1"},
+    16020: {"name": "4号体能设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 4, "rarity": "gold", "desc": "📈4号体能训练等级+2"},
+    17010: {"name": "5号运控设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 5, "rarity": "purple", "desc": "📈5号运控训练等级+1"},
+    17020: {"name": "5号运控设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 5, "rarity": "gold", "desc": "📈5号运控训练等级+2"},
+    18010: {"name": "6号意识设施书I", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 6, "rarity": "purple", "desc": "📈6号意识训练等级+1"},
+    18020: {"name": "6号意识设施书II", "cat": "facility", "ps": 0, "tier": "T1", "train_idx": 6, "rarity": "gold", "desc": "📈6号意识训练等级+2"},
     # 六维属性直加秘籍与特调饮料系列（基础值均为 <1200 时的面板原值；单维 >=1200 时触发 is_property_discount 折半 //2，触及 property_max_tbl 硬截断归零）
-    1021: {"name": "全能饮料", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 3, "gain": 18, "tier": "T1", "desc": "🍹全属性+3(六维共+18, 70金)"},
-    1022: {"name": "全能饮料+", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 6, "gain": 36, "tier": "T1", "desc": "🍹全属性+6(六维共+36, 110金)"},
-    1023: {"name": "全能饮料++", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 10, "gain": 60, "tier": "T1", "desc": "🍹全属性+10(六维共+60, 150金)"},
-    1031: {"name": "双维特调饮", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 10, "gain": 20, "tier": "T1", "desc": "🍹双属性各+10(共+20, 60金)"},
-    1032: {"name": "双维特调饮+", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 20, "gain": 40, "tier": "T1", "desc": "🍹双属性各+20(共+40, 100金)"},
-    1033: {"name": "双维特调饮++", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 30, "gain": 60, "tier": "T1", "desc": "🍹双属性各+30(共+60, 130金)"},
-    1041: {"name": "随机属性饮", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 10, "tier": "T2", "desc": "✨随机1个属性+10(30金)"},
-    1042: {"name": "随机属性饮+", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 20, "tier": "T2", "desc": "✨随机1个属性+20(50金)"},
-    1043: {"name": "随机属性饮++", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 30, "tier": "T2", "desc": "✨随机1个属性+30(60金)"},
-    12031: {"name": "特调专属饮料", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 20, "tier": "T1", "desc": "🍹随机1个推荐属性+20(60金)"},
-    12032: {"name": "特调专属饮料+", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 40, "tier": "T1", "desc": "🍹随机1个推荐属性+40(100金)"},
-    12033: {"name": "特调专属饮料++", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 60, "tier": "T1", "desc": "🍹随机1个推荐属性+60(130金)"},
-    13031: {"name": "专属双维饮料", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 10, "gain": 20, "tier": "T1", "desc": "🍹2个推荐属性各+10(共+20, 60金)"},
-    13032: {"name": "专属双维饮料+", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 20, "gain": 40, "tier": "T1", "desc": "🍹2个推荐属性各+20(共+40, 100金)"},
-    13033: {"name": "专属双维饮料++", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 25, "gain": 50, "tier": "T1", "desc": "🍹2个推荐属性各+25(共+50, 130金)"},
+    1021: {"name": "全能饮料", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 3, "gain": 18, "tier": "T1", "rarity": "blue", "desc": "🍹全属性+3(六维共+18, 70金)"},
+    1022: {"name": "全能饮料+", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 6, "gain": 36, "tier": "T1", "rarity": "purple", "desc": "🍹全属性+6(六维共+36, 110金)"},
+    1023: {"name": "全能饮料++", "cat": "stat", "mode": "all_6", "stat": 0, "per_stat": 10, "gain": 60, "tier": "T1", "rarity": "gold", "desc": "🍹全属性+10(六维共+60, 150金)"},
+    1031: {"name": "双维特调饮", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 10, "gain": 20, "tier": "T1", "rarity": "blue", "desc": "🍹双属性各+10(共+20, 60金)"},
+    1032: {"name": "双维特调饮+", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 20, "gain": 40, "tier": "T1", "rarity": "purple", "desc": "🍹双属性各+20(共+40, 100金)"},
+    1033: {"name": "双维特调饮++", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 30, "gain": 60, "tier": "T1", "rarity": "gold", "desc": "🍹双属性各+30(共+60, 130金)"},
+    1041: {"name": "随机属性饮", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 10, "tier": "T2", "rarity": "blue", "desc": "✨随机1个属性+10(30金)"},
+    1042: {"name": "随机属性饮+", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 20, "tier": "T2", "rarity": "purple", "desc": "✨随机1个属性+20(50金)"},
+    1043: {"name": "随机属性饮++", "cat": "stat", "mode": "rand_1", "stat": 0, "gain": 30, "tier": "T2", "rarity": "gold", "desc": "✨随机1个属性+30(60金)"},
+    12031: {"name": "特调专属饮料", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 20, "tier": "T1", "rarity": "blue", "desc": "🍹随机1个推荐属性+20(60金)"},
+    12032: {"name": "特调专属饮料+", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 40, "tier": "T1", "rarity": "purple", "desc": "🍹随机1个推荐属性+40(100金)"},
+    12033: {"name": "特调专属饮料++", "cat": "stat", "mode": "rec_1", "stat": 0, "gain": 60, "tier": "T1", "rarity": "gold", "desc": "🍹随机1个推荐属性+60(130金)"},
+    13031: {"name": "专属双维饮料", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 10, "gain": 20, "tier": "T1", "rarity": "blue", "desc": "🍹2个推荐属性各+10(共+20, 60金)"},
+    13032: {"name": "专属双维饮料+", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 20, "gain": 40, "tier": "T1", "rarity": "purple", "desc": "🍹2个推荐属性各+20(共+40, 100金)"},
+    13033: {"name": "专属双维饮料++", "cat": "stat", "mode": "rec_2", "stat": 0, "per_stat": 25, "gain": 50, "tier": "T1", "rarity": "gold", "desc": "🍹2个推荐属性各+25(共+50, 130金)"},
     1051: {"name": "投射秘籍", "cat": "stat", "mode": "single", "stat": 101, "gain": 20, "tier": "T2", "desc": "💪投射+20"},
     1052: {"name": "投射秘籍+", "cat": "stat", "mode": "single", "stat": 101, "gain": 40, "tier": "T2", "desc": "💪投射+40"},
     1053: {"name": "投射秘籍++", "cat": "stat", "mode": "single", "stat": 101, "gain": 60, "tier": "T2", "desc": "💪投射+60"},
@@ -433,24 +433,24 @@ STORE_ITEM_CATALOG = {
     1101: {"name": "意识秘籍", "cat": "stat", "mode": "single", "stat": 106, "gain": 20, "tier": "T1", "desc": "💪意识+20"},
     1102: {"name": "意识秘籍+", "cat": "stat", "mode": "single", "stat": 106, "gain": 40, "tier": "T1", "desc": "💪意识+40"},
     1103: {"name": "意识秘籍++", "cat": "stat", "mode": "single", "stat": 106, "gain": 60, "tier": "T1", "desc": "💪意识+60"},
-    22010: {"name": "投射小补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 10, "tier": "T2", "desc": "💪投射+10"},
-    22011: {"name": "投射中补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 20, "tier": "T2", "desc": "💪投射+20"},
-    22012: {"name": "投射大补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 30, "tier": "T2", "desc": "💪投射+30"},
-    22020: {"name": "弹跳小补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 10, "tier": "T1", "desc": "💪弹跳+10"},
-    22021: {"name": "弹跳中补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 20, "tier": "T1", "desc": "💪弹跳+20"},
-    22022: {"name": "弹跳大补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 30, "tier": "T1", "desc": "💪弹跳+30"},
-    22030: {"name": "防守小补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 10, "tier": "T1", "desc": "💪防守+10"},
-    22031: {"name": "防守中补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 20, "tier": "T1", "desc": "💪防守+20"},
-    22032: {"name": "防守大补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 30, "tier": "T1", "desc": "💪防守+30"},
-    22040: {"name": "运控小补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 10, "tier": "T2", "desc": "💪运控+10"},
-    22041: {"name": "运控中补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 20, "tier": "T2", "desc": "💪运控+20"},
-    22042: {"name": "运控大补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 30, "tier": "T2", "desc": "💪运控+30"},
-    22050: {"name": "体能小补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 10, "tier": "T1", "desc": "💪体能+10"},
-    22051: {"name": "体能中补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 20, "tier": "T1", "desc": "💪体能+20"},
-    22052: {"name": "体能大补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 30, "tier": "T1", "desc": "💪体能+30"},
-    22060: {"name": "意识小补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 10, "tier": "T1", "desc": "💪意识+10"},
-    22061: {"name": "意识中补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 20, "tier": "T1", "desc": "💪意识+20"},
-    22062: {"name": "意识大补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 30, "tier": "T1", "desc": "💪意识+30"},
+    22010: {"name": "投射小补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 10, "tier": "T2", "rarity": "blue", "desc": "💪投射+10"},
+    22011: {"name": "投射中补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 20, "tier": "T2", "rarity": "purple", "desc": "💪投射+20"},
+    22012: {"name": "投射大补给", "cat": "stat", "mode": "single", "stat": 101, "gain": 30, "tier": "T2", "rarity": "gold", "desc": "💪投射+30"},
+    22020: {"name": "弹跳小补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 10, "tier": "T1", "rarity": "blue", "desc": "💪弹跳+10"},
+    22021: {"name": "弹跳中补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 20, "tier": "T1", "rarity": "purple", "desc": "💪弹跳+20"},
+    22022: {"name": "弹跳大补给", "cat": "stat", "mode": "single", "stat": 102, "gain": 30, "tier": "T1", "rarity": "gold", "desc": "💪弹跳+30"},
+    22030: {"name": "防守小补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 10, "tier": "T1", "rarity": "blue", "desc": "💪防守+10"},
+    22031: {"name": "防守中补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 20, "tier": "T1", "rarity": "purple", "desc": "💪防守+20"},
+    22032: {"name": "防守大补给", "cat": "stat", "mode": "single", "stat": 103, "gain": 30, "tier": "T1", "rarity": "gold", "desc": "💪防守+30"},
+    22040: {"name": "运控小补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 10, "tier": "T2", "rarity": "blue", "desc": "💪运控+10"},
+    22041: {"name": "运控中补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 20, "tier": "T2", "rarity": "purple", "desc": "💪运控+20"},
+    22042: {"name": "运控大补给", "cat": "stat", "mode": "single", "stat": 105, "gain": 30, "tier": "T2", "rarity": "gold", "desc": "💪运控+30"},
+    22050: {"name": "体能小补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 10, "tier": "T1", "rarity": "blue", "desc": "💪体能+10"},
+    22051: {"name": "体能中补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 20, "tier": "T1", "rarity": "purple", "desc": "💪体能+20"},
+    22052: {"name": "体能大补给", "cat": "stat", "mode": "single", "stat": 104, "gain": 30, "tier": "T1", "rarity": "gold", "desc": "💪体能+30"},
+    22060: {"name": "意识小补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 10, "tier": "T1", "rarity": "blue", "desc": "💪意识+10"},
+    22061: {"name": "意识中补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 20, "tier": "T1", "rarity": "purple", "desc": "💪意识+20"},
+    22062: {"name": "意识大补给", "cat": "stat", "mode": "single", "stat": 106, "gain": 30, "tier": "T1", "rarity": "gold", "desc": "💪意识+30"},
 }
 
 
@@ -691,6 +691,17 @@ GASHAPON_CFG_NOTES = {
         "orig_price": 80,
         "tag": "🟣以寒淬骨(主力体能/意识各+60·本局精力上限-15+队友中幅)",
         "short": "🟣体能意识各+60(上限-15)",
+    },
+    # 30311 高端购物：2027-01-01 Issue #72 实机截图 + 同局日志双证（紫80金；升阶 {30311,30323,30335}）
+    30311: {
+        "score": 45,
+        "stat": 0,
+        "gain": 0,
+        "gasha_high_tier_prob_pct": 5,
+        "gasha_price_add": 15,
+        "orig_price": 80,
+        "tag": "🟣高端购物(步行街金/彩扭蛋概率+5%·扭蛋价格+15+队友中幅)",
+        "short": "🟣金彩率+5%(蛋价+15)",
     },
     30901: {
         "score": 84,
@@ -2791,7 +2802,14 @@ BLIZZARD_BUILDING_UPGRADE_COSTS: dict[int, dict[int, int]] = {
     6: {1: 10, 2: 15, 3: 20, 4: 25, 5: 30, 6: 38, 7: 48, 8: 58, 9: 70, 10: 85},
 }
 
-# 已实锤建筑升级直接奖励（含 3★ 薪火之灯 ×1.2；属性在 >=1200 严格折半，Lv8 双上限 +80 不折半；2026-12-25 实机日志校准 5 处偏差）
+# 三建筑 Lv.8(+80) / Lv.11(+120) 固定双维上限映射（2027-01-02 TapTap Lv.1~12 游戏内完整面板原图 + 01_01 r3 餐车 Lv.11 日志 6410311 实发 104体能+120/103防守+120 双重实锤，三栋建筑固定平分六维上限而非主控双推荐）
+BLIZZARD_BUILDING_CAP_DIMS: dict[int, tuple[int, int]] = {
+    23: (101, 106),  # 球场：投射、意识
+    22: (104, 103),  # 餐车：体能、防守
+    21: (102, 105),  # 营舍：弹跳、运控
+}
+
+# 已实锤建筑升级直接奖励（Lv.1~9 含 3★ 薪火之灯 ×1.2；Lv.10~12 实机实锤不受 3★ 灯缩放；属性在 >=1200 严格折半，双上限不折半且按 BLIZZARD_BUILDING_CAP_DIMS 固定双维发放；球场 Lv.10~12 已由 01_02 实机实锤 0 直接属性，仅剩营舍 Lv.11~12 一次性直接属性待实机日志补实，暂保守记 0）
 BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
     "court": {
         1: {"stat": 12},
@@ -2803,6 +2821,9 @@ BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
         7: {"stat": 12},
         8: {"stat": 24, "dual_prop_max": 80},
         9: {"stat": 24},
+        10: {},
+        11: {"dual_prop_max": 120},
+        12: {},
     },
     "diner": {
         1: {"gold": 24},
@@ -2815,6 +2836,8 @@ BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
         8: {"gold": 24, "dual_prop_max": 80},
         9: {"gold": 120},
         10: {"gold": 20},
+        11: {"gold": 20, "dual_prop_max": 120},
+        12: {"gold": 100},
     },
     "camp_ch7": {
         1: {"stat": 12},
@@ -2835,10 +2858,12 @@ BLIZZARD_BUILDING_UPGRADE_REWARDS: dict[str, dict[int, dict]] = {
         8: {"stat": 12, "dual_prop_max": 80},
         9: {"stat": 24},
         10: {},
+        11: {"dual_prop_max": 120},
+        12: {},
     },
 }
 
-# 三栋功能建筑 Lv.3 常驻被动（2026-12-25 5 份实机日志 100% 实锤：均在 Lv.3 一次性解锁，Lv.4~10 不加码）
+# 三栋功能建筑 Lv.3 常驻被动（2026-12-25 5 份实机日志 + 2027-01-02 游戏面板/贴吧弹窗实锤：均在 Lv.3 一次性解锁，Lv.4~12 不加码）
 BLIZZARD_BUILDING_LV3_PASSIVES: dict[int, dict] = {
     22: {
         "category": "diner",
@@ -2849,7 +2874,7 @@ BLIZZARD_BUILDING_LV3_PASSIVES: dict[int, dict] = {
         "effect_type": 147,
         "sat_gold_bonus": 30,
         "trigger_rounds": (6, 13, 20, 27, 34, 41),
-        "desc": "餐车 Lv.3 常驻被动：此后每个周六开局自动固定发 +30 零用钱（Lv.4~10 不加码）",
+        "desc": "餐车 Lv.3 常驻被动：此后每个周六开局自动固定发 +30 零用钱（Lv.4~12 不加码）",
     },
     21: {
         "category": "camp",
@@ -2860,7 +2885,7 @@ BLIZZARD_BUILDING_LV3_PASSIVES: dict[int, dict] = {
         "event_id": 6001807,
         "fri_night_ps_heal": 20,
         "trigger_rounds": (5, 12, 19, 26, 33, 40),
-        "desc": "营舍 Lv.3 常驻被动：此后每周五训后进周六前自动固定回 +20 精力（Lv.4~10 不加码）",
+        "desc": "营舍 Lv.3 常驻被动：此后每周五训后进周六前自动固定回 +20 精力（Lv.4~12 不加码）",
     },
     23: {
         "category": "court",
@@ -2870,14 +2895,16 @@ BLIZZARD_BUILDING_LV3_PASSIVES: dict[int, dict] = {
         "appear_effect_id": 9406012,
         "appear_effect_type": 6,
         "appear_rate_params": 100,
+        "appear_rate_pct": 20,
         "extra_effect_id": 9962100,
         "extra_effect_type": 59,
+        "work_gold_bonus": 20,
         "lv8_9_extra_effects": (9984701, 9984702),
-        "desc": "球场 Lv.3 常驻被动：永久挂载 9406012（出现率 params=100）与 9962100（effect_type=59，文案待补保守建模）",
+        "desc": "球场 Lv.3 常驻被动：永久挂载 9406012（器材擅长出现率 +20%，params=100）与 9962100（打工零用钱 +20，effect_type=59）",
     },
 }
 
-# 球场自身训练属性加成真实跳档曲线（effect_type=229 主属性% / effect_type=230 副属性%，实机日志核销）
+# 球场自身训练属性加成跳档曲线（effect_type=229 主属性% / effect_type=230 副属性%；Lv.1~12 全量实机日志零误差核销，含 2027-01-02 实机 6410211/6410212 锁死 Lv.11 35/10、Lv.12 40/10）
 BLIZZARD_COURT_TRAIN_BONUS_BY_LV: dict[int, tuple[int, int]] = {
     0: (0, 0),
     1: (10, 0),
@@ -2889,11 +2916,13 @@ BLIZZARD_COURT_TRAIN_BONUS_BY_LV: dict[int, tuple[int, int]] = {
     7: (25, 10),
     8: (25, 10),
     9: (30, 10),
+    10: (35, 10),
+    11: (35, 10),
+    12: (40, 10),
 }
 
-# 餐车自身升级对商店各品质桶位 (2=蓝 / 3=紫 / 4=金 / 5=彩) 的 store_ppa 净增量（2026-12-26 5 份实机日志 358 次升级零误差核销）
-# 实锤节律：Lv1~3 依次 +10% (桶2 / 桶3 / 桶4·5)；Lv4~6 依次 +5% (桶2 / 桶3 / 桶4·5，50级强化 9957062 在 Lv6 额外全桶 +5%)；
-# Lv7 桶2 +5%；Lv8 仅给双上限+80 + 24金 (0% PPA)；Lv9 补齐桶3·4·5 各 +5% (+120金直奖/+150金3★馈赠)；Lv10 全属性桶 2~5 齐跳 +8%。
+# 餐车自身升级对商店各品质桶位 (2=蓝 / 3=紫 / 4=金 / 5=彩) 的 store_ppa 净增量（以大师 ch6 实机服务端真值为准：2026-12-26 358 次升级 + 2027-01-01 r3 实锤 Lv.10 全桶 +8%、Lv.11~12 全桶 +5%）
+# 注：游戏内基础 UI 面板文案写 Lv.10 全+5% / Lv.11 仅双上限+120(0% PPA) / Lv.12 全+5%(累计 30%)，但大师实机日志 property_percent_add 实锤服务端暗加码为 20→28→33→38%(多 +8%)。
 BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV: dict[int, dict[int, int]] = {
     1: {2: 10},
     2: {3: 10},
@@ -2905,6 +2934,8 @@ BLIZZARD_DINER_STORE_PPA_DELTA_BY_LV: dict[int, dict[int, int]] = {
     8: {},
     9: {3: 5, 4: 5, 5: 5},
     10: {2: 8, 3: 8, 4: 8, 5: 8},
+    11: {2: 5, 3: 5, 4: 5, 5: 5},
+    12: {2: 5, 3: 5, 4: 5, 5: 5},
 }
 
 
@@ -2912,7 +2943,7 @@ def get_blizzard_diner_eff_ppa_delta(target_lv: int, enhance_lv: int = 0) -> flo
     """
     返回餐车升至 target_lv 对商店属性商品篮子（蓝桶2:35% / 紫桶3:35% / 金彩桶4·5:30%）的等效 store_ppa 净增百分点：
     - 叠加 50 级强化 9957062（Lv.6 全桶 +5%，实机日志 100% 实锤）与 420 级强化（Lv.9 商店收益提升，保守 +5%）；
-    - ch6 高阶 Lv.11+（320级强化上限 15）保守外推 +5.0%。
+    - ch6 高阶 Lv.13+（320级强化上限 15）保守外推 +5.0%。
     """
     lv = int(target_lv or 0)
     enh = max(0, int(enhance_lv or 0))
@@ -2929,6 +2960,51 @@ def get_blizzard_diner_eff_ppa_delta(target_lv: int, enhance_lv: int = 0) -> flo
     if lv == 6 and enh >= 50:
         eff += 5.0
     elif lv == 9 and enh >= 420:
+        eff += 5.0
+    return round(eff, 3)
+
+
+# 营舍自身升级对扭蛋/小游戏各品质桶位 (2=蓝 / 3=紫 / 4=金 / 5=彩) 的 PPA 净增量
+# 依据 2027-01-02 TapTap 游戏内 Lv.1~12 面板原图（Lv.1~10 逐级累加恰为蓝/紫/金彩全 70%，与伍樱实机日志 100% 吻合；Lv.11 仅弹跳/运控上限+120，大师有无隐藏 PPA 待实机日志复核；Lv.12 全+5% 且金彩额外+5%，累计 75/75/80%）
+BLIZZARD_CAMP_GACHA_PPA_DELTA_BY_LV: dict[int, dict[int, int]] = {
+    1: {2: 25},
+    2: {3: 25},
+    3: {4: 15, 5: 15},
+    4: {2: 10},
+    5: {3: 10},
+    6: {2: 10, 3: 10, 4: 20, 5: 20},
+    7: {2: 10, 3: 10, 4: 10, 5: 10},
+    8: {},
+    9: {2: 10, 3: 10, 4: 20, 5: 20},
+    10: {2: 5, 3: 5, 4: 5, 5: 5},
+    11: {},
+    12: {2: 5, 3: 5, 4: 10, 5: 10},
+}
+
+
+def get_blizzard_camp_eff_ppa_delta(target_lv: int, enhance_lv: int = 0) -> float:
+    """
+    返回营舍升至 target_lv 对扭蛋/小游戏属性篮子（蓝桶2:20% / 紫桶3:30% / 金彩桶4·5:50%）的等效 PPA 净增百分点：
+    - 叠加强化树节点：290 级（Lv.3 扭蛋与小游戏收益小幅提升，保守 +5%）、160 级（Lv.6 提升，保守 +5%）、340 级（Lv.9 提升，保守 +5%）；
+    - ch6 高阶 Lv.13+（320级强化上限 15）保守外推 +5.0%。
+    """
+    lv = int(target_lv or 0)
+    enh = max(0, int(enhance_lv or 0))
+    if lv <= 0:
+        return 0.0
+    if lv in BLIZZARD_CAMP_GACHA_PPA_DELTA_BY_LV:
+        deltas = BLIZZARD_CAMP_GACHA_PPA_DELTA_BY_LV[lv]
+        d2 = float(deltas.get(2, 0))
+        d3 = float(deltas.get(3, 0))
+        d45 = float(max(deltas.get(4, 0), deltas.get(5, 0)))
+        eff = 0.20 * d2 + 0.30 * d3 + 0.50 * d45
+    else:
+        eff = 5.0
+    if lv == 3 and enh >= 290:
+        eff += 5.0
+    elif lv == 6 and enh >= 160:
+        eff += 5.0
+    elif lv == 9 and enh >= 340:
         eff += 5.0
     return round(eff, 3)
 
@@ -3092,6 +3168,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "orig_price": 30,
         "ps": 20,
         "uses_store_ppa": False,
+        "rarity": "blue",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "⚡精力+20（30金，实机日志买2瓶72→112即+40实锤）",
@@ -3102,6 +3179,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "orig_price": 50,
         "ps": 45,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "⚡精力+45（50金，实机日志50→95/95→130实锤）",
@@ -3112,6 +3190,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "orig_price": 70,
         "ps": 70,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "⚡精力+70（70金，对应1003严格双射同系尾号）",
@@ -3265,6 +3344,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "trammel_gain": 10,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "🔧未满熟练器材+10（100金，实机日志R21全队trammel+10实锤）",
@@ -3276,6 +3356,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "trammel_gain": 15,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "🔧未满熟练器材+15（110金，实机日志trammel 64→79实锤）",
@@ -3287,6 +3368,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "trammel_gain": 5,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "blue",
         "tier": "T2",
         "inferred_from_bijection": True,
         "desc": "🔧未满熟练器材+5（80金，日志实见34次价格/库存吻合，对应1113严格双射）",
@@ -3300,6 +3382,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "gold_ev": 110.0,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "💰随机获得20~200零用钱（原价60金，均值约110金；实机日志与截图双重实锤吃商店效果加成）",
@@ -3313,6 +3396,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "days": 2,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "blue",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "🔰2天内训练必定成功（70金，12/24 18:55实机截图二次实锤）",
@@ -3326,6 +3410,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "days": 3,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "🔰3天内训练必定成功（100金，R36实机截图原文实锤）",
@@ -3339,6 +3424,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "days": 4,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "🔰4天内训练必定成功（120金，31050同系4天款）",
@@ -3374,6 +3460,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "ps": 0,
         "gold_gain": 50,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T0",
         "verified_from_log": True,
         "desc": "🎁0金白嫖送50金（原价0，不触发岚山补货）",
@@ -3385,6 +3472,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "ps": 0,
         "gold_gain": 80,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T0",
         "verified_from_log": True,
         "desc": "🎁0金白嫖送80金（原价0，不触发岚山补货）",
@@ -3397,6 +3485,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "max_ps": 30,
         "is_gamble": True,
         "uses_store_ppa": False,
+        "rarity": "blue",
         "tier": "T2",
         "verified_from_log": True,
         "desc": "🎲50%概率精力+30/或无事发生（25金，期望+15体；实测+30）",
@@ -3409,6 +3498,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "max_ps": 60,
         "is_gamble": True,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "🎲50%概率精力+60/或无事发生（40金，期望+30体；实测R33 58→118即+60）",
@@ -3421,6 +3511,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "max_ps": 90,
         "is_gamble": True,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "🎲50%概率精力+90/或无事发生（50金，期望+45体；R33实机截图原文实锤）",
@@ -3431,6 +3522,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "orig_price": 60,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "blue",
         "tier": "T2",
         "inferred_from_bijection": True,
         "desc": "👥所有队友全属性+5（60金，对应1171严格双射）",
@@ -3441,6 +3533,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "orig_price": 100,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T2",
         "inferred_from_bijection": True,
         "desc": "👥所有队友全属性+10（100金，对应1172严格双射）",
@@ -3451,6 +3544,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "orig_price": 130,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T2",
         "inferred_from_bijection": True,
         "desc": "👥所有队友全属性+20（130金，对应1173严格双射）",
@@ -3465,6 +3559,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "days": 3,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📘3天内器材暴击加成+20%·不加耗体（100金，日志实见3次价格/库存吻合，对应1181严格双射）",
@@ -3479,6 +3574,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "days": 4,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📘4天内器材暴击加成+30%·不加耗体（130金，日志实见1次价格/库存吻合，对应1182严格双射）",
@@ -3493,6 +3589,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "discount_pct": 40,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T0",
         "verified_from_log": True,
         "desc": "🔥3天训练耗体-40%（50金，实机挂载state_id=303/round_num=3实锤）",
@@ -3507,6 +3604,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "discount_pct": 60,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T0",
         "inferred_from_bijection": True,
         "desc": "🔥4天训练耗体-60%（60金，日志实见2次价格/库存吻合，对应1192严格双射）",
@@ -3518,6 +3616,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "ps": 80,
         "stat_delta": -10,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "⚡精力+80但扣属性10（60金，实测54→130截断、体能606→596即-10）",
@@ -3529,6 +3628,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "ps": 100,
         "stat_delta": -15,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "⚡精力+100但扣属性15（100金，日志实见5次价格/库存吻合，对应1202严格双射）",
@@ -3580,6 +3680,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 1,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈1号投射训练等级+1（100金，日志实见10次，对应13010严格双射）",
@@ -3592,6 +3693,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 2,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈1号投射训练等级+2（150金，对应13020严格双射）",
@@ -3651,6 +3753,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 1,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈2号弹跳训练等级+1（100金，日志实见价格/库存吻合，对应14010严格双射）",
@@ -3663,6 +3766,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 2,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈2号弹跳训练等级+2（150金，日志实见价格/库存吻合，对应14020严格双射）",
@@ -3675,6 +3779,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 1,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈3号防守训练等级+1（100金，日志实见价格/库存吻合，对应15010严格双射）",
@@ -3687,6 +3792,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 2,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈3号防守训练等级+2（150金，日志实见价格/库存吻合，对应15020严格双射）",
@@ -3699,6 +3805,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 1,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈4号体能训练等级+1（100金，步长3同系，对应16010严格双射）",
@@ -3711,6 +3818,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 2,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈4号体能训练等级+2（150金，步长3同系，对应16020严格双射）",
@@ -3723,6 +3831,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 1,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈5号运控训练等级+1（100金，日志实见价格/库存吻合，对应17010严格双射）",
@@ -3735,6 +3844,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 2,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈5号运控训练等级+2（150金，日志实见价格/库存吻合，对应17020严格双射）",
@@ -3747,6 +3857,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 1,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T1",
         "verified_from_log": True,
         "desc": "📈6号意识训练等级+1（100金，12/24 18:55实机截图实锤）",
@@ -3759,6 +3870,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "lv_gain": 2,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T1",
         "inferred_from_bijection": True,
         "desc": "📈6号意识训练等级+2（150金，对应18020严格双射）",
@@ -3773,6 +3885,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "days": 3,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T0",
         "verified_from_log": True,
         "desc": "💿3天内器材暴击训练收益+40%·耗体+10%（100金，R33实机截图原文实锤）",
@@ -3787,6 +3900,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "days": 4,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "gold",
         "tier": "T0",
         "verified_from_log": True,
         "desc": "💿4天内器材暴击训练收益+40%·耗体+10%（120金，实机日志R20挂载state_id=337/round_num=4实锤）",
@@ -3800,6 +3914,7 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "days": 5,
         "ps": 0,
         "uses_store_ppa": False,
+        "rarity": "purple",
         "tier": "T0",
         "inferred_from_bijection": True,
         "desc": "🧧5天内全队友训练表情+5%加成（100金，日志实见2次价格/库存吻合，对应21010严格双射）",
@@ -4096,10 +4211,11 @@ BLIZZARD_GASHAPON_ID_MAP: dict[int, int] = {
     # 雪原专属新扭蛋实锤 ID（仅限实机截图+日志双证，严禁凭纯 OCR 映射老 ID）：
     # - 30303=金「冰湖冬钓++」随机1项推荐属性+36~128（2027-01-01 实机截图+R42实买日志双证，自动覆盖 +12 增强 30315 与 +24 超增强 30327；
     #   蓝 30301「冰湖冬钓」与紫 30302「冰湖冬钓+」同为单推区间蛋，绝非双推 #1125/#1126，待补实机区间上限后独立建档，现走本地 OCR 区间解析）
-    # - 30307=紫「以寒淬骨」；30309=彩「极光献祭」→30901（自动覆盖 +12/+24 升阶）
+    # - 30307=紫「以寒淬骨」；30309=彩「极光献祭」→30901；30311=紫「高端购物」（均自动覆盖 +12/+24 升阶）
     30303: 30303,
     30307: 30307,
     30309: 30901,
+    30311: 30311,
 }
 
 

@@ -523,6 +523,7 @@ _STRONG_TITLE_TOKENS: tuple[str, ...] = (
     "精力转换",
     "极光献祭",
     "以寒淬骨",
+    "高端购物",
     "必定成功",
     "全属性增加",
     "升级包",
@@ -827,6 +828,28 @@ def match_gacha_card_from_text(
             "gain": per_v * 2,
             "ps_cap_delta": -cap_drop,
             "short": f"{tier_ico}体能意识各+{per_v}(上限-{cap_drop})",
+        }
+
+    # ── 2.8 雪原紫卡「高端购物」（#30311：步行街金色和彩色扭蛋出现概率+5%，扭蛋价格+15）──
+    elif (
+        ("高端购物" in compact_title)
+        or (
+            ("扭蛋" in compact_full)
+            and ("概率" in compact_full)
+            and ("扭蛋价格" in compact_full or "价格+" in compact_full or "价格＋" in compact_full)
+        )
+    ):
+        base_id = 30311
+        prob_v = next((p for p in pcts if 1 <= p <= 50), 5)
+        m_padd = re.search(r"价格\s*[+＋]\s*(\d{1,3})", body_ns)
+        price_add_v = int(m_padd.group(1)) if m_padd else 15
+        reason = "blizzard_luxury_shopping_30311"
+        visual_override = {
+            "stat": 0,
+            "gain": 0,
+            "gasha_high_tier_prob_pct": prob_v,
+            "gasha_price_add": price_add_v,
+            "short": f"🟣金彩率+{prob_v}%(蛋价+{price_add_v})",
         }
 
     # ── 3. 六维训练升级包系列 (#40..57，不耗体常规升级包) ──
@@ -1259,6 +1282,7 @@ def parse_gacha_chain_frame(
     ocr_engine: Optional[locr.LocalOcrEngine] = None,
     base_pool: Optional[list[dict]] = None,
     target_slots: Optional[set[int] | list[int] | tuple[int, ...]] = None,
+    allow_partial_unknown_fallback: bool = False,
 ) -> dict[str, Any]:
     """
     解析单帧扭蛋三选一画面，返回标准化 `gashapon_list`（3 张卡全高置信通过才 `ok=True`）。
@@ -1411,7 +1435,34 @@ def parse_gacha_chain_frame(
         cards_diag.append(parsed)
 
         if not parsed["matched"] or parsed["price"] is None:
-            all_ok = False
+            if (
+                allow_partial_unknown_fallback
+                and use_incremental
+                and parsed.get("reason") == "unmatched_card_text"
+                and bool(raw_lines)
+            ):
+                fallback_price = parsed["price"]
+                if fallback_price is None:
+                    fallback_price = {"blue": 60, "purple": 80, "gold": 100, "rainbow": 120}.get(tier_color, 80)
+                tier_ico_u = {"blue": "🔵", "purple": "🟣", "gold": "🟡", "rainbow": "🌈"}.get(tier_color, "❓")
+                title_u = str(parsed.get("title") or "").strip()[:6]
+                short_u = f"{tier_ico_u}未收录·{title_u}" if title_u else f"{tier_ico_u}未收录新卡"
+                parsed["partial_unknown_fallback"] = True
+                g_list.append({
+                    "idx": idx,
+                    "cfg_id": 39999,
+                    "price": int(fallback_price),
+                    "bought": 0,
+                    "mates": mates_cnt,
+                    "is_manager": False,
+                    "visual_ocr": True,
+                    "visual_override": {
+                        "visual_unknown": True,
+                        "short": short_u,
+                    },
+                })
+            else:
+                all_ok = False
         else:
             item_g: dict[str, Any] = {
                 "idx": idx,
@@ -1427,7 +1478,9 @@ def parse_gacha_chain_frame(
             g_list.append(item_g)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-    if not all_ok or len(g_list) != 3:
+    used_partial_fallback = any(bool(c.get("partial_unknown_fallback")) for c in cards_diag)
+    known_ok_cnt = sum(1 for c in cards_diag if c.get("matched"))
+    if not all_ok or len(g_list) != 3 or (used_partial_fallback and known_ok_cnt == 0):
         return {
             "ok": False,
             "reason": "partial_or_unmatched_cards",
@@ -1440,7 +1493,7 @@ def parse_gacha_chain_frame(
 
     return {
         "ok": True,
-        "reason": "ok",
+        "reason": "partial_unknown_fallback" if used_partial_fallback else "ok",
         "mode": parse_mode,
         "ocr_slots": sorted(ocr_slots_set),
         "gashapon_list": g_list,
@@ -1901,6 +1954,8 @@ class GachaChainAutoCaptureController:
         blizzard_initial_delay_sec: float = 0.35,
         retry_delay_sec: float = 0.50,
         max_attempts: int = 5,
+        stale_probe_attempts: int = 8,
+        stale_probe_interval_sec: float = 1.50,
     ) -> None:
         self.on_resolved = on_resolved
         self.on_diag = on_diag
@@ -1916,7 +1971,10 @@ class GachaChainAutoCaptureController:
         self.blizzard_initial_delay_sec = max(0.0, float(blizzard_initial_delay_sec))
         self.retry_delay_sec = max(0.0, float(retry_delay_sec))
         self.max_attempts = max(1, int(max_attempts))
+        self.stale_probe_attempts = max(0, int(stale_probe_attempts))
+        self.stale_probe_interval_sec = max(0.0, float(stale_probe_interval_sec))
         self._lock = threading.Lock()
+        self._wake_ev = threading.Event()
         self._gen = 0
         self._last_triggered_seq = 0
         self._last_blizzard_pool_sig: Optional[tuple] = None
@@ -1938,11 +1996,18 @@ class GachaChainAutoCaptureController:
 
     def _record_diag(self, seq_i: int, attempt_i: int, parsed: dict[str, Any]) -> None:
         cards = parsed.get("cards") or []
-        card_reasons = [
-            f"#{c.get('idx', idx)}:{c.get('reason', '')}"
-            for idx, c in enumerate(cards, 1)
-            if isinstance(c, dict)
-        ]
+        card_reasons: list[str] = []
+        for idx, c in enumerate(cards, 1):
+            if not isinstance(c, dict):
+                continue
+            c_idx = c.get("idx", idx)
+            c_rsn = str(c.get("reason") or "")
+            wr = c.get("white_ratio")
+            if not c_rsn and wr is not None:
+                c_rsn = f"wr={float(wr):.2f}"
+            elif c_rsn and wr is not None and not c.get("matched") and c_rsn != "reused_from_base_pool":
+                c_rsn = f"{c_rsn}(wr={float(wr):.2f})"
+            card_reasons.append(f"#{c_idx}:{c_rsn}")
         diag = {
             "seq": int(seq_i),
             "attempt": int(attempt_i) + 1,
@@ -1952,6 +2017,7 @@ class GachaChainAutoCaptureController:
             "ocr_slots": list(parsed.get("ocr_slots") or []),
             "elapsed_ms": float(parsed.get("elapsed_ms") or 0.0),
             "card_reasons": card_reasons[:3],
+            "ts": round(time.time(), 2),
         }
         with self._lock:
             self._last_diag = diag
@@ -1961,6 +2027,23 @@ class GachaChainAutoCaptureController:
             except Exception:
                 pass
 
+    def _sleep_interruptible(self, sec: float, seq_i: int, gen_i: int) -> bool:
+        """可被 cancel_pending/close 立即打断的等待；返回 False 表示期间已被取消或失效。"""
+        rem = max(0.0, float(sec))
+        if rem <= 0.0:
+            return self._is_still_active(seq_i, gen_i)
+        deadline = time.monotonic() + rem
+        while True:
+            if not self._is_still_active(seq_i, gen_i):
+                return False
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return True
+            self._wake_ev.wait(timeout=min(left, 0.25))
+            if self._wake_ev.is_set():
+                if not self._is_still_active(seq_i, gen_i):
+                    return False
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -1968,6 +2051,7 @@ class GachaChainAutoCaptureController:
             self._last_triggered_seq = 0
             self._last_blizzard_pool_sig = None
             self._in_flight_blizzard_sig = None
+        self._wake_ev.set()
 
     def cancel_pending(self) -> None:
         """退出扭蛋界面或日志已自行吐出新明牌时取消待执行的按需抓帧，并清零去重号防跨局冲突。"""
@@ -1976,6 +2060,7 @@ class GachaChainAutoCaptureController:
             self._last_triggered_seq = 0
             self._last_blizzard_pool_sig = None
             self._in_flight_blizzard_sig = None
+        self._wake_ev.set()
 
     def trigger_for_event(self, event_seq: int, *, delay_sec: Optional[float] = None) -> bool:
         """对新的连抽序列号发起一次异步按需抓帧；同一事件未取消前重复触发自动去重。"""
@@ -1991,6 +2076,7 @@ class GachaChainAutoCaptureController:
             self._in_flight_blizzard_sig = None
             self._gen += 1
             gen_i = self._gen
+            self._wake_ev.clear()
         th = threading.Thread(
             target=self._run_once,
             args=(seq_i, gen_i, eff_delay),
@@ -2133,20 +2219,25 @@ class GachaChainAutoCaptureController:
                     pass
 
     def _run_once(self, seq_i: int, gen_i: int, delay_sec: float) -> None:
-        if delay_sec > 0:
-            time.sleep(delay_sec)
-        for attempt in range(self.max_attempts):
+        if delay_sec > 0 and not self._sleep_interruptible(delay_sec, seq_i, gen_i):
+            return
+        total_budget = self.max_attempts + self.stale_probe_attempts
+        ocr_fail_cnt = 0
+        for attempt in range(total_budget):
             if not self._is_still_active(seq_i, gen_i):
                 return
+            in_stale_probe = attempt >= self.max_attempts
             try:
                 frame = self._capture_frame()
             except Exception:
                 return
             if frame is None:
-                if attempt + 1 < self.max_attempts and self.retry_delay_sec > 0:
-                    time.sleep(self.retry_delay_sec)
+                if attempt + 1 < total_budget:
+                    wait_s = self.stale_probe_interval_sec if in_stale_probe else self.retry_delay_sec
+                    if wait_s > 0 and not self._sleep_interruptible(wait_s, seq_i, gen_i):
+                        return
                     continue
-                return
+                break
             base_pool_ctx = None
             dirty_slots_ctx = None
             if callable(self.get_parse_context):
@@ -2156,11 +2247,15 @@ class GachaChainAutoCaptureController:
                         base_pool_ctx, dirty_slots_ctx = ctx_pair
                 except Exception:
                     base_pool_ctx, dirty_slots_ctx = None, None
+            # 若前几轮快速尝试（或低频复探后首次进 OCR）遇单槽未收录新卡，在最后一次容忍窗启用增量未收录占位降级，
+            # 防止单张未收录雪原新卡连坐导致另外 2 张已知卡的角标一起消失。
+            allow_partial_fb = (ocr_fail_cnt >= max(1, self.max_attempts - 1)) or (attempt + 1 >= total_budget)
             parsed = parse_gacha_chain_frame(
                 frame,
                 ocr_engine=self.ocr_engine,
                 base_pool=base_pool_ctx,
                 target_slots=dirty_slots_ctx,
+                allow_partial_unknown_fallback=allow_partial_fb,
             )
             self._record_diag(seq_i, attempt, parsed)
             if parsed.get("ok"):
@@ -2172,13 +2267,27 @@ class GachaChainAutoCaptureController:
                     except Exception:
                         pass
                 return
-            # 翻卡过渡动画/光效遮挡既可能触发白底门禁 (not_gacha_card_scene)，也可能半帧过门禁后 OCR 残缺 (partial_or_unmatched_cards)；
-            # 两类瞬态均允许在重试窗内重抓，仅 OCR 不可用或永久坏帧直接静默降级。
-            if (
-                parsed.get("reason") in ("not_gacha_card_scene", "partial_or_unmatched_cards")
-                and attempt + 1 < self.max_attempts
-            ):
-                if self.retry_delay_sec > 0:
-                    time.sleep(self.retry_delay_sec)
-                continue
+            rsn = str(parsed.get("reason") or "")
+            if rsn == "not_gacha_card_scene":
+                # 动画/特效/瞬态遮挡未过 <2ms 白底门禁：快速窗用 retry_delay_sec，超窗后降频至 stale_probe_interval_sec
+                # 持续轻量探测直至画面稳定，彻底消除 Issue #72 2.75s 超时后永久锁死无角标问题。
+                if attempt + 1 < total_budget:
+                    wait_s = self.stale_probe_interval_sec if (attempt + 1 >= self.max_attempts) else self.retry_delay_sec
+                    if wait_s > 0 and not self._sleep_interruptible(wait_s, seq_i, gen_i):
+                        return
+                    continue
+                break
+            if rsn == "partial_or_unmatched_cards":
+                ocr_fail_cnt += 1
+                # 进入 OCR 后若因翻牌半帧残影失败，最多再补试 max_attempts 次快速重读；仍失败则已在末尾走降级或退出
+                if ocr_fail_cnt < self.max_attempts and attempt + 1 < total_budget:
+                    if self.retry_delay_sec > 0 and not self._sleep_interruptible(self.retry_delay_sec, seq_i, gen_i):
+                        return
+                    continue
+                break
             return
+        # 全部快速重试 + 低频复探仍未解出时，不永久锁死 _last_triggered_seq（仅当仍为同一代次时清空），
+        # 允许后续界面微动/状态刷新重新拉起恢复。
+        with self._lock:
+            if self._gen == gen_i and self._last_triggered_seq == seq_i:
+                self._last_triggered_seq = 0

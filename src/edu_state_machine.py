@@ -286,6 +286,8 @@ _RE_STORE_BUY_ITEM_ID = re.compile(r"\bstore_item_id\s*=\s*(\d+)")
 _RE_STORE_BUY_NUM = re.compile(r"\bbuy_num\s*=\s*(\d+)")
 _RE_SHOW_STORE_TRUE = re.compile(r"\bshow_store\s*=\s*true\b")
 _RE_KEEP_STORE_OPEN_TRUE = re.compile(r"\bkeep_store_open\s*=\s*true\b")
+# 原地连买（keep_store_open=true）切回状态 1/16/104 后，紧跟 UnlockData 与完整 edu_store_info 落地的短等待兜底超时（秒）
+_STORE_KEEP_OPEN_SYNC_TIMEOUT_SEC = 0.65
 _RE_RPC_RESULT = re.compile(r"\bresult\s*=\s*(true|false)")
 _RE_RPC_CODE = re.compile(r"\bcode\s*=\s*(-?\d+)")
 _UI_LINE_TRIGGER_SEARCH = re.compile(
@@ -1763,6 +1765,7 @@ def make_initial_state():
         "cur_skill_choices": [],
         "learned_skills": set(),
         "train_anim_lock": False,
+        "_store_keep_open_sync_ts": 0.0,
         "edu_state_id": 0,
         "weekend_map_open": False,
         "travel_sub_scene": "",
@@ -2995,6 +2998,8 @@ def _apply_token_store_bldg_teambuilding(
                     _has_unk_sh = any(int(x.get("id", 0) or 0) not in _static_sh for x in store_items)
                     if (not prev_items) or (not is_same_store_buy) or _has_unk_sh:
                         _crowd_emit_store_shelf(state, store_items)
+        # 完整 edu_store_info 已落地：解除原地连买（keep_store_open=true）的货架同步等待锁，立即以最新货架显屏
+        state["_store_keep_open_sync_ts"] = 0.0
 
     # 老剧本等未下发 normal_store_buy_cnt 时，在客户端发起 cs_buy_edu_item 请求时兜底累加购买件数（供日向巡 1047 返现追踪；一旦见过服务端 normal_store_buy_cnt 则完全以服务端权威值为准防双计）
     if "request_call:" in tok and "cs_buy_edu_item" in tok and not state.get("_saw_normal_store_buy_cnt", False):
@@ -4123,6 +4128,7 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
         state["_store_gold_credit"] = 0
         state["_store_buy_in_flight"] = False
         state["_store_reopen_pending_ts"] = 0.0
+        state["_store_keep_open_sync_ts"] = 0.0
         state["_sw1_reopen_buf_active"] = False
         state["_store_view_before_buy"] = ""
         state["cur_skill_choices"] = []
@@ -4144,6 +4150,7 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
                     state["store_open"] = True
                     state["_store_buy_in_flight"] = False
                     state["_store_reopen_pending_ts"] = 0.0
+                    state["_store_keep_open_sync_ts"] = 0.0
                     state["_sw1_reopen_buf_active"] = False
                     state["_store_view_before_buy"] = ""
                     # 购买结算动画弹窗若偶发漏 Close，重开商店即代表结算动画已结束
@@ -4214,6 +4221,7 @@ def _handle_ui_engine_events(state: dict, line: str, views: set) -> bool:
                 elif short_v in _STORE_VIEW_SET:
                     state["store_open"] = False
                     state["_store_gold_credit"] = 0
+                    state["_store_keep_open_sync_ts"] = 0.0
                     _pend_sb_cl = state.get("_crowd_pending_store_buy")
                     if isinstance(_pend_sb_cl, dict) and _pend_sb_cl.get("unlocked"):
                         _crowd_finalize_store_buy(state)
@@ -4407,6 +4415,7 @@ def _handle_ui_story_and_switch_state(
                     state["_store_view_before_buy"] = cur_store_views[-1]
                 state["_store_buy_in_flight"] = True
                 state["_store_reopen_pending_ts"] = 0.0
+                state["_store_keep_open_sync_ts"] = 0.0
                 state["_sw1_reopen_buf_active"] = False
             elif st_id in (1, 16, 104) and (prev_edu_st == 110 or bool(state.get("_store_buy_in_flight"))):
                 state["_store_buy_in_flight"] = False
@@ -4424,6 +4433,7 @@ def _handle_ui_story_and_switch_state(
             else:
                 state["_store_buy_in_flight"] = False
                 state["_store_reopen_pending_ts"] = 0.0
+                state["_store_keep_open_sync_ts"] = 0.0
                 state["_sw1_reopen_buf_active"] = False
                 state["_store_view_before_buy"] = ""
             if st_id in (1, 104):
@@ -4992,6 +5002,9 @@ def _restore_kept_open_store_view(state: dict, views: set) -> None:
     state["store_open"] = True
     state["_store_buy_in_flight"] = False
     state["_store_reopen_pending_ts"] = 0.0
+    # 实机 100% 在 keep_store_open=true 后隔 24~61 行才刷出 UnlockData + 完整 edu_store_info；
+    # 挂短同步锁保持 hidden 至新货架落地，杜绝拿「已扣新金币 + 旧货架/旧补货表」抢跑闪现答案 A 再跳变成答案 B
+    state["_store_keep_open_sync_ts"] = time.monotonic()
     state["_sw1_reopen_buf_active"] = False
     state["_store_view_before_buy"] = ""
     _ui_views_discard_suffix(
@@ -5064,6 +5077,11 @@ def compute_active_hud_view_mode(state: dict) -> str:
 
     # 4. 商店弹窗打开中
     if short_views and not short_views.isdisjoint(_STORE_VIEW_SET):
+        keep_sync_ts = float(state.get("_store_keep_open_sync_ts", 0.0) or 0.0)
+        if keep_sync_ts > 0.0:
+            if (time.monotonic() - keep_sync_ts) < _STORE_KEEP_OPEN_SYNC_TIMEOUT_SEC:
+                return "hidden"
+            state["_store_keep_open_sync_ts"] = 0.0
         return "store"
 
     # 5. 开局选人配装界面：前 2 步「训练核心 / 选择队友」仅静默追踪 pre_edu_char_id 与后台 OCR 校正，不弹配装卡；

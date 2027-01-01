@@ -7,11 +7,13 @@ ev_engine.py — 平日训练 EV 评分、剧情事件决策、周末双步 DP �
 from __future__ import annotations
 
 from coach_catalogs import (
+    BLIZZARD_BUILDING_CAP_DIMS,
     BLIZZARD_BUILDING_ID_META,
     BLIZZARD_BUILDING_LV3_PASSIVES,
     BLIZZARD_BUILDING_UPGRADE_COSTS,
     BLIZZARD_BUILDING_UPGRADE_REWARDS,
     BLIZZARD_BUILTIN_CROSS_BUILDING_LINKS,
+    BLIZZARD_CAMP_GACHA_PPA_DELTA_BY_LV,
     BLIZZARD_CHAPTER_IDS,
     BLIZZARD_COURT_TRAIN_BONUS_BY_LV,
     BLIZZARD_CROSS_BUILDING_LINKS,
@@ -57,6 +59,7 @@ from coach_catalogs import (
     apply_blizzard_ppa,
     get_active_focus,
     get_blizzard_building_cost,
+    get_blizzard_camp_eff_ppa_delta,
     get_blizzard_diner_eff_ppa_delta,
     get_blizzard_material_building,
     get_blizzard_mode,
@@ -113,6 +116,7 @@ from ev.primitives import (
     blizzard_material_reach_prob,
     blizzard_next_building_cost,
     blizzard_sat_rounds_for_state,
+    blizzard_upgrade_heat_deg,
     blizzard_weekday_rounds_for_state,
     calc_1200_marginal_weight,
     calc_allowance_missing_ratio,
@@ -169,6 +173,8 @@ from ev.primitives import (
     is_non_crit_equip,
     is_note_egg_cfg_id,
     is_note_egg_exhausted,
+    is_ryuguji_650_gold_task,
+    is_ryuguji_650_pre_refresh_eve,
     is_shop_refresh_eve,
     is_store_item_buyable,
     iter_combinations,
@@ -388,6 +394,7 @@ _blizzard_is_final_train = blizzard_is_final_train
 _blizzard_material_reach_prob = blizzard_material_reach_prob
 _blizzard_next_building_cost = blizzard_next_building_cost
 _blizzard_sat_rounds_for_state = blizzard_sat_rounds_for_state
+_blizzard_upgrade_heat_deg = blizzard_upgrade_heat_deg
 _blizzard_weekday_rounds_for_state = blizzard_weekday_rounds_for_state
 _build_keep_gold_precomp = build_keep_gold_precomp
 _build_lineup_talent_readers = build_lineup_talent_readers

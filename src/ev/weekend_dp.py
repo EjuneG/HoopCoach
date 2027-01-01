@@ -6,6 +6,7 @@ ev/weekend_dp.py — 周末双步 DP 路径与资金/体能联立求解器（DAG
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Callable, Optional
 
 from edu_state_machine import infer_exp_round, is_blizzard_chapter
@@ -35,6 +36,7 @@ from .strategy import (
 )
 from .constants import SHIRAKAMI_GOLD_GIFT_GOLD, SHIRAKAMI_GOLD_GIFT_IDS
 from .shop_core import (
+    sim_arashiyama_restock_step_evs,
     arashiyama_restock_bonus_pct,
     can_item_consume_arashiyama_slot,
     cap_upgradeable_stamina_buys_for_step,
@@ -197,6 +199,10 @@ class _FinalStepCtx:
     defer_w1_free_pure_pot: bool
     zero_gold_pure_pot_map: dict[int, dict]
     r49_clr_cache: dict[int, dict] = field(default_factory=dict)
+    r49_raw_clr_cache: dict[int, dict] = field(default_factory=dict)
+    r49_clr_eval_cache: dict = field(default_factory=dict)
+    r49_full_clr_cache: Optional[dict] = None
+    r49_joint_base_cache: Optional[dict] = None
 
 
 def _build_weekend_dp_ctx(
@@ -4092,13 +4098,46 @@ def _solve_special_event_gasha(dp: _WeekendDpCtx) -> dict:
         "recommended_shop_buys": recommended_shop_buys,
     }
 
+def _calc_arashi_restock_count_dist(
+    stk: int,
+    cur_r: int,
+    max_steps: int,
+    *,
+    first_guar: bool,
+    base_prob: float,
+) -> dict[int, float]:
+    """
+    精确马尔可夫递推：购买货架 `stk` 份初版库存并持续追买补出件，
+    返回额外补货总件数 `add_r in 0..max_steps` 的精确概率分布（与实机逐件独立掷骰同构）。
+    """
+    if stk <= 0 or max_steps <= 0:
+        return {0: 1.0}
+    dist: dict[tuple[int, int], float] = {(stk, 0): 1.0}
+    done: dict[int, float] = {}
+    while dist:
+        nxt: dict[tuple[int, int], float] = {}
+        for (rem_s, add_r), pr in dist.items():
+            if rem_s <= 0 or add_r >= max_steps:
+                done[add_r] = done.get(add_r, 0.0) + pr
+                continue
+            p_hit = 1.0 if ((cur_r + add_r) == 0 and first_guar) else base_prob
+            if p_hit > 0.0:
+                nxt[(rem_s, add_r + 1)] = nxt.get((rem_s, add_r + 1), 0.0) + pr * p_hit
+            if p_hit < 1.0:
+                nxt[(rem_s - 1, add_r)] = nxt.get((rem_s - 1, add_r), 0.0) + pr * (1.0 - p_hit)
+        dist = nxt
+    return done
+
+
 def _calc_final_clearance_arashi_restock_ev(dp: _WeekendDpCtx, clearance_res: dict) -> float:
     """
     计算终局 R49 清仓买完当前货架后，利用剩余现金 rem_gold 触发 1041 岚山吟子剩余补货槽的额外期望 EV：
     - 严格仅消耗 rem_gold（终局留金机会成本为 0），且总补货次数受限于 rem_total (<=6) 与单品上限；
-    - 按已购可补货付费商品前缀链做有界背包 DP，预算不足时不虚高，预算充足时精确体现岚山补货增量。
+    - 同步复用 shop_core.sim_arashiyama_restock_step_evs（雪原 uses_store_ppa 严格加算 + 92% 近顶裁剪），
+      杜绝雪原加算项按乘算高估补货 EV。
     """
     state = dp.state
+    strategy = getattr(dp, "strategy", None)
     if not isinstance(clearance_res, dict):
         return 0.0
     rem_g_ar = max(0, int(clearance_res.get("rem_gold", 0) or 0))
@@ -4131,21 +4170,28 @@ def _calc_final_clearance_arashi_restock_ev(dp: _WeekendDpCtx, clearance_res: di
             continue
         obs_pct_ar = get_shelf_item_restock_effect_pct(iid_ar, state)
         raw_base_ar = u_ev_ar / (1.0 + obs_pct_ar / 100.0) if obs_pct_ar > 0 else u_ev_ar
+        step_evs_ar = sim_arashiyama_restock_step_evs(
+            iid_ar,
+            raw_base_ar,
+            cur_r_ar,
+            max_steps_ar,
+            stk_ar,
+            ar_prof,
+            state,
+            strategy=strategy,
+            is_final=True,
+            obs_pct=obs_pct_ar,
+            cur_unit_ev=u_ev_ar,
+        )
+        dist_ar = _calc_arashi_restock_count_dist(
+            stk_ar, cur_r_ar, max_steps_ar, first_guar=first_guar_ar, base_prob=base_p_ar
+        )
         chain_ar: list[tuple[int, int, float]] = [(0, 0, 0.0)]
-        surv_p_ar = 1.0
         acc_ev_ar = 0.0
         for step_i in range(1, max_steps_ar + 1):
-            target_r_ar = cur_r_ar + step_i
-            if target_r_ar == 1 and first_guar_ar:
-                p_step_ar = 1.0
-            elif step_i == 1 and stk_ar > 1:
-                p_step_ar = 1.0 - ((1.0 - base_p_ar) ** stk_ar)
-            else:
-                p_step_ar = base_p_ar
-            surv_p_ar *= p_step_ar
-            bonus_pct_ar = arashiyama_restock_bonus_pct(target_r_ar, ar_prof)
-            step_ev_ar = raw_base_ar * (1.0 + bonus_pct_ar / 100.0)
-            acc_ev_ar += surv_p_ar * step_ev_ar
+            p_reach = sum(pr for cnt_k, pr in dist_ar.items() if cnt_k >= step_i)
+            step_ev_ar = step_evs_ar[step_i - 1] if step_i - 1 < len(step_evs_ar) else raw_base_ar
+            acc_ev_ar += p_reach * step_ev_ar
             chain_ar.append((step_i, step_i * p_ar, acc_ev_ar))
         if len(chain_ar) > 1:
             item_chains.append(chain_ar)
@@ -4181,6 +4227,268 @@ def _calc_final_clearance_arashi_restock_ev(dp: _WeekendDpCtx, clearance_res: di
                 best_extra_ar = val
     return round(best_extra_ar, 1)
 
+
+def _get_r49_raw_clearance(
+    dp: _WeekendDpCtx,
+    fctx: _FinalStepCtx,
+    avail_gold: int,
+    init_props: Optional[dict] = None,
+) -> dict:
+    """复用同拍 R48 终局清仓原结果缓存，避免 _plan_r48_final_shop 与先探补货闸门重复跑 DFS。"""
+    ag = max(0, int(avail_gold))
+    if init_props is None:
+        cached = fctx.r49_raw_clr_cache.get(ag)
+        if cached is not None:
+            return cached
+        res = plan_final_match_shop_clearance(
+            dp.state, dp.strategy, avail_gold=ag, init_props=None, eval_cache=fctx.r49_clr_eval_cache
+        )
+        fctx.r49_raw_clr_cache[ag] = res
+        return res
+    return plan_final_match_shop_clearance(dp.state, dp.strategy, avail_gold=ag, init_props=init_props)
+
+
+def _build_r48_joint_arashi_base(
+    dp: _WeekendDpCtx,
+    fctx: _FinalStepCtx,
+    ar_prof: dict,
+    *,
+    init_props: Optional[dict] = None,
+    min_full_gold: int = 50000,
+) -> Optional[dict]:
+    """预计算与当前预算无关的货架商品、岚山逐阶补货 EV、联合结局分布与价格 GCD。"""
+    if init_props is None and fctx.r49_joint_base_cache is not None:
+        return fctx.r49_joint_base_cache
+    state = dp.state
+    strategy = dp.strategy
+    slots_left = int(ar_prof.get("rem_total", 0) or 0)
+    if init_props is None:
+        if fctx.r49_full_clr_cache is None:
+            fctx.r49_full_clr_cache = plan_final_match_shop_clearance(
+                state, strategy, avail_gold=50000, init_props=None, eval_cache=fctx.r49_clr_eval_cache
+            )
+        clr_full = fctx.r49_full_clr_cache
+    else:
+        clr_full = plan_final_match_shop_clearance(
+            state, strategy, avail_gold=max(int(min_full_gold), 50000), init_props=init_props
+        )
+
+    base_p_ar = float(ar_prof.get("base_prob", 0.75) or 0.75)
+    first_guar_ar = bool(ar_prof.get("first_guaranteed", False))
+    per_cap_ar = int(ar_prof.get("per_item_cap", 2) or 2)
+    restock_tbl_ar = ar_prof.get("restock_tbl") or {}
+
+    paid_items: list[dict] = []
+    for it_f in (clr_full.get("items") or []):
+        if it_f.get("kind") not in ("stat", "special"):
+            continue
+        p_f = int(it_f.get("price", 0) or 0)
+        stk_f = max(1, int(it_f.get("count", 1) or 1))
+        tot_ev_f = float(it_f.get("ev", 0.0) or 0.0)
+        if p_f <= 0 or tot_ev_f <= 0.0:
+            continue
+        u_ev_f = tot_ev_f / float(stk_f)
+        iid_f = int(it_f.get("id", 0) or 0)
+        is_rst = bool(it_f.get("is_restockable", False))
+        cur_r_f = int(restock_tbl_ar.get(iid_f, 0) or 0)
+        max_steps_f = min(slots_left, max(0, per_cap_ar - cur_r_f)) if is_rst else 0
+        step_evs_f: list[float] = []
+        dist_f: dict[int, float] = {0: 1.0}
+        if max_steps_f > 0:
+            obs_pct_f = get_shelf_item_restock_effect_pct(iid_f, state)
+            raw_base_f = u_ev_f / (1.0 + obs_pct_f / 100.0) if obs_pct_f > 0 else u_ev_f
+            step_evs_f = sim_arashiyama_restock_step_evs(
+                iid_f,
+                raw_base_f,
+                cur_r_f,
+                max_steps_f,
+                stk_f,
+                ar_prof,
+                state,
+                strategy=strategy,
+                cur_props=init_props,
+                is_final=True,
+                obs_pct=obs_pct_f,
+                cur_unit_ev=u_ev_f,
+            )
+            dist_f = _calc_arashi_restock_count_dist(
+                stk_f, cur_r_f, max_steps_f, first_guar=first_guar_ar, base_prob=base_p_ar
+            )
+        paid_items.append({
+            "id": iid_f,
+            "price": p_f,
+            "stk": stk_f,
+            "u_ev": u_ev_f,
+            "max_steps": max_steps_f,
+            "step_evs": step_evs_f,
+            "dist": dist_f,
+            "rank_key": (
+                (step_evs_f[0] / float(p_f)) if step_evs_f else 0.0,
+                step_evs_f[0] if step_evs_f else 0.0,
+                u_ev_f / float(p_f),
+            ),
+        })
+
+    restock_indices = [
+        idx for idx, x in enumerate(paid_items) if x["max_steps"] > 0 and x["step_evs"]
+    ]
+    if not restock_indices:
+        bundle = {"empty": True}
+        if init_props is None:
+            fctx.r49_joint_base_cache = bundle
+        return bundle
+
+    restock_indices.sort(key=lambda idx: paid_items[idx]["rank_key"], reverse=True)
+    top_indices = restock_indices[:3]
+    tail_indices = set(restock_indices[3:])
+
+    g_gcd = 0
+    for x in paid_items:
+        g_gcd = math.gcd(g_gcd, int(x["price"]))
+    g_gcd = max(1, g_gcd)
+
+    outcomes: list[tuple[float, dict[int, int], int]] = [(1.0, {}, slots_left)]
+    for t_idx in top_indices:
+        dist_t = paid_items[t_idx]["dist"]
+        nxt_outcomes: list[tuple[float, dict[int, int], int]] = []
+        for pr_o, k_map_o, rem_s_o in outcomes:
+            if rem_s_o <= 0:
+                new_m = dict(k_map_o)
+                new_m[t_idx] = 0
+                nxt_outcomes.append((pr_o, new_m, 0))
+                continue
+            merged_k: dict[int, float] = {}
+            for k_val, p_val in dist_t.items():
+                k_eff = min(k_val, rem_s_o)
+                merged_k[k_eff] = merged_k.get(k_eff, 0.0) + p_val
+            for k_eff, p_m in merged_k.items():
+                new_m = dict(k_map_o)
+                new_m[t_idx] = k_eff
+                nxt_outcomes.append((pr_o * p_m, new_m, rem_s_o - k_eff))
+        outcomes = nxt_outcomes
+
+    bundle = {
+        "empty": False,
+        "paid_items": paid_items,
+        "tail_indices": tail_indices,
+        "g_gcd": g_gcd,
+        "outcomes": outcomes,
+    }
+    if init_props is None:
+        fctx.r49_joint_base_cache = bundle
+    return bundle
+
+
+def _eval_r48_joint_clearance_with_arashi(
+    dp: _WeekendDpCtx,
+    fctx: _FinalStepCtx,
+    avail_gold: int,
+    clr_det: dict,
+    init_props: Optional[dict] = None,
+) -> tuple[float, float]:
+    """
+    R48 终局清仓 × 岚山补货联合精确期望估值：
+    1. 彻底消除「先让 plan_final_match_shop_clearance 贪心塞进低 EV 酸奶，再拿余金算补货」导致的
+       高优大货补货预算被杂货挤占失真（如 545/565 金卡死 100 金扭蛋与 80 金街机）；
+    2. 对 Top-3 高单槽 EV/金 可补货商品按真实逐件掷骰分布枚举联合补货结局 (k_1..k_m)，
+       在每个具体结局下按真实可用现金做精确链式背包，完整体现「前一件断链省下的钱顺延给下家」，
+       杜绝按最坏满额扣费导致的重打工边际收益虚高；
+    3. 全程复用 shop_core.sim_arashiyama_restock_step_evs 精确雪原加算与近顶衰减公式。
+    """
+    det_ev = round(float(clr_det.get("ev", 0.0) or 0.0), 1)
+    state = dp.state
+    ar_prof = get_arashiyama_restock_profile(state)
+    slots_left = int(ar_prof.get("rem_total", 0) or 0)
+    if not ar_prof.get("active") or slots_left <= 0:
+        return det_ev, 0.0
+
+    ag = max(0, int(avail_gold))
+    free_gold_bonus = int(clr_det.get("free_gold_bonus", 0) or 0)
+    eff_ag = ag + free_gold_bonus
+    if eff_ag <= 0:
+        return det_ev, 0.0
+
+    base = _build_r48_joint_arashi_base(
+        dp, fctx, ar_prof, init_props=init_props, min_full_gold=ag
+    )
+    if not base or base.get("empty"):
+        return det_ev, 0.0
+
+    paid_items = base["paid_items"]
+    tail_indices = base["tail_indices"]
+    g_gcd = int(base["g_gcd"])
+    outcomes = base["outcomes"]
+
+    # 保留 0 金免费正向收益与已触发的买 5/15/30/60 里程碑赠礼 EV
+    ev_zero_free = sum(
+        float(x.get("ev", 0.0) or 0.0)
+        for x in (clr_det.get("items") or [])
+        if int(x.get("price", 0) or 0) == 0
+    )
+    ev_items_det = sum(float(x.get("ev", 0.0) or 0.0) for x in (clr_det.get("items") or []))
+    gift_ev_det = max(0.0, float(clr_det.get("ev", 0.0) or 0.0) - ev_items_det)
+
+    cap_u = eff_ag // g_gcd
+
+    # 预计算每件商品的基础前缀链 (cost_u, ev)
+    base_chains: list[list[tuple[int, float]]] = []
+    for x in paid_items:
+        pu = int(x["price"]) // g_gcd
+        stk = int(x["stk"])
+        u_ev = float(x["u_ev"])
+        ch = [(0, 0.0)]
+        for c_i in range(1, stk + 1):
+            cu = c_i * pu
+            if cu > cap_u:
+                break
+            ch.append((cu, c_i * u_ev))
+        base_chains.append(ch)
+
+    exp_paid_ev = 0.0
+    for pr_o, k_map_o, rem_s_o in outcomes:
+        if pr_o <= 1e-9:
+            continue
+        dp_v = [0.0] * (cap_u + 1)
+        for idx_i, x in enumerate(paid_items):
+            ch_i = list(base_chains[idx_i])
+            pu = int(x["price"]) // g_gcd
+            stk = int(x["stk"])
+            u_ev = float(x["u_ev"])
+            k_eff = int(k_map_o.get(idx_i, 0) or 0)
+            if k_eff > 0 and stk * pu <= cap_u:
+                acc_e = stk * u_ev
+                for s_i in range(1, k_eff + 1):
+                    cu = (stk + s_i) * pu
+                    if cu > cap_u:
+                        break
+                    acc_e += float(x["step_evs"][s_i - 1])
+                    ch_i.append((cu, acc_e))
+            elif idx_i in tail_indices and rem_s_o > 0 and stk * pu <= cap_u:
+                tail_steps = min(rem_s_o, int(x["max_steps"]))
+                acc_e = stk * u_ev
+                for s_i in range(1, tail_steps + 1):
+                    cu = (stk + s_i) * pu
+                    if cu > cap_u:
+                        break
+                    p_reach = sum(pr_d for cnt_k, pr_d in x["dist"].items() if cnt_k >= s_i)
+                    acc_e += p_reach * float(x["step_evs"][s_i - 1])
+                    ch_i.append((cu, acc_e))
+            if len(ch_i) <= 1:
+                continue
+            nxt_dp = list(dp_v)
+            for cu, ev_c in ch_i[1:]:
+                for g_u in range(cap_u - cu, -1, -1):
+                    cand_v = dp_v[g_u] + ev_c
+                    if cand_v > nxt_dp[g_u + cu]:
+                        nxt_dp[g_u + cu] = cand_v
+            dp_v = nxt_dp
+        exp_paid_ev += pr_o * dp_v[cap_u]
+
+    joint_tot = max(det_ev, round(exp_paid_ev + ev_zero_free + gift_ev_det, 1))
+    arashi_extra = round(max(0.0, joint_tot - det_ev), 1)
+    return joint_tot, arashi_extra
+
+
 def _plan_r48_final_shop(
     dp: _WeekendDpCtx,
     fctx: _FinalStepCtx,
@@ -4189,7 +4497,7 @@ def _plan_r48_final_shop(
 ) -> dict:
     """
     雪原大师 ch6 R48 跨日进入 R49 决赛前终店仍开放：所有候选动作（扭蛋/街机/轻重打工/末训）
-    统一复用终局清仓背包 + 岚山补货槽 DP 同标尺估值；老东部 ch5 维持 plan_final_shop_stats 零漂移。
+    统一复用终局清仓背包 × 岚山补货联合精确期望估值；老东部 ch5 维持 plan_final_shop_stats 零漂移。
     """
     state = dp.state
     strategy = dp.strategy
@@ -4201,9 +4509,8 @@ def _plan_r48_final_shop(
     ag = max(0, int(avail_gold))
     if init_props is None and ag in _r49_clr_cache:
         return _r49_clr_cache[ag]
-    clr = plan_final_match_shop_clearance(state, strategy, avail_gold=ag, init_props=init_props)
-    arashi_ev = _calc_final_clearance_arashi_restock_ev(dp, clr)
-    tot_ev = round(float(clr.get("ev", 0.0) or 0.0) + arashi_ev, 1)
+    clr = _get_r49_raw_clearance(dp, fctx, ag, init_props=init_props)
+    tot_ev, arashi_ev = _eval_r48_joint_clearance_with_arashi(dp, fctx, ag, clr, init_props=init_props)
     paid_parts: list[str] = []
     buy_items: list[dict] = []
     for it_c in (clr.get("items") or []):
@@ -5196,6 +5503,163 @@ def _eval_final_step_extra_train(
                     "shop_buys": list(best_inv_t_sun["items"]) + list(best_pot_t_sun["items"]),
                 })
 
+def _apply_r48_arashiyama_probe_first(
+    dp: _WeekendDpCtx,
+    fctx: _FinalStepCtx,
+    sun_options: list[dict],
+) -> None:
+    """
+    雪原 ch6 R48 跨日终店 × 岚山吟子（1041）闭环先买探补货优化：
+    1. 仅当首选是延后清仓的打工分支（重打工/轻打工 + 决赛前🛒）且岚山仍有剩余补货槽时触发；
+    2. 信息价值闸门（VOI > 0）：若去掉全部未知未来补货后，仅靠货架确定库存打工依然稳赢所有街机/扭蛋
+       （`v_work_det >= best_alt_ev_det`），说明无论补货黑红都必须打工，保持「无脑打工 + 留决赛前买」，
+       绝不在低预算下提前乱买破坏最优岚山买购顺序；
+    3. 一旦打工仅靠赌未来岚山补货才压过街机/扭蛋（`best_alt_ev_det > v_work_det`），则按打工后完整预算
+       `gold + work_gold` 排出最优岚山顺位，并从队首严格截取与最强非打工分支的「高优公共必买前缀」
+       （保证买完后余额仍 >= 最强替代动作价、不锁死替代路线、不买酸奶等低 EV 杂货、不颠倒岚山顺位），
+       在 R48 先买实时观测补货结果，下一帧随真实货架自动定夺打工还是街机/扭蛋。
+    """
+    if (
+        not fctx.final_store_persists_r49
+        or dp.is_weekday_outing
+        or dp.is_special_event_gasha
+        or dp.is_gasha_continue
+        or not sun_options
+    ):
+        return
+    top_sun = sun_options[0]
+    top_act = top_sun.get("act")
+    if top_act not in ((8, 20), (8, 19)):
+        return
+    if top_sun.get("shop_buys") or "决赛前🛒" not in str(top_sun.get("compact") or ""):
+        return
+
+    state = dp.state
+    strategy = dp.strategy
+    ar_prof = get_arashiyama_restock_profile(state)
+    if not ar_prof.get("active") or int(ar_prof.get("rem_total", 0) or 0) <= 0:
+        return
+
+    gold = dp.gold
+    is_heavy = (top_act == (8, 20))
+    work_gold = dp.wh_today_gold if is_heavy else dp.wl_today_gold
+    work_dir_ev = (
+        dp.calc_wh_dir_ev(dp.wh_mates, dp.wh_urgent, start_ps=dp.ps)
+        if is_heavy
+        else dp.wl_ev_direct
+    )
+    clr_work_det = _get_r49_raw_clearance(dp, fctx, gold + work_gold)
+    v_work_det = round(float(work_dir_ev) + float(clr_work_det.get("ev", 0.0) or 0.0), 1)
+
+    best_alt_ev_det = -1.0
+    best_alt_price = 0
+    best_alt_clr_det: Optional[dict] = None
+    for g_it in (dp.scored_gashapon or []):
+        gp = int(g_it.get("price", 0) or 0)
+        if gold < gp:
+            continue
+        g_inst = int(g_it.get("instant_gold", 0) or 0)
+        clr_a = _get_r49_raw_clearance(dp, fctx, max(0, gold - gp + g_inst))
+        v_a = round(float(g_it.get("ev", 0.0) or 0.0) + float(clr_a.get("ev", 0.0) or 0.0), 1)
+        if v_a > best_alt_ev_det:
+            best_alt_ev_det = v_a
+            best_alt_price = gp
+            best_alt_clr_det = clr_a
+    for mg_it in (dp.scored_minigame or []):
+        mp = int(mg_it.get("price", 0) or 0)
+        if gold < mp:
+            continue
+        clr_m = _get_r49_raw_clearance(dp, fctx, max(0, gold - mp))
+        v_m = round(float(mg_it.get("ev", 0.0) or 0.0) + float(clr_m.get("ev", 0.0) or 0.0), 1)
+        if v_m > best_alt_ev_det:
+            best_alt_ev_det = v_m
+            best_alt_price = mp
+            best_alt_clr_det = clr_m
+
+    # 即使零额外未知补货打工依然稳赢：无条件打工，保持「留决赛前买」
+    if best_alt_clr_det is None or best_alt_ev_det <= v_work_det + 0.5:
+        return
+
+    work_paid = [
+        dict(x)
+        for x in (clr_work_det.get("items") or [])
+        if x.get("kind") in ("stat", "special") and int(x.get("price", 0) or 0) > 0
+    ]
+    if not work_paid:
+        return
+
+    ordered_work = order_items_for_arashiyama_restock(
+        work_paid,
+        state,
+        strategy=strategy,
+        avail_gold=gold + work_gold,
+        is_final=True,
+    )
+    top_ev_per_g = max(
+        (
+            float(x.get("ev", 0.0) or 0.0)
+            / max(1.0, float(max(1, int(x.get("count", 1) or 1)) * max(1, int(x.get("price", 1) or 1))))
+        )
+        for x in ordered_work
+    )
+    probe_ev_per_g_floor = min(0.65, 0.55 * top_ev_per_g)
+
+    alt_cnt_map = {
+        int(x["id"]): max(1, int(x.get("count", 1) or 1))
+        for x in (best_alt_clr_det.get("items") or [])
+        if x.get("kind") in ("stat", "special") and int(x.get("price", 0) or 0) > 0
+    }
+    free_gold_bonus = int(clr_work_det.get("free_gold_bonus", 0) or 0)
+    probe_budget_cap = max(0, gold + free_gold_bonus - best_alt_price)
+    restock_tbl = ar_prof.get("restock_tbl") or {}
+    per_cap = int(ar_prof.get("per_item_cap", 2) or 2)
+
+    probe_buys: list[dict] = []
+    probe_names: list[str] = []
+    spent_probe = 0
+    has_restock_probe = False
+
+    for it_w in ordered_work:
+        iid = int(it_w.get("id", 0) or 0)
+        p = int(it_w.get("price", 0) or 0)
+        cnt_w = max(1, int(it_w.get("count", 1) or 1))
+        if iid <= 0 or p <= 0:
+            break
+        u_ev = float(it_w.get("ev", 0.0) or 0.0) / float(cnt_w)
+        if (u_ev / float(p)) < probe_ev_per_g_floor:
+            break
+        cnt_a = int(alt_cnt_map.get(iid, 0) or 0)
+        rem_bud = probe_budget_cap - spent_probe
+        k_common = min(cnt_w, cnt_a, rem_bud // p) if rem_bud >= p else 0
+        if k_common <= 0:
+            break
+        can_rst = bool(it_w.get("is_restockable", False)) and int(restock_tbl.get(iid, 0) or 0) < per_cap
+        probe_buys.append({
+            "id": iid,
+            "count": k_common,
+            "cat": "stat",
+            "price": p,
+            "arashiyama_restock_prio": bool(it_w.get("arashiyama_restock_prio") or can_rst),
+            "reason": "先买探岚山补货",
+        })
+        probe_names.append(f"{it_w['name']}{'×' + str(k_common) if k_common > 1 else ''}")
+        spent_probe += k_common * p
+        if can_rst:
+            has_restock_probe = True
+        if k_common < cnt_w:
+            break
+
+    if not probe_buys or not has_restock_probe:
+        return
+
+    top_sun["shop_buys"] = probe_buys
+    work_short = dp.wh_short if is_heavy else dp.wl_short
+    top_sun["compact"] = f"🛒先探{'+'.join(probe_names)}(测补货) + {work_short}"
+
+
+    # End of _apply_r48_arashiyama_probe_first
+
+
 def _solve_final_step_weekend(dp: _WeekendDpCtx) -> dict:
     """周末最后 1 动（常规周日 2/2、R48 末周唯一 1 动与野上平日额外出行）单步寻优总控。"""
     state = dp.state
@@ -5261,6 +5725,7 @@ def _solve_final_step_weekend(dp: _WeekendDpCtx) -> dict:
             })
 
     sun_options.sort(key=lambda x: x["total_ev"], reverse=True)
+    _apply_r48_arashiyama_probe_first(dp, fctx, sun_options)
     top_sun = sun_options[0]
     headline = f"👑 首选(EV:{_to_net_ev(dp, top_sun['total_ev']):.0f})：{top_sun['compact']}"
     alt_compact = ""

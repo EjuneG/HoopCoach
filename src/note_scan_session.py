@@ -40,6 +40,7 @@ from note_card_parser import (
     FORMATION_RIGHT_MIN_X1920,
     LOW_SCORE_CUTOFF,
     MIN_KEEP_RANK,
+    detect_formation_tab,
     get_default_avatar_matcher,
     is_rank_cutoff_card,
     note_ui_scale,
@@ -286,6 +287,7 @@ class BucketState:
         self.card_clusters: list[set[str]] = []
         self.continuity_broken: bool = False
         self.continuity_warning: str = ""
+        self.continuity_gap_short: str = ""
         self.continuity_recovered: bool = False
         self.reached_cutoff: bool = False
         self.gold_boundary_seen: bool = False
@@ -310,6 +312,7 @@ class BucketState:
         self.locked_green: bool = False
         self.last_viewport_strip = None
         self.last_viewport_view: str = ""
+        self.recent_viewport_strips: list = []
         self.last_scroll_dy: float = 0.0
         self.last_scroll_ncc: float = 0.0
         self.unmatched_slots_total: int = 0
@@ -327,6 +330,7 @@ class BucketState:
         self.card_clusters.clear()
         self.continuity_broken = False
         self.continuity_warning = ""
+        self.continuity_gap_short = ""
         self.continuity_recovered = False
         self.reached_cutoff = False
         self.gold_boundary_seen = False
@@ -351,6 +355,7 @@ class BucketState:
         self.locked_green = False
         self.last_viewport_strip = None
         self.last_viewport_view = ""
+        self.recent_viewport_strips.clear()
         self.last_scroll_dy = 0.0
         self.last_scroll_ncc = 0.0
         self.unmatched_slots_total = 0
@@ -1339,6 +1344,7 @@ class NoteVisualScanSession:
         sort_desc: bool = True,
         filter_off: bool = True,
         at_list_bottom: bool = False,
+        odometry_chain: Optional[dict] = None,
     ) -> dict:
         if img is None:
             return {"processed": False, "changed": False, "valid": False}
@@ -1497,33 +1503,79 @@ class NoteVisualScanSession:
 
             if vp_info is not None:
                 cur_strip, px_per_row, max_cont_dy = vp_info
+                est_fn = _resolve_hook(
+                    "estimate_viewport_scroll_dy_ncc",
+                    estimate_viewport_scroll_dy_ncc,
+                    "_estimate_viewport_scroll_dy_ncc",
+                )
                 if (
                     bstate.last_viewport_strip is not None
                     and bstate.last_viewport_view == vt
                     and bstate.frames_seen > 0
                 ):
-                    scroll_dy, scroll_ncc, scroll_mad = _resolve_hook(
-                        "estimate_viewport_scroll_dy_ncc",
-                        estimate_viewport_scroll_dy_ncc,
-                        "_estimate_viewport_scroll_dy_ncc",
-                    )(
-                        bstate.last_viewport_strip,
-                        cur_strip,
-                        px_per_row_1080=px_per_row,
-                    )
-                    # 四重防伪铁锁：
-                    # ① RGB_NCC >= 0.82 且 RGB_MAD <= 15.0（实机同块像素滚屏 ~0.88~0.99 / MAD<10；跨屏骨架撞车 ~0.65 / MAD>25）；
-                    # ② 位移在视口真实重叠范围内 (|dy| <= max_cont_dy)；
-                    # ③ 若完整卡片零重叠，必须存在真实滚动位移 (|dy| >= 60px)，杜绝 dy≈0 原地换页伪桥接！
+                    # 优先对比上一锚点；若上一帧偶发运动微糊导致失配，再回退尝试前前清晰锚点，彻底避免单帧糊影误报断层
+                    candidate_anchors = [bstate.last_viewport_strip]
+                    for anc in reversed(bstate.recent_viewport_strips):
+                        if anc is not None and anc is not bstate.last_viewport_strip:
+                            candidate_anchors.append(anc)
+                            break
+                    for idx_anc, prev_anc in enumerate(candidate_anchors):
+                        dy_try, ncc_try, mad_try = est_fn(
+                            prev_anc,
+                            cur_strip,
+                            px_per_row_1080=px_per_row,
+                        )
+                        if idx_anc == 0:
+                            scroll_dy, scroll_ncc, scroll_mad = dy_try, ncc_try, mad_try
+                        # 四重防伪铁锁：
+                        # ① RGB_NCC >= 0.82 且 RGB_MAD <= 15.0（实机同块像素滚屏 ~0.88~0.99 / MAD<10；跨屏骨架撞车 ~0.65 / MAD>25）；
+                        # ② 位移在视口真实重叠范围内 (|dy| <= max_cont_dy)；
+                        # ③ 若完整卡片零重叠，必须存在真实滚动位移 (|dy| >= 60px)，杜绝 dy≈0 原地换页伪桥接！
+                        if (
+                            ncc_try >= 0.82
+                            and mad_try <= 15.0
+                            and abs(dy_try) <= max_cont_dy
+                            and (has_card_overlap or abs(dy_try) >= 60.0)
+                        ):
+                            scroll_dy, scroll_ncc, scroll_mad = dy_try, ncc_try, mad_try
+                            pixel_continuous = True
+                            break
+
+                    # 高频 20+ FPS 采集线程光流接力认证：
+                    # 相邻关键帧之间已由逐帧 45ms RGB 光流证明未跳过任何一行（且每 ~1.1 行均已抽帧送入解析）
                     if (
-                        scroll_ncc >= 0.82
-                        and scroll_mad <= 15.0
-                        and abs(scroll_dy) <= max_cont_dy
-                        and (has_card_overlap or abs(scroll_dy) >= 60.0)
+                        not pixel_continuous
+                        and not tab_switched
+                        and isinstance(odometry_chain, dict)
+                        and odometry_chain.get("continuous") is True
                     ):
-                        pixel_continuous = True
-                bstate.last_viewport_strip = cur_strip
-                bstate.last_viewport_view = vt
+                        ch_steps = int(odometry_chain.get("steps") or 0)
+                        ch_min_ncc = float(odometry_chain.get("min_ncc") or 0.0)
+                        ch_total_dy = float(odometry_chain.get("total_dy") or 0.0)
+                        ch_vt = str(odometry_chain.get("view_type") or "")
+                        ch_bk = str(odometry_chain.get("bucket") or "")
+                        if (
+                            ch_steps >= 2
+                            and ch_min_ncc >= 0.80
+                            and (not ch_vt or ch_vt == vt)
+                            and (not ch_bk or ch_bk == bucket)
+                            and abs(ch_total_dy) <= (max_cont_dy * 1.45)
+                            and (has_card_overlap or abs(ch_total_dy) >= 60.0)
+                        ):
+                            pixel_continuous = True
+                            scroll_dy = round(ch_total_dy, 1)
+                            scroll_ncc = round(max(scroll_ncc, ch_min_ncc), 4)
+
+                # 锚点防糊保护：滚屏途中偶发 0 卡糊帧绝不覆盖上一个清晰视口锚点
+                if len(cards) > 0 or bstate.last_viewport_strip is None or bstate.last_viewport_view != vt:
+                    if bstate.last_viewport_view != vt:
+                        bstate.recent_viewport_strips.clear()
+                    bstate.last_viewport_strip = cur_strip
+                    bstate.last_viewport_view = vt
+                    if len(cards) > 0:
+                        bstate.recent_viewport_strips.append(cur_strip)
+                        if len(bstate.recent_viewport_strips) > 2:
+                            del bstate.recent_viewport_strips[:-2]
                 bstate.last_scroll_dy = scroll_dy
                 bstate.last_scroll_ncc = scroll_ncc
 
@@ -1550,6 +1602,7 @@ class NoteVisualScanSession:
                 bstate.continuity_broken = True
                 bstate.continuity_recovered = False
                 gap_hint = self._describe_continuity_gap(bstate, cards)
+                bstate.continuity_gap_short = self._format_continuity_gap_short(gap_hint)
                 if gap_hint:
                     bstate.continuity_warning = (
                         f"检测到【{self._bucket_label(bucket)}】在 {gap_hint} 之间滑太快出现断层，"
@@ -1566,6 +1619,7 @@ class NoteVisualScanSession:
                 if was_broken:
                     bstate.continuity_broken = False
                     bstate.continuity_warning = ""
+                    bstate.continuity_gap_short = ""
                     bstate.continuity_recovered = True
                     changed = True
 
@@ -1806,6 +1860,17 @@ class NoteVisualScanSession:
         spans.sort(key=lambda x: x[0], reverse=True)
         return f"{spans[0][3]} ↔ {spans[1][1]}"
 
+    @staticmethod
+    def _format_continuity_gap_short(gap_hint: str) -> str:
+        """将「白神 655」 ↔ 「希雅 629」压缩为适合悬浮胶囊直显的紧凑形式：白神655↔希雅629。"""
+        if not gap_hint:
+            return ""
+        s = str(gap_hint).replace("「", "").replace("」", "")
+        parts = [re.sub(r"\s+", "", p) for p in s.split("↔") if p.strip()]
+        if len(parts) >= 2:
+            return f"{parts[0]}↔{parts[1]}"
+        return re.sub(r"\s+", "", s)
+
     def is_bucket_authoritative(self, bucket: str) -> bool:
         """
         判断指定桶是否满足完整核销条件：
@@ -1890,6 +1955,7 @@ class NoteVisualScanSession:
                     "newbie_gold_mode": bs.newbie_gold_mode,
                     "continuity_broken": bs.continuity_broken,
                     "continuity_warning": bs.continuity_warning,
+                    "continuity_gap_short": bs.continuity_gap_short,
                     "continuity_recovered": bs.continuity_recovered,
                     "mixed_order_detected": bs.mixed_order_detected,
                     "order_warning": bs.order_warning,
@@ -1921,10 +1987,12 @@ class NoteVisualScanSession:
         with self._lock:
             tc = self.total_tier_counts()
             order_warn = ""
+            gap_short = ""
             for bs in self.buckets.values():
-                if bs.order_warning:
+                if bs.order_warning and not order_warn:
                     order_warn = bs.order_warning
-                    break
+                if bs.continuity_broken and bs.continuity_gap_short and not gap_short:
+                    gap_short = bs.continuity_gap_short
             return {
                 "active_view": self.active_view,
                 "active_tab": self.active_tab,
@@ -1933,6 +2001,7 @@ class NoteVisualScanSession:
                 "frames_processed": self.frames_processed,
                 "frames_skipped": self.frames_skipped,
                 "continuity_broken": self.continuity_broken,
+                "continuity_gap_short": gap_short,
                 "mixed_order_detected": self.mixed_order_detected,
                 "order_warning": order_warn,
                 "detail_updates_count": len(self.detail_updates),
@@ -2032,6 +2101,407 @@ class NoteVisualScanSession:
                 "three_lights": self.get_three_lights_status(),
                 "tier_counts": self.total_tier_counts(),
             }
+
+
+class HighSpeedNoteScanPipeline:
+    """
+    20+ FPS 生产者-消费者高速异步关键帧扫描流水线（纯外部只读截屏，零侵入红线）：
+    - Producer 线程高频抓帧（默认 45ms ≈ 22 FPS），只做 <3ms 轻量条带光流追踪与速度监测，
+      按位移步进（约 1.1 行）+ 停手稳态自动抽取清晰关键帧推入有界队列，绝不被卡片解析阻塞；
+    - Consumer 线程按序调用 `session.feed_image(..., odometry_chain=...)`，
+      并在手动停止或滑到底松手时将队列里已拍下的最后几帧完整消化后再入库。
+    """
+
+    def __init__(
+        self,
+        session: NoteVisualScanSession,
+        capture_fn: Callable[[], object],
+        *,
+        view_type: str = "auto",
+        capture_interval_sec: float = 0.045,
+        max_queue_size: int = 40,
+        max_duration_sec: float = 360.0,
+        on_frame_result: Optional[Callable[[dict], None]] = None,
+        on_capture_error: Optional[Callable[[str], None]] = None,
+        should_auto_stop: Optional[Callable[[NoteVisualScanSession], tuple[bool, str]]] = None,
+        on_done: Optional[Callable[[bool, str], None]] = None,
+    ) -> None:
+        self.session = session
+        self.capture_fn = capture_fn
+        self.view_type = str(view_type or "auto").strip() or "auto"
+        self.capture_interval_sec = max(0.015, min(0.50, float(capture_interval_sec or 0.045)))
+        self.max_queue_size = max(6, int(max_queue_size or 40))
+        self.max_duration_sec = max(5.0, float(max_duration_sec or 360.0))
+        self.on_frame_result = on_frame_result
+        self.on_capture_error = on_capture_error
+        self.should_auto_stop = should_auto_stop
+        self.on_done = on_done
+
+        self._queue: queue.Queue = queue.Queue(maxsize=self.max_queue_size)
+        self._stop_capture_evt = threading.Event()
+        self._abort_evt = threading.Event()
+        self._producer_done_evt = threading.Event()
+        self._done_evt = threading.Event()
+        self._metrics_lock = threading.Lock()
+        self._started_at: float = 0.0
+        self._frames_captured: int = 0
+        self._keyframes_enqueued: int = 0
+        self._keyframes_consumed: int = 0
+        self._speed_warn_until: float = 0.0
+        self._last_scroll_speed_px_s: float = 0.0
+        self._capture_fps: float = 0.0
+        self._auto_stopped: bool = False
+        self._auto_stop_reason: str = ""
+        self._producer_thread: Optional[threading.Thread] = None
+        self._consumer_thread: Optional[threading.Thread] = None
+        self._started: bool = False
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        self._started_at = time.monotonic()
+        self._producer_thread = threading.Thread(
+            target=self._producer_loop,
+            name="note-scan-capture-producer",
+            daemon=True,
+        )
+        self._consumer_thread = threading.Thread(
+            target=self._consumer_loop,
+            name="note-scan-parse-consumer",
+            daemon=True,
+        )
+        self._producer_thread.start()
+        self._consumer_thread.start()
+
+    def request_stop(self, *, drain: bool = True) -> None:
+        """停止抓帧；drain=True 时保留消费线程把队列中已拍下的关键帧消化完。"""
+        self._stop_capture_evt.set()
+        if not drain:
+            self._abort_evt.set()
+            try:
+                while True:
+                    self._queue.get_nowait()
+                    self._queue.task_done()
+            except queue.Empty:
+                pass
+
+    def join(self, timeout: float = 4.0) -> None:
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        if self._producer_thread is not None and self._producer_thread.is_alive():
+            rem = max(0.05, deadline - time.monotonic())
+            self._producer_thread.join(timeout=rem)
+        if self._consumer_thread is not None and self._consumer_thread.is_alive():
+            rem = max(0.05, deadline - time.monotonic())
+            self._consumer_thread.join(timeout=rem)
+
+    def stop_and_drain(self, *, drain: bool = True, timeout: float = 3.5) -> tuple[bool, str]:
+        self.request_stop(drain=drain)
+        self.join(timeout=timeout)
+        if not self._done_evt.is_set():
+            self._abort_evt.set()
+            self.join(timeout=0.5)
+        with self._metrics_lock:
+            return self._auto_stopped, self._auto_stop_reason
+
+    def get_metrics(self) -> dict:
+        now = time.monotonic()
+        with self._metrics_lock:
+            pending = int(self._queue.qsize())
+            return {
+                "pending_frames": pending,
+                "draining_queue": bool(pending >= 2 or (self._stop_capture_evt.is_set() and pending > 0)),
+                "scroll_speed_warn": bool(now < self._speed_warn_until),
+                "scroll_speed_px_s": round(self._last_scroll_speed_px_s, 1),
+                "capture_fps": round(self._capture_fps, 1),
+                "frames_captured": self._frames_captured,
+                "keyframes_enqueued": self._keyframes_enqueued,
+                "keyframes_consumed": self._keyframes_consumed,
+            }
+
+    def _enqueue_keyframe(self, img, odometry_chain: Optional[dict], *, priority_replace: bool = False) -> bool:
+        item = (img, odometry_chain)
+        try:
+            self._queue.put_nowait(item)
+            with self._metrics_lock:
+                self._keyframes_enqueued += 1
+            return True
+        except queue.Full:
+            if priority_replace:
+                try:
+                    self._queue.get_nowait()
+                    self._queue.task_done()
+                    self._queue.put_nowait(item)
+                    with self._metrics_lock:
+                        self._keyframes_enqueued += 1
+                    return True
+                except Exception:
+                    return False
+            return False
+
+    def _producer_loop(self) -> None:
+        deadline = time.monotonic() + self.max_duration_sec
+        prev_raw_sig = None
+        prev_strip = None
+        prev_strip_view = ""
+        prev_strip_bucket = ""
+        prev_capture_ts = 0.0
+        accum_dy = 0.0
+        chain_steps = 0
+        chain_min_ncc = 1.0
+        chain_ok = True
+        moving = False
+        last_enqueued_ts = 0.0
+        last_err_ts = 0.0
+        fps_win_start = time.monotonic()
+        fps_win_cnt = 0
+
+        est_fn = _resolve_hook(
+            "estimate_viewport_scroll_dy_ncc",
+            estimate_viewport_scroll_dy_ncc,
+            "_estimate_viewport_scroll_dy_ncc",
+        )
+        vp_fn = _resolve_hook(
+            "extract_viewport_strip",
+            extract_viewport_strip,
+            "_extract_viewport_strip",
+        )
+
+        def _reset_chain() -> None:
+            nonlocal accum_dy, chain_steps, chain_min_ncc, chain_ok
+            accum_dy = 0.0
+            chain_steps = 0
+            chain_min_ncc = 1.0
+            chain_ok = True
+
+        try:
+            while not self._stop_capture_evt.is_set() and not self._abort_evt.is_set():
+                t0 = time.monotonic()
+                if t0 >= deadline:
+                    with self._metrics_lock:
+                        self._auto_stopped = True
+                        self._auto_stop_reason = "timeout"
+                    self._stop_capture_evt.set()
+                    break
+
+                try:
+                    img = self.capture_fn()
+                except Exception as exc:
+                    img = None
+                    if self.on_capture_error and (t0 - last_err_ts) >= 1.0:
+                        last_err_ts = t0
+                        try:
+                            self.on_capture_error(f"跟拍抓屏异常：{exc}")
+                        except Exception:
+                            pass
+
+                now = time.monotonic()
+                if img is None:
+                    prev_strip = None
+                    prev_raw_sig = None
+                    moving = False
+                    _reset_chain()
+                    if self.on_capture_error and (now - last_err_ts) >= 1.2:
+                        last_err_ts = now
+                        try:
+                            self.on_capture_error("未检测到可见的《篮球少女》游戏窗口，请切到游戏笔记页。")
+                        except Exception:
+                            pass
+                    sleep_left = max(0.02, self.capture_interval_sec - (now - t0))
+                    self._stop_capture_evt.wait(sleep_left)
+                    continue
+
+                with self._metrics_lock:
+                    self._frames_captured += 1
+                fps_win_cnt += 1
+                if (now - fps_win_start) >= 0.8:
+                    with self._metrics_lock:
+                        self._capture_fps = fps_win_cnt / max(0.1, now - fps_win_start)
+                    fps_win_start = now
+                    fps_win_cnt = 0
+
+                raw_sig = _compute_raw_thumb_sig(img)
+                is_same_raw = bool(prev_raw_sig is not None and _raw_thumbs_similar(prev_raw_sig, raw_sig))
+                prev_raw_sig = raw_sig
+
+                if is_same_raw:
+                    # 刚从滚动停稳的瞬间：立刻推送最清晰的停手帧，确保最后半屏与边界/触底无模糊
+                    if moving:
+                        moving = False
+                        chain_payload = (
+                            {
+                                "continuous": bool(chain_ok and chain_steps >= 2),
+                                "total_dy": round(accum_dy, 1),
+                                "steps": chain_steps,
+                                "min_ncc": round(chain_min_ncc, 4),
+                                "view_type": prev_strip_view,
+                                "bucket": prev_strip_bucket,
+                            }
+                            if chain_steps > 0
+                            else None
+                        )
+                        self._enqueue_keyframe(img, chain_payload, priority_replace=True)
+                        last_enqueued_ts = now
+                        _reset_chain()
+                    elif (now - last_enqueued_ts) >= 0.16 and self._queue.empty():
+                        # 静止空载心跳：用于首帧进入识别与静态重扫稳态复核
+                        self._enqueue_keyframe(img, None)
+                        last_enqueued_ts = now
+                    prev_capture_ts = now
+                    sleep_left = max(0.008, self.capture_interval_sec - (time.monotonic() - t0))
+                    self._stop_capture_evt.wait(sleep_left)
+                    continue
+
+                # 画面已变化（滚动 / 切页 / 切 Tab）
+                moving = True
+                cur_vt = str(getattr(self.session, "active_view", None) or "")
+                cur_bk = str(getattr(self.session, "active_tab", None) or "own")
+                if cur_vt not in ("formation_train_note_select_view", "train_note_main_view_v2"):
+                    prev_strip = None
+                    prev_strip_view = ""
+                    prev_strip_bucket = ""
+                    _reset_chain()
+                    if (now - last_enqueued_ts) >= 0.08 or last_enqueued_ts == 0.0:
+                        self._enqueue_keyframe(img, None)
+                        last_enqueued_ts = now
+                    prev_capture_ts = now
+                    sleep_left = max(0.008, self.capture_interval_sec - (time.monotonic() - t0))
+                    self._stop_capture_evt.wait(sleep_left)
+                    continue
+
+                # 0ms 快速识别选笔记三栏 Tab 切换，避免把切 Tab 的首帧误算成同栏光流断层
+                if cur_vt == "formation_train_note_select_view":
+                    try:
+                        det_tab = detect_formation_tab(img)
+                        if det_tab in ("own", "friend", "guild"):
+                            cur_bk = det_tab
+                    except Exception:
+                        pass
+
+                vp_info = vp_fn(img, cur_vt, cur_bk)
+                if vp_info is None:
+                    prev_strip = None
+                    _reset_chain()
+                    if (now - last_enqueued_ts) >= 0.10:
+                        self._enqueue_keyframe(img, None)
+                        last_enqueued_ts = now
+                    prev_capture_ts = now
+                    sleep_left = max(0.008, self.capture_interval_sec - (time.monotonic() - t0))
+                    self._stop_capture_evt.wait(sleep_left)
+                    continue
+
+                cur_strip, px_per_row, max_cont_dy = vp_info
+                # Tab 或视图刚切换：立刻重置光流链并马上入队首帧
+                if prev_strip is None or prev_strip_view != cur_vt or prev_strip_bucket != cur_bk:
+                    prev_strip = cur_strip
+                    prev_strip_view = cur_vt
+                    prev_strip_bucket = cur_bk
+                    _reset_chain()
+                    self._enqueue_keyframe(img, None, priority_replace=True)
+                    last_enqueued_ts = now
+                    prev_capture_ts = now
+                    sleep_left = max(0.008, self.capture_interval_sec - (time.monotonic() - t0))
+                    self._stop_capture_evt.wait(sleep_left)
+                    continue
+
+                dy_step, ncc_step, mad_step = est_fn(prev_strip, cur_strip, px_per_row_1080=px_per_row)
+                dt_step = max(0.02, now - prev_capture_ts) if prev_capture_ts > 0 else self.capture_interval_sec
+                prev_strip = cur_strip
+                prev_capture_ts = now
+
+                step_ok = bool(ncc_step >= 0.80 and mad_step <= 16.0 and abs(dy_step) <= max_cont_dy)
+                if step_ok:
+                    speed_px_s = abs(dy_step) / dt_step
+                    with self._metrics_lock:
+                        self._last_scroll_speed_px_s = speed_px_s
+                        # 接近单步安全位移上限 62% 或高速狂滚（>1600 px/s）提前给温和黄灯提示
+                        if abs(dy_step) >= (max_cont_dy * 0.62) or speed_px_s >= 1600.0:
+                            self._speed_warn_until = now + 1.2
+                    accum_dy += dy_step
+                    chain_steps += 1
+                    chain_min_ncc = min(chain_min_ncc, ncc_step)
+
+                    # 关键帧步长：选笔记每滚 ~230px（约 1.1 行，保持 >55% 重叠），背包每滚 ~340px（约 1.2 行）
+                    keyframe_stride = 230.0 if cur_vt == "formation_train_note_select_view" else 340.0
+                    if abs(accum_dy) >= keyframe_stride or (now - last_enqueued_ts) >= 0.18:
+                        chain_payload = {
+                            "continuous": bool(chain_ok and chain_steps >= 2),
+                            "total_dy": round(accum_dy, 1),
+                            "steps": chain_steps,
+                            "min_ncc": round(chain_min_ncc, 4),
+                            "view_type": cur_vt,
+                            "bucket": cur_bk,
+                        }
+                        self._enqueue_keyframe(img, chain_payload)
+                        last_enqueued_ts = now
+                        _reset_chain()
+                else:
+                    # 单步光流断裂（如拖滚动条大甩屏或弹窗遮挡）：立刻入队让状态机实时裁决
+                    chain_ok = False
+                    self._enqueue_keyframe(img, None, priority_replace=True)
+                    last_enqueued_ts = now
+                    _reset_chain()
+
+                sleep_left = max(0.008, self.capture_interval_sec - (time.monotonic() - t0))
+                self._stop_capture_evt.wait(sleep_left)
+        finally:
+            self._producer_done_evt.set()
+
+    def _consumer_loop(self) -> None:
+        try:
+            while not self._abort_evt.is_set():
+                try:
+                    img, odometry_chain = self._queue.get(timeout=0.05)
+                except queue.Empty:
+                    if self._producer_done_evt.is_set():
+                        break
+                    continue
+
+                try:
+                    feed = self.session.feed_image(
+                        img,
+                        view_type=self.view_type,
+                        odometry_chain=odometry_chain,
+                    )
+                    with self._metrics_lock:
+                        self._keyframes_consumed += 1
+                    if self.on_frame_result is not None:
+                        try:
+                            self.on_frame_result(feed)
+                        except Exception:
+                            pass
+                    if self.should_auto_stop is not None:
+                        try:
+                            hit_stop, reason = self.should_auto_stop(self.session)
+                        except Exception:
+                            hit_stop, reason = False, ""
+                        if hit_stop:
+                            with self._metrics_lock:
+                                self._auto_stopped = True
+                                self._auto_stop_reason = str(reason or "cutoff")
+                            self._stop_capture_evt.set()
+                            self._abort_evt.set()
+                            break
+                except Exception as exc:
+                    if self.on_capture_error is not None:
+                        try:
+                            self.on_capture_error(f"跟拍帧异常：{exc}")
+                        except Exception:
+                            pass
+                finally:
+                    try:
+                        self._queue.task_done()
+                    except Exception:
+                        pass
+        finally:
+            self._done_evt.set()
+            if self.on_done is not None:
+                with self._metrics_lock:
+                    a_stop, a_reason = self._auto_stopped, self._auto_stop_reason
+                try:
+                    self.on_done(a_stop, a_reason)
+                except Exception:
+                    pass
 
 
 def scan_single_note_image_and_commit(

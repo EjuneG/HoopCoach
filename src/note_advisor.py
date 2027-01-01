@@ -1078,6 +1078,31 @@ def get_note_position_aptitude(note: dict, target_pos: str) -> dict:
     }
 
 
+def extract_note_pos_aptitudes(note: dict, native_pos: str = "") -> dict:
+    """
+    提取单本笔记拥有的全部位置适性及非原生位置的跨位适性列表（供笔记规划与单卡反查统一复用）。
+    """
+    n_pos = normalize_pos_code(native_pos)
+    pos_aptitudes: dict[str, dict] = {}
+    cross_pos_codes: list[str] = []
+    if isinstance(note, dict):
+        for pcode in VALID_POS_CODES:
+            pa = get_note_position_aptitude(note, pcode)
+            if pa["has_apt"]:
+                pos_aptitudes[pcode] = {
+                    "star": pa["star"],
+                    "known": bool(pa["known"]),
+                    "trig_prob": pa["trig_prob"],
+                }
+                if n_pos and pcode != n_pos:
+                    cross_pos_codes.append(pcode)
+    return {
+        "pos_aptitudes": pos_aptitudes,
+        "cross_pos_codes": cross_pos_codes,
+        "is_cross_pos_note": bool(cross_pos_codes),
+    }
+
+
 def calc_position_aptitude_outcome(p1: float, p2: float, is_cross_pos: bool = False) -> dict:
     """
     基于每轮两本独立伯努利试验 + 实盘 2/3 轮混合分布 (56%×2轮 + 44%×3轮)，
@@ -4277,7 +4302,8 @@ CHAR_VISUAL_HINTS = (
     "• 1040 美星：深紫蓝色长发，绿白青岚球衣\n"
     "• 1042 远野：金橙色蓬松短发，白红球衣\n"
     "• 1045 白神：浅紫色双麻花辫，白紫圣山球衣\n"
-    "• 1046 希雅：蓝灰色长卷发+齐刘海，白蓝圣山球衣"
+    "• 1046 希雅：蓝灰色长卷发+齐刘海，白蓝圣山球衣\n"
+    "• 1047 日向：棕色短发+黄色发带，蓝红白虹梦球衣"
 )
 
 
@@ -6899,6 +6925,7 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         "rows": card_rows,
         "note_hint": note_hint,
         "equip_items": list(adv.get("equip_icon_items") or [])[:5],
+        "borrow_alts": list(eq_summary.get("borrow_alts") or [])[:2],
         "formation_short": str(eq_summary.get("formation_short") or ""),
         "formation_tone": str(eq_summary.get("formation_tone") or "neutral"),
         "wish_short": str(eq_summary.get("wish_short") or ""),
@@ -7092,12 +7119,11 @@ def compute_same_pos_loops(
 
 def compute_breeding_cycle_data(chars: dict, rules: dict, rel_scores: dict, pool: dict) -> dict:
     """
-    结构化计算种马/刷笔记养成循环规划数据（供作战室前端与 CLI 共用）：
+    结构化计算种马/刷笔记养成循环规划数据（供 CLI 与回归/压测复用）：
     - hub_ranking: 刷笔记枢纽角色 Top 12（下游辐射 × 当前可喂饱度 × 笔记缺口）
-    - triangles: 黄金三角互哺圈（A ⇄ B ⇄ C 天生保底 ≥32 分）
     - same_pos_loops: 按 PG/SG/SF/PF/C 分桶的同位闭环刷彩规划组合（同步提供 same_pos_loops_by_pos）
     - stepping_stones: 卡手角色两步铺路反推链（当前纯自备 <35 分的主力）
-    兼容空池冷启动：未同步个人池时自动基于全图鉴已实装角色计算枢纽、黄金三角与同位闭环。
+    兼容空池冷启动：未同步个人池时自动基于全图鉴已实装角色计算枢纽与同位闭环。
     """
     raw_owned_ids = [
         int(x) for x in pool.get("owned_actors", [])
@@ -7224,67 +7250,7 @@ def compute_breeding_cycle_data(chars: dict, rules: dict, rel_scores: dict, pool
 
     ranking.sort(key=lambda r: -r["priority_score"])
 
-    # 2. 黄金三角互哺圈
-    raw_triangles = []
-    for i, a in enumerate(owned_ids):
-        for j in range(i + 1, len(owned_ids)):
-            b = owned_ids[j]
-            for k in range(j + 1, len(owned_ids)):
-                c = owned_ids[k]
-                sa = int(rel_scores.get(a, {}).get(b, 0)) + int(rel_scores.get(a, {}).get(c, 0))
-                sb = int(rel_scores.get(b, {}).get(a, 0)) + int(rel_scores.get(b, {}).get(c, 0))
-                sc = int(rel_scores.get(c, {}).get(a, 0)) + int(rel_scores.get(c, {}).get(b, 0))
-                min_s = min(sa, sb, sc)
-                avg_s = (sa + sb + sc) / 3.0
-                if min_s >= 32:
-                    raw_triangles.append((min_s, avg_s, a, b, c, sa, sb, sc))
-    raw_triangles.sort(key=lambda x: (-x[0], -x[1]))
-
-    triangles = []
-    seen_sets = []
-    for min_s, avg_s, a, b, c, sa, sb, sc in raw_triangles:
-        if sum(1 for s in seen_sets if len(s & {a, b, c}) >= 2) >= 2:
-            continue
-        seen_sets.append({a, b, c})
-        members = []
-        for mid, mcompat in ((a, sa), (b, sb), (c, sc)):
-            own_n = best_own_by_char.get(mid)
-            members.append({
-                "actor_id": mid,
-                "name": chars[mid]["short_name"],
-                "pos": str(chars[mid].get("best_pos") or "").split()[0] if chars[mid].get("best_pos") else "",
-                "compat_from_others": mcompat,
-                "has_own": own_n is not None,
-                "own_score": int(own_n["score"]) if own_n else 0,
-                "own_rank": int(own_n["rank"]) if own_n else 0,
-            })
-        missing = [m["name"] for m in members if not m["has_own"]]
-        have = [f"{m['name']}({m['own_score']})" for m in members if m["has_own"]]
-        if is_empty_pool:
-            status = "reference"
-            tip = "全图鉴高相性互哺三角（带任意专属契合即可直达 40~45+ 满词条档）"
-        elif not missing:
-            status = "complete"
-            tip = "已完全闭环，可随时互刷冲 7 阶彩！"
-        elif have:
-            status = "near"
-            tip = f"仅差 {'、'.join(missing)} 即可闭环"
-        else:
-            status = "new"
-            tip = f"待开拓圈（先用过渡笔记练出 {members[0]['name']} 启动）"
-        triangles.append({
-            "min_compat": min_s,
-            "avg_compat": round(avg_s, 1),
-            "members": members,
-            "missing": missing,
-            "have": have,
-            "status": status,
-            "tip": tip,
-        })
-        if len(triangles) >= 8:
-            break
-
-    # 3. 卡手角色两步铺路反推链（有个人自备笔记时计算）
+    # 2. 卡手角色两步铺路反推链（有个人自备笔记时计算）
     stepping_stones = []
     if best_own_by_char:
         for target in owned_ids:
@@ -7349,7 +7315,6 @@ def compute_breeding_cycle_data(chars: dict, rules: dict, rel_scores: dict, pool
         "owned_count": len(owned_ids),
         "note_covered_count": len(best_own_by_char),
         "hub_ranking": ranking[:12],
-        "triangles": triangles,
         "same_pos_loops": same_pos_loops,
         "same_pos_loops_by_pos": same_pos_loops_by_pos,
         "stepping_stones": stepping_stones[:8],
@@ -7512,6 +7477,15 @@ def compute_single_note_activation_data(
 
     t_aid = int(target_note["actor_id"])
     t_name = target_note.get("actor_name") or chars.get(t_aid, {}).get("short_name", str(t_aid))
+    t_pos = normalize_pos_code(chars.get(t_aid, {}).get("best_pos") or "")
+    t_apt_info = extract_note_pos_aptitudes(target_note, t_pos) if not is_virtual else {
+        "pos_aptitudes": {},
+        "cross_pos_codes": [],
+        "is_cross_pos_note": False,
+    }
+    t_pos_apts = t_apt_info["pos_aptitudes"]
+    t_cross_pos_set = set(t_apt_info["cross_pos_codes"])
+    sp_info = get_note_superpower_info(target_note) if not is_virtual else {"kind": "", "star": None, "known": False}
     min_rank = int(pool.get("min_kept_rank", 5))
 
     own_partners = [
@@ -7536,11 +7510,16 @@ def compute_single_note_activation_data(
     def _fmt_act(cid: int, ev: dict) -> dict:
         c = chars[cid]
         p = ev["note2"]
+        c_pos = normalize_pos_code(c.get("best_pos") or "")
+        matched_apt = t_pos_apts.get(c_pos) if c_pos else None
         return {
             "char_id": cid,
             "char_name": c.get("short_name", str(cid)),
-            "pos": str(c.get("best_pos") or "").split()[0] if c.get("best_pos") else "",
+            "pos": c_pos,
             "owned": cid in owned_ids,
+            "matches_target_native_pos": bool(matched_apt),
+            "matches_cross_pos_apt": bool(c_pos and c_pos in t_cross_pos_set),
+            "matched_pos_apt": matched_apt,
             "total_compat": ev["total_compat"],
             "rank_name": ev["rank_name"],
             "level": ev["level"],
@@ -7602,9 +7581,8 @@ def compute_single_note_activation_data(
                 bor_activations.append((best_ev["total_compat"], best_ev["eval_score"], cid, best_ev))
         bor_activations.sort(key=lambda x: (-x[0], -x[1]))
 
-    # 全 37 人静态单卡贡献排行（含专属契合加成）
+    # 全 37 人静态单卡贡献排行（含专属契合加成与跨位适性匹配标记）
     static_rankings = []
-    t_pos = str(chars.get(t_aid, {}).get("best_pos") or "").split()[0] if chars.get(t_aid, {}).get("best_pos") else ""
     ht_map = target_note.get("harmony_targets") or {}
     he_map = normalize_harmony_entries(target_note)
     for cid, c in chars.items():
@@ -7614,12 +7592,16 @@ def compute_single_note_activation_data(
         h_stars = get_note_harmony_stars(target_note, cid)
         h_s = max(h_stars) if h_stars else 0
         h_b = calc_harmony_bonus(h_stars)
-        c_pos = str(c.get("best_pos") or "").split()[0] if c.get("best_pos") else ""
+        c_pos = normalize_pos_code(c.get("best_pos") or "")
+        matched_apt = t_pos_apts.get(c_pos) if c_pos else None
         static_rankings.append({
             "char_id": cid,
             "char_name": c.get("short_name", str(cid)),
             "pos": c_pos,
             "same_pos": bool(t_pos and c_pos == t_pos),
+            "matches_target_native_pos": bool(matched_apt),
+            "matches_cross_pos_apt": bool(c_pos and c_pos in t_cross_pos_set),
+            "matched_pos_apt": matched_apt,
             "owned": cid in owned_ids,
             "rel": rel,
             "harmony_star": h_s,
@@ -7644,6 +7626,12 @@ def compute_single_note_activation_data(
             "rank": int(target_note.get("rank") or 0),
             "score": int(target_note.get("score") or 0),
             "friend": target_note.get("friend", ""),
+            "sp_kind": str(sp_info.get("kind") or ""),
+            "sp_star": sp_info.get("star"),
+            "position_sticker": str(target_note.get("position_sticker") or ""),
+            "pos_aptitudes": t_pos_apts,
+            "cross_pos_codes": list(t_apt_info["cross_pos_codes"]),
+            "is_cross_pos_note": bool(t_apt_info["is_cross_pos_note"]),
             "harmony_targets": ht_map,
             "harmony_entries": he_map,
             "harmony_str": format_harmony_targets(target_note, chars) if not is_virtual else (f"假设全角色 {format_harmony_stars_text(v_stars)}(+{calc_harmony_bonus(v_stars)})" if v_stars else "0★ 基础关系分"),
@@ -7802,48 +7790,8 @@ def analyze_breeding_cycle(chars: dict, rules: dict, rel_scores: dict, pool: dic
             f"     └─ 🚀 现在怎么练她（上游喂养）：💎纯自备 {p2_str} ｜ 🔥借用 {p1_str}"
         )
 
-    # 三、黄金三角互哺圈（A ⇄ B ⇄ C 永动刷因子闭环）
-    triangles = []
-    for i, a in enumerate(owned_ids):
-        for j in range(i + 1, len(owned_ids)):
-            b = owned_ids[j]
-            for k in range(j + 1, len(owned_ids)):
-                c = owned_ids[k]
-                sa = int(rel_scores.get(a, {}).get(b, 0)) + int(rel_scores.get(a, {}).get(c, 0))
-                sb = int(rel_scores.get(b, {}).get(a, 0)) + int(rel_scores.get(b, {}).get(c, 0))
-                sc = int(rel_scores.get(c, {}).get(a, 0)) + int(rel_scores.get(c, {}).get(b, 0))
-                min_s = min(sa, sb, sc)
-                avg_s = (sa + sb + sc) / 3.0
-                if min_s >= 32:
-                    triangles.append((min_s, avg_s, a, b, c, sa, sb, sc))
-    triangles.sort(key=lambda x: (-x[0], -x[1]))
-
-    lines.append("\n♻️ 三、已拥有球员「黄金三角互哺圈」（3人天生相性保底 ≥32分，凑齐后可无限互刷 40~45+【极】笔记）：")
-    shown_tri = 0
-    seen_sets = []
-    for min_s, avg_s, a, b, c, sa, sb, sc in triangles:
-        # 避免展示过度重叠的三角
-        if sum(1 for s in seen_sets if len(s & {a, b, c}) >= 2) >= 2:
-            continue
-        seen_sets.append({a, b, c})
-        shown_tri += 1
-        na, nb, nc = chars[a]["short_name"], chars[b]["short_name"], chars[c]["short_name"]
-        missing = [chars[x]["short_name"] for x in (a, b, c) if x not in best_own_by_char]
-        have = [f"{chars[x]['short_name']}({best_own_by_char[x]['score']}分)" for x in (a, b, c) if x in best_own_by_char]
-        act_tip = (
-            f"⚡ 仅差【{'、'.join(missing)}】即可闭环！（已有：{'、'.join(have)}）"
-            if missing and have
-            else (f"🔨 待开拓圈（先用过渡笔记练出【{na}】启动）" if len(missing) == 3 else "✅ 已完全闭环，可随时互刷冲7阶彩！")
-        )
-        lines.append(
-            f"  🔄 黄金圈{shown_tri}：【{na} ⇄ {nb} ⇄ {nc}】 天生保底 {min_s}分 / 均分 {avg_s:.1f}分 (练{na}:{sa} | 练{nb}:{sb} | 练{nc}:{sc})"
-        )
-        lines.append(f"     └─ {act_tip}")
-        if shown_tri >= 5:
-            break
-
-    # 四、卡手主力「两步铺路反推链」（当前纯自备相性 <35 分的角色，先练谁能一步救活？）
-    lines.append("\n🗺️ 四、卡手角色「两步铺路反推链」（当前纯自备相性 <35 分的球员，先练哪位种马最赚？）：")
+    # 三、卡手主力「两步铺路反推链」（当前纯自备相性 <35 分的角色，先练谁能一步救活？）
+    lines.append("\n🗺️ 三、卡手角色「两步铺路反推链」（当前纯自备相性 <35 分的球员，先练哪位种马最赚？）：")
     stepping_stones = []
     for target in owned_ids:
         adv_t = adv_cache.get(target) or recommend_notes_for_character(target, chars, rules, rel_scores, pool)
@@ -7901,7 +7849,7 @@ def analyze_breeding_cycle(chars: dict, rules: dict, rel_scores: dict, pool: dic
             f" ➔ 第2步：用【{br['bridge_name']}(+{br['r_tb']}) + 现有{br['partner_name']}】直接把 {tname} 拉升至 {br['proj_0star']}~{br['proj_2star']}分！"
         )
 
-    lines.append("\n🤖 五、自动刷彩种马铁律 & 修订避坑提示：")
+    lines.append("\n🤖 四、自动刷彩种马铁律 & 修订避坑提示：")
     lines.append("  • 自动训练不出第二位置词条：定向给主力刷 7 阶彩笔记时，优先用每日 3 把托管刷【原生同位置 + 高契合度】种马（可用 `--auto-breeder <角色名>` 一键查榜）。")
     lines.append(f"  • {NOTE_REVISION_WARNING}")
     lines.append("=" * 94)

@@ -573,7 +573,7 @@ function renderOverviewBottom(ov, { animate = false, immediateCollapse = false }
         </div>
         <div class="readiness-actions">
           <button type="button" class="action-btn action-btn-primary" id="btn-coldstart-scan">🔄 立即扫描战绩并同步个人池</button>
-          <span class="panel-sub" id="coldstart-scan-msg">无历史战绩时，也可直接切换到「笔记与配装」或「相性查询」查看全图鉴通用方案。</span>
+          <span class="panel-sub" id="coldstart-scan-msg">无历史战绩时，也可直接切换到「笔记与配装」或「笔记规划」查看全图鉴通用方案。</span>
         </div>
       `;
 

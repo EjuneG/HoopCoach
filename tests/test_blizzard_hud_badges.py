@@ -1247,11 +1247,12 @@ class TestBlizzardHudBadges(unittest.TestCase):
         )
         cl = [(sp["left"], sp["right"]) for sp in specs if sp.get("row_group") == "store_checklist"]
         self.assertEqual(len(cl), 4)
-        # ① 真免费老板的赠礼(不占补货槽) → ② 吃槽大件自选三明治 → ③ 体力药 → ④ 名雪0金折后偶然饮料
+        # ① 真免费老板的赠礼(不占补货槽) → ② 吃槽大件自选三明治 → ③ 名雪0金折后偶然饮料(白嫖属性吃余槽) → ④ 体力药(最后补体免抢属性槽)
         self.assertIn("老板的赠礼", cl[0][1])
         self.assertIn("自选三明治", cl[1][1])
-        self.assertIn("精力饮料", cl[2][1])
-        self.assertIn("偶然饮料", cl[3][1])
+        self.assertIn("偶然饮料", cl[2][1])
+        self.assertEqual(cl[2][0], "③折0金")
+        self.assertIn("精力饮料", cl[3][1])
         self.assertIn("老板的赠礼", trough)
 
     def test_issue41_and_42_hud_checklist_labels_and_restock_summary(self) -> None:
@@ -1654,6 +1655,88 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertIn("投射秘籍", chk_m[0]["right"])
         self.assertIn("偶然饮料", chk_m[1]["right"])
         self.assertEqual(chk_m[1]["left"], "②折0金")
+
+        # 5) R35 现场回归：岚山 5/6 仅剩「精力饮料+(20金)」与「偶然饮料(折0金)」时，0金偶然饮料必先于药水吃最后 1 槽
+        st_r35 = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=35,
+            round_type=2,
+            weekend_day=2,
+            gold=1221,
+            ps=43,
+            main_char_id=1039,
+            teammate_char_ids=[1045, 1011, 1041, 1038],
+            item_restock_tbl={31017: 2, 31016: 1, 31076: 2},
+            store_items=[
+                {"id": 31001, "num": 2, "price": 20, "orig_price": 50},
+                {"id": 31015, "num": 2, "price": 0, "orig_price": 30},
+            ],
+        )
+        # 5a) 引擎未标 prio 兜底排序也不可将折0金偶然饮料压到精力饮料+之后
+        wk_r35_raw = {
+            "recommended_shop_buys": [
+                {"id": 31001, "count": 1, "cat": "stamina", "price": 20, "reason": "买药(精力饮料+)"},
+                {"id": 31015, "count": 2, "cat": "free", "price": 0, "is_discounted_zero": True, "reason": "折0金(偶然饮料)"},
+            ],
+        }
+        specs_r35, cap_r35 = hud_badges.build_badges_for_mode(
+            "store",
+            st_r35,
+            last_wk_adv=wk_r35_raw,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        chk_r35 = [sp for sp in specs_r35 if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"]) for sp in chk_r35], [("①折0金", "偶然饮料×2"), ("②买药", "精力饮料+ · 20金")])
+        self.assertIn("先领①偶然饮料", cap_r35)
+
+        # 5b) 0金精力饮料(31000) + 0金偶然饮料(31015)：0金偶然饮料先吃补给槽，0金精力饮料在后且标折0金
+        st_zz = dict(
+            st_r35,
+            store_items=[
+                {"id": 31000, "num": 2, "price": 0, "orig_price": 30},
+                {"id": 31015, "num": 2, "price": 0, "orig_price": 30},
+            ],
+        )
+        wk_zz = {
+            "recommended_shop_buys": [
+                {"id": 31000, "count": 1, "cat": "stamina", "price": 0, "reason": "买药(精力饮料)"},
+                {"id": 31015, "count": 2, "cat": "free", "price": 0, "is_discounted_zero": True, "reason": "折0金(偶然饮料)"},
+            ],
+        }
+        specs_zz, _ = hud_badges.build_badges_for_mode(
+            "store",
+            st_zz,
+            last_wk_adv=wk_zz,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        chk_zz = [sp for sp in specs_zz if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"]) for sp in chk_zz], [("①折0金", "偶然饮料×2"), ("②买药", "精力饮料 · 折0金")])
+
+        # 5c) 0金精力饮料(31000) + 20金精力饮料+(31001) 无属性货：0金精力饮料不被误压到 20金药水之后
+        st_pp = dict(
+            st_r35,
+            store_items=[
+                {"id": 31000, "num": 1, "price": 0, "orig_price": 30},
+                {"id": 31001, "num": 1, "price": 20, "orig_price": 50},
+            ],
+        )
+        wk_pp = {
+            "recommended_shop_buys": [
+                {"id": 31000, "count": 1, "cat": "stamina", "price": 0, "reason": "买药(精力饮料)"},
+                {"id": 31001, "count": 1, "cat": "stamina", "price": 20, "reason": "买药(精力饮料+)"},
+            ],
+        }
+        specs_pp, _ = hud_badges.build_badges_for_mode(
+            "store",
+            st_pp,
+            last_wk_adv=wk_pp,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        chk_pp = [sp for sp in specs_pp if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"]) for sp in chk_pp], [("①买药", "精力饮料 · 折0金"), ("②买药", "精力饮料+ · 20金")])
 
     def test_ch6_r43_full_max_buildings_defers_to_r44_without_weekend_wording(self) -> None:
         """任务 #8 HUD 回归：ch6 R43 三建筑满级仍延后至 R44 周二刷店前领，且进店气泡不误说「留周末领」；R44 与 ch7 R43 正常放行。"""
@@ -2454,6 +2537,59 @@ class TestBlizzardHudBadges(unittest.TestCase):
         )
         sp_map_done, _ = hud_badges.build_badges_for_mode("weekend_map", dict(st_r7, ps=109), last_wk_adv=wk_done, store_item_catalog=cat)
         self.assertTrue(any(s.get("style") == "best" and s.get("right") == "重度打工" for s in sp_map_done))
+
+    def test_issue73_outer_shop_entry_shows_deferred_gift_label(self) -> None:
+        """Issue #73-B 回归：雪原货架有刻意延后的老板的赠礼(31056/31057)且无其他必买时，外层商店入口必须明示留领原因而非写死「暂无必买」。"""
+        import coach_catalogs as cc
+        import ev_engine as ev
+
+        cat = cc.BLIZZARD_STORE_ITEM_CATALOG
+        strat = ev.load_strategy("gacha_flow")
+        gift_50 = {"id": 31056, "num": 1, "price": 0, "orig_price": 0}
+        scored_ok = [
+            {"id": 1, "name": "投射", "score": 80.0, "ps_cost": 18, "fail_rate": 0.0, "props_gain": {101: 40}},
+            {"id": 2, "name": "弹跳", "score": 60.0, "ps_cost": 18, "fail_rate": 0.0, "props_gain": {102: 30}},
+        ]
+
+        # 1) 平日主界面(ycjm01) + 训练界(ycjm02)：W3 周二 R16，老板的赠礼延后至周末领
+        st_wd = _blizzard_state(
+            chapter_cfg_id=6, exp_round=16, round=10, round_type=1,
+            gold=200, ps=100, store_items=[gift_50],
+        )
+        for m_name in ("ycjm01", "ycjm02"):
+            specs_wd, _ = hud_badges.build_badges_for_mode(
+                m_name,
+                st_wd,
+                last_turn_scored=scored_ok,
+                hud_config={"recommendations": {"shop": True}},
+                store_item_catalog=cat,
+                extract_weekday_shop_items_fn=ev.extract_weekday_shop_items,
+                extract_weekday_shop_badge_fn=ev.extract_weekday_shop_badge,
+                strategy=strat,
+            )
+            shop_pills = [s for s in specs_wd if s.get("left") == "商店"]
+            self.assertTrue(shop_pills, f"{m_name} 应输出外层商店胶囊")
+            self.assertEqual(shop_pills[0].get("style"), "muted")
+            self.assertEqual(shop_pills[0].get("right"), "赠礼留周末领")
+
+        # 2) 周六大地图(weekend_map)：W3 周六 R20，老板的赠礼延后至周日一起领
+        st_sat = _blizzard_state(
+            chapter_cfg_id=6, exp_round=20, round=12, round_type=2,
+            weekend_day=1, gold=200, ps=100, store_items=[gift_50],
+        )
+        wk_sat = {
+            "best_act": (12, 17),
+            "best_compact": "🎰商业街",
+            "recommended_shop_buys": [],
+            "act_ev_map": {(12, 17): {"total_ev": 180.0, "net_total_ev": 80.0, "compact": "🎰商业街"}},
+        }
+        specs_sat, _ = hud_badges.build_badges_for_mode(
+            "weekend_map", st_sat, last_wk_adv=wk_sat, store_item_catalog=cat
+        )
+        sat_pills = [s for s in specs_sat if s.get("left") == "商店"]
+        self.assertTrue(sat_pills)
+        self.assertEqual(sat_pills[0].get("style"), "muted")
+        self.assertEqual(sat_pills[0].get("right"), "赠礼留周日一起领")
 
 
 if __name__ == "__main__":

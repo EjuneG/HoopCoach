@@ -904,7 +904,7 @@ function bindEvents() {
     if (state.selectedRunId) selectRun(state.selectedRunId);
   });
 
-  // 配对器控制（角色切换统一收口至顶部角色卡片点击，与相性查询一致）
+  // 配对器控制（角色切换统一收口至顶部角色卡片点击，与笔记规划一致）
   $("planner-focus-select").addEventListener("change", (e) => {
     state.plannerFocus = e.target.value;
     loadPlanner();
@@ -966,7 +966,7 @@ function bindEvents() {
     renderBoxSubTab();
   }, 160);
 
-  // 相性查询沙盒与工作台控制
+  // 笔记规划沙盒与工作台控制
   $("btn-compat-autofill").addEventListener("click", () => {
     if (!state.compat) {
       ensureCompatReady();

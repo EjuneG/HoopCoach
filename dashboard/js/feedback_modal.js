@@ -17,7 +17,7 @@ const VIEW_LABELS = {
   runs: "育成复盘",
   battles: "战斗复盘",
   box: "笔记与配装",
-  compat: "相性查询",
+  compat: "笔记规划",
   plans: "计划与攻略",
 };
 

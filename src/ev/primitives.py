@@ -42,6 +42,7 @@ from .constants import (
     NIGHTLY_PS_REGEN_STATE_MAP,
     REGULAR_FRI_ROUNDS_CH6_WORK,
     REGULAR_FRI_ROUNDS_W1_W5,
+    SHIRAKAMI_GOLD_GIFT_GOLD,
     WEEK_LAST_WEEKDAY_ROUNDS_CH7,
     WEEK_LAST_WEEKDAY_ROUNDS_FULL,
 )
@@ -417,22 +418,81 @@ def is_final_clearance_round(state: Optional[dict], exp_r: Optional[int] = None)
     return er >= 48
 
 
+def is_ryuguji_650_gold_task(gold_task: Optional[dict]) -> bool:
+    """判定是否为龙宫寺 650 金最高档攒钱心愿任务（task_cfg_id=116 / target>=650；实机仅 650 档 R31 验收后刷新商店）。"""
+    if not isinstance(gold_task, dict):
+        return False
+    if int(gold_task.get("status", 0) or 0) != 1:
+        return False
+    tid = int(gold_task.get("id", 0) or 0)
+    target = int(gold_task.get("target", gold_task.get("target_gold", 0)) or 0)
+    return tid == 116 or target >= 650
+
+
+def is_ryuguji_650_pre_refresh_eve(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
+    """
+    判定当前是否为「龙宫寺 650 档攒钱心愿验收前夜（R30 第 5 周周二）且可确定达标」：
+    - 实机日志双局对照实锤：仅 650 档 (task_cfg_id=116) 在 R31(W5·周三) 达标验收时（不扣金币），
+      除挂上 4 天全免费 state_id=377 外，还会强制刷新商店整批货架并清零重置岚山吟子 6 次补货表；
+    - 仅当当前现金 + 货架 0 金确定纯送钱礼盒（不含随机剧情与大乐透）>= target(650) 时返回 True，
+      未达标时明天不会刷新商店，严防误解封延迟赠礼或误花任务底金。
+    """
+    st = state if isinstance(state, dict) else {}
+    if int(st.get("round_type", 1) or 1) != 1:
+        return False
+    gold_task = st.get("active_gold_task")
+    if not is_ryuguji_650_gold_task(gold_task):
+        return False
+    er = infer_exp_round(st) if exp_r is None else int(exp_r)
+    deadline_r = int(gold_task.get("deadline_round", 31) or 31)
+    if er != (deadline_r - 1):
+        return False
+    target = int(gold_task.get("target", gold_task.get("target_gold", 650)) or 650)
+    gold_now = max(0, int(st.get("gold", 0) or 0))
+    if gold_now >= target:
+        return True
+    # 计入货架上 0 金且确定纯送钱礼盒的保守基数（1151/31056:+50, 1152/31057:+100, 白神零用钱组），不透支随机事件
+    free_cash = 0
+    for it in (st.get("store_items") or []):
+        if not is_store_item_buyable(it):
+            continue
+        if int(it.get("price", 0) or 0) != 0:
+            continue
+        iid = int(it.get("id", 0) or 0)
+        qty = max(1, int(it.get("num", 1) or 1))
+        if iid in (1151, 31056):
+            free_cash += 50 * qty
+        elif iid in (1152, 31057):
+            free_cash += 100 * qty
+        elif iid in SHIRAKAMI_GOLD_GIFT_GOLD:
+            free_cash += int(SHIRAKAMI_GOLD_GIFT_GOLD[iid]) * qty
+    return (gold_now + free_cash) >= target
+
+
 def is_bliz_weekday_pre_refresh_eve(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
-    """判定雪原平日商店刷店/关店前夜（R09 / R44 或 ch7 终店 R43+；不含常规周日与 ch6 R48）。"""
+    """判定雪原平日商店刷店/关店前夜（R09 / R44 / 龙宫寺 650 档达标 R30 或 ch7 终店 R43+；不含常规周日与 ch6 R48）。"""
     if not is_blizzard_chapter(state):
         return False
     st = state if isinstance(state, dict) else {}
     er = infer_exp_round(st) if exp_r is None else int(exp_r)
-    return (er in FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS) or (get_chapter_cfg_id(st) == 7 and er >= 43)
+    return (
+        (er in FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS)
+        or (get_chapter_cfg_id(st) == 7 and er >= 43)
+        or is_ryuguji_650_pre_refresh_eve(st, er)
+    )
 
 
 def is_bliz_shop_cycle_terminal_weekday(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
-    """判定雪原商店周期是否已无剩余延后平日训练窗（R09 / R44 或 R45+ 终盘）。"""
+    """判定雪原商店周期是否已无剩余延后平日训练窗（R09 / R44 / 龙宫寺 650 档达标 R30 或 R45+ 终盘）。"""
     if not is_blizzard_chapter(state):
         return False
     st = state if isinstance(state, dict) else {}
     er = infer_exp_round(st) if exp_r is None else int(exp_r)
-    return (er in FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS) or (er >= 45)
+    return (
+        (er in FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS)
+        or (er >= 45)
+        or is_ryuguji_650_pre_refresh_eve(st, er)
+    )
 
 
 def blizzard_is_final_train(state: dict, exp_r: int, round_num: int) -> bool:
@@ -588,10 +648,27 @@ def blizzard_next_building_cost(
     if cost is not None:
         return int(cost)
     if cid == 6 and cur_lv >= 9:
-        return 70 + (cur_lv - 8) * 14
+        # 源自 01_01___19_37_00___log.txt:L8596 140 级降耗Ⅰ实表反推无降耗曲线：85/95/105/115/125/135
+        return 85 + (cur_lv - 9) * 10
     if cid == 7 and cur_lv >= 7:
         return 40 + (cur_lv - 6) * 8
     return None
+
+
+def blizzard_upgrade_heat_deg(target_lv: int) -> int:
+    """雪原单栋建筑升至 target_lv 时的逐级升温（°C）唯一真源：
+    - Lv.3 / 6 / 9 / 12（3 的倍数）：+5°C；
+    - Lv.8 / 10 / 11 / 13 / 14...（>=8 且非 3 的倍数）：+3°C；
+    - 其余（Lv.1 / 2 / 4 / 5 / 7）：+4°C。
+    """
+    lv = int(target_lv or 0)
+    if lv <= 0:
+        return 0
+    if lv % 3 == 0:
+        return 5
+    if lv >= 8:
+        return 3
+    return 4
 
 
 def cmd_has_companion_npc(cmd: Optional[dict], state: Optional[dict]) -> bool:
@@ -1398,6 +1475,8 @@ def resolve_blizzard_gasha_effective_entry(
       `gain > 0` / `sure_success_days` 等语义字段，则标记 `is_unknown_blizzard_cfg = True` 走保守中性安全网；
     - 雪原 `< 20000`（如连抽 OCR 回填老 ID）：视作已识别基础 ID（`is_unknown_blizzard_cfg = False`），交由统一估值器并正常吃雪原 PPA。
     """
+    if isinstance(visual_override, dict) and visual_override.get("visual_unknown"):
+        return None, dict(visual_override), True
     if state is None or not is_blizzard_chapter(state):
         return None, visual_override, False
     try:
@@ -1702,9 +1781,9 @@ def estimate_gasha_whistle_gain(cfg_id: int, state: dict) -> int:
 
 
 def is_shop_refresh_eve(st: dict, exp_r: Optional[int] = None) -> bool:
-    """判断当前是否为次日商店刷新的最后窗口（W1 周末 R06/R07 跨周不刷新，R09 首刷；W2~W6 周日刷新；R44 与终局单日）。"""
+    """判断当前是否为次日商店刷新的最后窗口（W1 周末 R06/R07 跨周不刷新，R09 首刷；龙宫寺 650 档达标 R30；W2~W6 周日刷新；R44 与终局单日）。"""
     er = (infer_exp_round(st) if st else 0) if exp_r is None else int(exp_r)
-    if is_fixed_shop_refresh_weekday(er) or is_final_clearance_round(st, er):
+    if is_fixed_shop_refresh_weekday(er) or is_final_clearance_round(st, er) or is_ryuguji_650_pre_refresh_eve(st, er):
         return True
     if er in (6, 7):
         return False
@@ -1768,11 +1847,13 @@ def has_pending_blizzard_shop_ppa_growth(state: Optional[dict]) -> bool:
 def get_blizzard_shop_cycle_refresh_round(state: Optional[dict]) -> int:
     """
     返回当前商店周期的最后有效回合（刷店前夜/周日，次日刷新商店）：
-    - W1：R09；W2~W6：周日 R14 / R21 / R28 / R35 / R42；
+    - W1：R09；W2~W6：周日 R14 / R21 / R28 / R35 / R42（龙宫寺 650 档达标 R30 次日刷新商店，返回 R30）；
     - 终局：ch7 为 R43，ch6 R43~44 为 R44、R45~48 为 R48。
     """
     st = state if isinstance(state, dict) else {}
     exp_r = infer_exp_round(st)
+    if is_ryuguji_650_pre_refresh_eve(st, exp_r):
+        return exp_r
     cid = int(st.get("chapter_cfg_id", 7) or 7)
     if exp_r <= 9:
         return 9

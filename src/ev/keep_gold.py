@@ -22,6 +22,7 @@ from .primitives import (
     get_blizzard_store_eff_ppa,
     get_effective_season_enhance_total_lv,
     has_next_week_note_egg_window,
+    is_ryuguji_650_gold_task,
 )
 from .strategy import (
     build_lineup_talent_readers,
@@ -635,6 +636,30 @@ def calc_keep_gold_ev(
             else:
                 excess_rate = 0.22 if high_sat_gt else min(0.45, round(0.32 * arch_gold_m_gt, 2))
             g_excess = max(0.0, g - eff_target)
+            # 龙宫寺 650 档专属溢金精算（实机仅 650 档 R31 验收后强制刷新商店 + 清零重置岚山 6 槽，且 650 底金不扣）：
+            # 1) R30 周二刷店前夜 (exp_r_now == deadline_r - 1)：650 底金不扣 + R31~R34 连免 4 天 + W5 周末双打工进账 ~460 金
+            #    → 进 W6 保底 1,150+ 金，故 R30 高于 650 的溢金留至 W6 属高溢金低边际段（0.28 / 印钞机 0.20），
+            #    放手在 R30 清仓白送的额外一轮商店 + 6 个岚山补货槽（同时仍严守 g >= 650 悬崖）；
+            # 2) W4 周末 (exp_r_now in (27, 28)) 商店流两段凹溢金定价：前 r30_ammo_cap(带岚山 550 / 常规 380) 金
+            #    作为 R30 额外 6 槽商店清仓弹药仓（斜率 0.56 / 印钞机 0.42，低于 W4 周日明牌好货 0.80~1.50 不误伤扫店，
+            #    同时在重打工 vs 边缘街机间精准为 R30 攒足弹药），超出弹药仓的纯溢金平滑回落至 0.30 / 0.20，全局严格凹。
+            is_gt_650 = is_ryuguji_650_gold_task(gold_task)
+            if is_gt_650 and exp_r_now == (deadline_r - 1):
+                r_r30_ex = 0.20 if high_sat_gt else 0.28
+                excess_ev = g_excess * r_r30_ex
+            elif is_gt_650 and arch_key_gt == "store" and exp_r_now in (27, 28):
+                has_arashi_gt = (
+                    1041 in (state.get("teammate_char_ids") or ())
+                    or int(state.get("main_char_id", 0) or 0) == 1041
+                )
+                r30_ammo_cap = 550.0 if has_arashi_gt else 380.0
+                r_ammo = 0.42 if high_sat_gt else 0.56
+                r_over = 0.20 if high_sat_gt else 0.30
+                g_ammo = min(g_excess, r30_ammo_cap)
+                g_over = max(0.0, g_excess - r30_ammo_cap)
+                excess_ev = g_ammo * r_ammo + g_over * r_over
+            else:
+                excess_ev = g_excess * excess_rate
             if exp_r_now >= 22:
                 urgent_cap = max(0.0, eff_target - 140.0)
                 g_urgent = min(g, urgent_cap)
@@ -644,9 +669,9 @@ def calc_keep_gold_ev(
                     if (exp_r_now >= 27 and g >= eff_target)
                     else 0.0
                 )
-                return round(g_urgent * 2.40 + g_normal * 1.65 + g_excess * excess_rate + pass_bonus, 2)
+                return round(g_urgent * 2.40 + g_normal * 1.65 + excess_ev + pass_bonus, 2)
             g_toward = min(g, eff_target)
-            return round(g_toward * 1.65 + g_excess * excess_rate, 2)
+            return round(g_toward * 1.65 + excess_ev, 2)
     exp_r = exp_r_now
     week_no = _precomp["week_no"] if _precomp is not None else min(7, (exp_r - 1) // 7 + 1)
     arch_key, arch_gold_mult, _ = _precomp["arch_info"] if _precomp is not None else fast_strategy_archetype(strategy)

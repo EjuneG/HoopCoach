@@ -53,6 +53,7 @@ from .primitives import (
     is_fixed_shop_refresh_weekday,
     is_match_day_round,
     is_non_crit_equip,
+    is_ryuguji_650_pre_refresh_eve,
     is_shop_refresh_eve,
     is_store_item_buyable,
     trammel_comp_increment,
@@ -269,7 +270,7 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
     exp_r = infer_exp_round(st)
     round_type = int(st.get("round_type", 1) or 1)
     cid = int(st.get("chapter_cfg_id", 7) or 7)
-    if is_fixed_shop_refresh_weekday(exp_r) or is_final_clearance_round(st, exp_r):
+    if is_fixed_shop_refresh_weekday(exp_r) or is_final_clearance_round(st, exp_r) or is_ryuguji_650_pre_refresh_eve(st, exp_r):
         return False
     # W2~W6 周日 (exp_r=14/21/28/35/42 或 weekend_day==2) 为刷店前最后窗口立刻放开；
     # W1 周末 (R06/R07) 跨周不刷新延至 R09；W2~W6 周六 (weekend_day==1) 跨日不刷店，统一延至周日一趟清完
@@ -537,7 +538,7 @@ def calc_shop_stat_tie_score(
     return round(tot / float(len(dims)), 2)
 
 
-def _sim_arashiyama_restock_step_evs(
+def sim_arashiyama_restock_step_evs(
     iid: int,
     raw_base_ev: float,
     cur_r: int,
@@ -870,6 +871,102 @@ def sim_arashiyama_bond_restock_step_evs(
     return out_evs
 
 
+def get_arashiyama_stat_chain_steps(
+    iid: int,
+    price: int,
+    base_unit_ev: float,
+    avail_budget: int,
+    state: dict,
+    *,
+    profile: Optional[dict] = None,
+    stock_num: int = 1,
+    strategy: Optional[dict] = None,
+    cur_props: Optional[dict] = None,
+    is_final: bool = False,
+    step_evs_cache: Optional[dict] = None,
+) -> tuple[tuple[float, float], ...]:
+    """返回属性类岚山连补的 (surv_prob, step_ev) 序列，供热路径零开销按不同金价重评。"""
+    prof = profile if profile is not None else get_arashiyama_restock_profile(state)
+    if not prof.get("active") or base_unit_ev <= 0.0:
+        return ()
+    rem_slots = int(prof["rem_total"])
+    cur_r = int(prof["restock_tbl"].get(int(iid), 0))
+    rem_item_slots = min(rem_slots, max(0, int(prof["per_item_cap"]) - cur_r))
+    if rem_item_slots <= 0:
+        return ()
+    p_i = max(0, int(price))
+    if avail_budget < p_i:
+        return ()
+    rem_after_first = max(0, int(avail_budget) - p_i)
+    max_affordable_extra = rem_item_slots if p_i == 0 else min(rem_item_slots, rem_after_first // p_i)
+    if max_affordable_extra <= 0:
+        return ()
+    if step_evs_cache is not None:
+        obs_k = ("__obs_pct__", int(iid))
+        obs_pct = step_evs_cache.get(obs_k)
+        if obs_pct is None:
+            obs_pct = get_shelf_item_restock_effect_pct(int(iid), state)
+            step_evs_cache[obs_k] = obs_pct
+    else:
+        obs_pct = get_shelf_item_restock_effect_pct(int(iid), state)
+    stk = max(1, int(stock_num))
+    base_p = float(prof["base_prob"])
+    first_guar = bool(prof["first_guaranteed"])
+    cache_key = (
+        "stat",
+        int(iid),
+        p_i,
+        float(base_unit_ev),
+        cur_r,
+        max_affordable_extra,
+        stk,
+        obs_pct,
+        bool(is_final),
+    )
+    if step_evs_cache is not None:
+        steps_ck = ("__steps__", cache_key)
+        cached_seq = step_evs_cache.get(steps_ck)
+        if cached_seq is not None:
+            return cached_seq
+        step_evs = step_evs_cache.get(cache_key)
+    else:
+        step_evs = None
+    if step_evs is None:
+        raw_base_ev = base_unit_ev / (1.0 + obs_pct / 100.0) if obs_pct > 0 else base_unit_ev
+        step_evs = sim_arashiyama_restock_step_evs(
+            iid,
+            raw_base_ev,
+            cur_r,
+            max_affordable_extra,
+            stk,
+            prof,
+            state,
+            strategy=strategy,
+            cur_props=cur_props,
+            is_final=is_final,
+            obs_pct=obs_pct,
+            cur_unit_ev=base_unit_ev,
+        )
+        if step_evs_cache is not None:
+            step_evs_cache[cache_key] = step_evs
+    surv_prob = 1.0
+    tmp_seq: list[tuple[float, float]] = []
+    for step_idx in range(1, max_affordable_extra + 1):
+        target_r = cur_r + step_idx
+        if target_r == 1 and first_guar:
+            p_step = 1.0
+        elif step_idx == 1 and stk > 1:
+            p_step = 1.0 - ((1.0 - base_p) ** stk)
+        else:
+            p_step = base_p
+        surv_prob *= p_step
+        tmp_seq.append((surv_prob, step_evs[step_idx - 1]))
+    steps_seq = tuple(tmp_seq)
+    if step_evs_cache is not None:
+        step_evs_cache[("__steps__", cache_key)] = steps_seq
+    return steps_seq
+
+
 def calc_arashiyama_item_chain_metrics(
     iid: int,
     price: int,
@@ -889,6 +986,7 @@ def calc_arashiyama_item_chain_metrics(
     is_final: bool = False,
     item_cat: str = "",
     trammel_override: Optional[dict] = None,
+    step_evs_cache: Optional[dict] = None,
 ) -> dict:
     """
     估算在当前余额 avail_budget 与剩余全店补货槽 rem_total 下，优先连买商品 iid 的岚山补货期望变现指标：
@@ -915,7 +1013,14 @@ def calc_arashiyama_item_chain_metrics(
     per_cap = int(prof["per_item_cap"])
     rem_item_slots = min(rem_slots, max(0, per_cap - cur_r))
     is_bond_chain = (str(item_cat or "") == "bond")
-    obs_pct = get_shelf_item_restock_effect_pct(int(iid), state)
+    if step_evs_cache is not None:
+        obs_k = ("__obs_pct__", int(iid))
+        obs_pct = step_evs_cache.get(obs_k)
+        if obs_pct is None:
+            obs_pct = get_shelf_item_restock_effect_pct(int(iid), state)
+            step_evs_cache[obs_k] = obs_pct
+    else:
+        obs_pct = get_shelf_item_restock_effect_pct(int(iid), state)
     is_stacking = False if is_bond_chain else bool((prof.get("has_hk2") and (cur_r > 0 or obs_pct > 0)) or obs_pct >= 25)
 
     if rem_item_slots <= 0 or (not is_stat_like and not is_bond_chain) or base_unit_ev <= 0.0:
@@ -961,51 +1066,92 @@ def calc_arashiyama_item_chain_metrics(
     first_guar = bool(prof["first_guaranteed"])
     stk = max(1, int(stock_num))
 
-    if is_bond_chain:
-        step_evs = sim_arashiyama_bond_restock_step_evs(
-            iid,
-            p_i,
-            stk,
-            max_affordable_extra,
-            state,
-            trammel_override=trammel_override,
-            strategy=strategy,
-        )
-    else:
-        step_evs = _sim_arashiyama_restock_step_evs(
-            iid,
-            raw_base_ev,
-            cur_r,
-            max_affordable_extra,
-            stk,
-            prof,
-            state,
-            strategy=strategy,
-            cur_props=cur_props,
-            is_final=is_final,
-            obs_pct=obs_pct,
-            cur_unit_ev=base_unit_ev,
-        )
+    cache_key = None
+    if step_evs_cache is not None and trammel_override is None:
+        if is_bond_chain:
+            cache_key = ("bond", int(iid), p_i, stk, max_affordable_extra, cur_r, rem_slots)
+        else:
+            cache_key = (
+                "stat",
+                int(iid),
+                p_i,
+                float(base_unit_ev),
+                cur_r,
+                max_affordable_extra,
+                stk,
+                obs_pct,
+                bool(is_final),
+            )
+    step_evs = step_evs_cache.get(cache_key) if (cache_key is not None and step_evs_cache is not None) else None
+    if step_evs is None:
+        if is_bond_chain:
+            step_evs = sim_arashiyama_bond_restock_step_evs(
+                iid,
+                p_i,
+                stk,
+                max_affordable_extra,
+                state,
+                trammel_override=trammel_override,
+                strategy=strategy,
+            )
+        else:
+            step_evs = sim_arashiyama_restock_step_evs(
+                iid,
+                raw_base_ev,
+                cur_r,
+                max_affordable_extra,
+                stk,
+                prof,
+                state,
+                strategy=strategy,
+                cur_props=cur_props,
+                is_final=is_final,
+                obs_pct=obs_pct,
+                cur_unit_ev=base_unit_ev,
+            )
+        if cache_key is not None and step_evs_cache is not None:
+            step_evs_cache[cache_key] = step_evs
     surv_prob = 1.0
     exp_buys = 0.0
     exp_ev = 0.0
     exp_net = 0.0
-    for step_idx in range(1, max_affordable_extra + 1):
-        target_r = cur_r + step_idx
-        if target_r == 1 and first_guar:
-            p_step = 1.0
-        elif step_idx == 1 and stk > 1:
-            p_step = 1.0 - ((1.0 - base_p) ** stk)
-        else:
-            p_step = base_p
-        surv_prob *= p_step
-        step_ev = step_evs[step_idx - 1]
+    if step_evs_cache is not None and trammel_override is None:
+        steps_ck = ("__steps__", cache_key)
+        steps_seq = step_evs_cache.get(steps_ck)
+        if steps_seq is None:
+            tmp_seq: list[tuple[float, float]] = []
+            for step_idx in range(1, max_affordable_extra + 1):
+                target_r = cur_r + step_idx
+                if target_r == 1 and first_guar:
+                    p_step = 1.0
+                elif step_idx == 1 and stk > 1:
+                    p_step = 1.0 - ((1.0 - base_p) ** stk)
+                else:
+                    p_step = base_p
+                surv_prob *= p_step
+                tmp_seq.append((surv_prob, step_evs[step_idx - 1]))
+            steps_seq = tuple(tmp_seq)
+            step_evs_cache[steps_ck] = steps_seq
+    else:
+        tmp_seq = []
+        for step_idx in range(1, max_affordable_extra + 1):
+            target_r = cur_r + step_idx
+            if target_r == 1 and first_guar:
+                p_step = 1.0
+            elif step_idx == 1 and stk > 1:
+                p_step = 1.0 - ((1.0 - base_p) ** stk)
+            else:
+                p_step = base_p
+            surv_prob *= p_step
+            tmp_seq.append((surv_prob, step_evs[step_idx - 1]))
+        steps_seq = tuple(tmp_seq)
+    for surv_prob_i, step_ev in steps_seq:
         step_net = step_ev - p_i * max(0.0, float(gold_unit_opp))
         if step_net <= 0.0:
             break
-        exp_buys += surv_prob
-        exp_ev += surv_prob * step_ev
-        exp_net += surv_prob * step_net
+        exp_buys += surv_prob_i
+        exp_ev += surv_prob_i * step_ev
+        exp_net += surv_prob_i * step_net
 
     per_slot_net = (exp_net / exp_buys) if exp_buys > 1e-6 else 0.0
     return {
@@ -1220,7 +1366,7 @@ def calc_arashiyama_bundle_restock_bonus(
                 ev_k = ("stat_step_evs", iid, round(raw_u_ev, 6), cur_r, max_steps, info["count"], props_sig_c, is_clearance)
                 step_evs = step_cache.get(ev_k)
                 if step_evs is None:
-                    step_evs = _sim_arashiyama_restock_step_evs(
+                    step_evs = sim_arashiyama_restock_step_evs(
                         iid,
                         raw_u_ev,
                         cur_r,
@@ -1234,7 +1380,7 @@ def calc_arashiyama_bundle_restock_bonus(
                     )
                     step_cache[ev_k] = step_evs
             else:
-                step_evs = _sim_arashiyama_restock_step_evs(
+                step_evs = sim_arashiyama_restock_step_evs(
                     iid,
                     raw_u_ev,
                     cur_r,

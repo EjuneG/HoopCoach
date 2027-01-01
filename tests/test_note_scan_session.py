@@ -1100,6 +1100,197 @@ class TestIssue38RegressionGuards(unittest.TestCase):
             self.assertIn("888002", synced["borrowed_notes"])
             self.assertEqual(synced["borrowed_notes"]["888002"]["borrow_sources"], ["friend"])
 
+    def test_high_speed_pipeline_keyframe_sampling_and_odometry_chain_bridge(self):
+        """22 FPS 高速异步关键帧流水线：平滑快滚光流接力不断层、停手/停止排空尾帧、真跳屏严格报断层并给短分界卡。"""
+        import random
+
+        rng = random.Random(20270101)
+        # 构造一张高 1800px 的高纹理模拟滚动列表长图（纯 RGB 纹理，杜绝纯色 std<6）
+        canvas_w, canvas_h = 1920, 1800
+        full_canvas = Image.new("RGB", (canvas_w, canvas_h), (242, 245, 250))
+        # 在右侧选笔记视口区绘制丰富色彩块，保证每 100px 位移的 RGB_NCC > 0.95
+        from PIL import ImageDraw
+        draw = ImageDraw.Draw(full_canvas)
+        for y in range(180, canvas_h - 40, 36):
+            for x in range(1220, 1890, 56):
+                col = (rng.randint(35, 235), rng.randint(35, 235), rng.randint(35, 235))
+                draw.rectangle((x, y, x + 48, y + 28), fill=col)
+
+        def _crop_view(scroll_y: int):
+            im = Image.new("RGB", (1920, 1080), (240, 244, 249))
+            # 选笔记右栏高亮 Tab 胶囊（好友栏亮蓝）
+            sub = full_canvas.crop((1180, scroll_y, 1920, scroll_y + 760))
+            im.paste(sub, (1180, 180))
+            return im
+
+        # 模拟玩家快速顺滑往下滚：每 45ms 滚 90px（2000px/s！），共滚 6 步 = 540px（超过单帧 490px 上限！）再停手 2 帧
+        scroll_ys = [0, 90, 180, 270, 360, 450, 540, 540, 540]
+        frames = [_crop_view(sy) for sy in scroll_ys]
+        frame_idx = {"i": 0}
+
+        def _capture_seq():
+            idx = min(frame_idx["i"], len(frames) - 1)
+            frame_idx["i"] += 1
+            return frames[idx]
+
+        # 按滚动位置返回不同行的 4 张好友卡（0~270px 与 540px 之间完全没有卡片重叠，全靠光流/关键帧衔接）
+        call_cards_seq = [
+            make_mock_frame([
+                {"actor_id": 1001, "actor_name": "白神", "score": 655, "rank": 7, "border_rank": 7, "confidence": 0.94, "friend": "大佬A", "borrow_sources": ["friend"], "row": 0, "col": 0},
+                {"actor_id": 1002, "actor_name": "希雅", "score": 640, "rank": 7, "border_rank": 7, "confidence": 0.93, "friend": "大佬B", "borrow_sources": ["friend"], "row": 1, "col": 0},
+            ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4, layout_mode="real_4line"),
+            make_mock_frame([
+                {"actor_id": 1002, "actor_name": "希雅", "score": 640, "rank": 7, "border_rank": 7, "confidence": 0.93, "friend": "大佬B", "borrow_sources": ["friend"], "row": 0, "col": 0},
+                {"actor_id": 1003, "actor_name": "玲央", "score": 632, "rank": 7, "border_rank": 7, "confidence": 0.92, "friend": "大佬C", "borrow_sources": ["friend"], "row": 1, "col": 0},
+            ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4, layout_mode="real_4line"),
+            make_mock_frame([
+                {"actor_id": 1004, "actor_name": "和泉", "score": 620, "rank": 7, "border_rank": 7, "confidence": 0.92, "friend": "大佬D", "borrow_sources": ["friend"], "row": 0, "col": 0},
+                {"actor_id": 1005, "actor_name": "真崎", "score": 610, "rank": 7, "border_rank": 7, "confidence": 0.91, "friend": "大佬E", "borrow_sources": ["friend"], "row": 1, "col": 0},
+            ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4, layout_mode="real_4line"),
+        ]
+        scan_call = {"k": 0}
+
+        def _fake_scan(norm, **_kw):
+            idx = min(scan_call["k"], len(call_cards_seq) - 1)
+            scan_call["k"] += 1
+            return call_cards_seq[idx]
+
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, async_ocr=False)
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=_fake_scan), \
+             mock.patch("note_scan_session.detect_formation_tab", return_value="friend"):
+            pipe = nvs.HighSpeedNoteScanPipeline(
+                sess,
+                _capture_seq,
+                capture_interval_sec=0.015,
+                max_duration_sec=10.0,
+            )
+            pipe.start()
+            # 等所有 9 帧被抓完且消费完
+            t_wait = time.monotonic() + 2.5
+            while time.monotonic() < t_wait and frame_idx["i"] < len(frames) + 2:
+                time.sleep(0.02)
+            pipe.stop_and_drain(drain=True, timeout=2.0)
+
+        snap = sess.status_snapshot()
+        self.assertFalse(snap["continuity_broken"], f"平滑高速滚屏不应报断层: {snap}")
+        self.assertGreaterEqual(snap["counts"]["friend"], 4)
+
+        # 验证真实大幅跳屏（无光流接力、无卡片重叠）仍严格触发断层并给出短分界卡白神655↔和泉620
+        sess_jump = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, async_ocr=False)
+        f_top = call_cards_seq[0]
+        f_far = call_cards_seq[2]
+        img_a = _crop_view(0)
+        img_z = _crop_view(980)  # 瞬移近 1000px，零像素重叠
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f_top, f_far]):
+            sess_jump.feed_image(img_a, force=True)
+            r_jump = sess_jump.feed_image(img_z, force=True)
+        self.assertTrue(r_jump["continuity_broken"])
+        self.assertFalse(sess_jump.is_bucket_authoritative("friend"))
+        gap_short = sess_jump.status_snapshot().get("continuity_gap_short") or ""
+        self.assertIn("↔", gap_short)
+        self.assertIn("希雅640", gap_short)
+        self.assertIn("和泉620", gap_short)
+
+    def test_blurry_zero_card_frame_preserves_viewport_anchor(self):
+        """滚动途中偶发 1 帧运动模糊 0 卡过渡帧时，保留上一清晰锚点不被覆盖，下一清晰帧仍可无缝衔接。"""
+        import random
+        from PIL import ImageDraw
+
+        rng = random.Random(20270102)
+        canvas = Image.new("RGB", (1920, 1500), (242, 245, 250))
+        draw = ImageDraw.Draw(canvas)
+        for y in range(180, 1460, 32):
+            for x in range(1220, 1890, 52):
+                draw.rectangle((x, y, x + 44, y + 24), fill=(rng.randint(30, 230), rng.randint(30, 230), rng.randint(30, 230)))
+
+        def _crop_v(sy: int):
+            im = Image.new("RGB", (1920, 1080), (240, 244, 249))
+            im.paste(canvas.crop((1180, sy, 1920, sy + 760)), (1180, 180))
+            return im
+
+        im1 = _crop_v(0)
+        im_blur = make_solid_img(180, (1920, 1080))  # 模拟运动糊/白屏过渡帧（0 卡）
+        im2 = _crop_v(260)  # 仅距 im1 260px，与 im1 像素强连续
+
+        f1 = make_mock_frame([
+            {"actor_id": 1001, "actor_name": "白神", "score": 655, "rank": 7, "border_rank": 7, "confidence": 0.94, "friend": "A", "borrow_sources": ["friend"], "row": 0, "col": 0},
+        ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4, layout_mode="real_4line")
+        f_blur = make_mock_frame([], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4, layout_mode="real_4line")
+        f2 = make_mock_frame([
+            {"actor_id": 1002, "actor_name": "希雅", "score": 629, "rank": 7, "border_rank": 7, "confidence": 0.93, "friend": "B", "borrow_sources": ["friend"], "row": 0, "col": 0},
+        ], view_type="formation_train_note_select_view", bucket="friend", full_screen_capacity=4, layout_mode="real_4line")
+
+        sess = nvs.NoteVisualScanSession(avatar_matcher=self.matcher, async_ocr=False)
+        with mock.patch.object(nvs, "scan_note_frame", side_effect=[f1, f_blur, f2]):
+            sess.feed_image(im1, force=True)
+            sess.feed_image(im_blur, force=True)
+            r2 = sess.feed_image(im2, force=True)
+        self.assertTrue(r2["pixel_continuous"], "清晰锚点应跨过 0 卡糊帧成功桥接")
+        self.assertFalse(r2["continuity_broken"])
+
+    def test_hud_badge_gap_short_speed_warn_and_committing_states(self):
+        """验证悬浮胶囊支持断层直报分界卡名、超速黄灯预警、收尾整理态，且被动出彩仍静默。"""
+        import hud_badges
+
+        # 1) 真断层带短分界卡名
+        b_gap = hud_badges.build_live_scan_badge_specs({
+            "kind": "note", "active": True, "phase_state": "warn",
+            "rainbow_count": 3, "red_count": 2, "total_cards": 5,
+            "continuity_broken": True, "continuity_gap_short": "白神655↔希雅629",
+        })
+        self.assertEqual(len(b_gap), 1)
+        self.assertEqual(b_gap[0]["left"], "滑太快!")
+        self.assertIn("白神655↔希雅629", b_gap[0]["right"])
+
+        # 2) 超速黄灯温和预警
+        b_fast = hud_badges.build_live_scan_badge_specs({
+            "kind": "note", "active": True, "phase_state": "scanning",
+            "rainbow_count": 4, "red_count": 1, "total_cards": 5,
+            "continuity_broken": False, "scroll_speed_warn": True,
+        })
+        self.assertEqual(b_fast[0]["left"], "略快微缓")
+        self.assertIn("稍放缓", b_fast[0]["right"])
+
+        # 3) 收尾整理态
+        b_commit = hud_badges.build_live_scan_badge_specs({
+            "kind": "note", "active": True, "phase_state": "committing",
+            "rainbow_count": 6, "red_count": 4, "total_cards": 10,
+        })
+        self.assertEqual(b_commit[0]["left"], "整理入库")
+        self.assertIn("正在整理最后几张", b_commit[0]["right"])
+
+        # 4) 被动出彩依然严格零弹窗静默
+        self.assertEqual(hud_badges.build_live_scan_badge_specs({"kind": "rainbow_capture", "active": True}), [])
+
+    def test_numpy_hsv_hist_and_matrix_matcher_equivalence(self):
+        """验证 numpy 向量化直方图与矩阵匹配和纯 Python 回退实现严格等价。"""
+        import random
+        import note_card_parser as ncp
+
+        rng = random.Random(42)
+        im_rgb = Image.new("RGB", (80, 80))
+        im_rgb.putdata([(rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255)) for _ in range(6400)])
+        im_rgba = Image.new("RGBA", (80, 80))
+        im_rgba.putdata([(rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255), rng.choice([0, 255])) for _ in range(6400)])
+
+        for kw, im in [
+            ({"use_alpha": False, "skip_card_bg": True, "mask_tl_badge": True, "bg_border_mode": "full"}, im_rgb),
+            ({"use_alpha": False, "skip_card_bg": True, "mask_tl_badge": False, "bg_border_mode": "upper_sides"}, im_rgb),
+            ({"use_alpha": True, "skip_card_bg": False, "mask_tl_badge": False}, im_rgba),
+        ]:
+            h_np = ncp.extract_hsv_color_hist(im, **kw)
+            real_import = __import__
+
+            def _block_numpy(name, *args, **kwargs):
+                if name == "numpy":
+                    raise ImportError("blocked for test")
+                return real_import(name, *args, **kwargs)
+
+            with mock.patch("builtins.__import__", side_effect=_block_numpy):
+                h_py = ncp.extract_hsv_color_hist(im, **kw)
+            max_diff = max(abs(a - b) for a, b in zip(h_np, h_py))
+            self.assertLess(max_diff, 1e-4, f"numpy vs py hist diff={max_diff} kw={kw}")
+
 
 if __name__ == "__main__":
     unittest.main()

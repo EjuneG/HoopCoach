@@ -2230,6 +2230,147 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         self.assertTrue(stub._on_note_selection_before_render({}, "", ""))
         self.assertEqual(calls, [(False, False)])
 
+    def test_store_checklist_item_rarity_colors_and_cache_isolation(self) -> None:
+        """商店道具贴纸按游戏内蓝/紫/金品质着色（方案 A：右半边统一奶白底 + 底部细彩条 + 品阶深色商品名），全目录覆盖且双端缓存隔离。"""
+        import coach_catalogs
+        import dashboard_server as ds
+
+        # 1) 雪原内联回退表与全量目录的 ppa_bucket / rarity 100% 同步防漂移，且全部 31xxx 均有合法品质
+        blz = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
+        fb = hud_badges.BLIZZARD_STORE_ITEM_FALLBACK
+        self.assertEqual(set(blz.keys()), set(fb.keys()))
+        st_blz = {"chapter_cfg_id": 6}
+        for iid, meta in blz.items():
+            self.assertEqual(
+                fb[iid].get("ppa_bucket"),
+                meta.get("ppa_bucket"),
+                f"BLIZZARD_STORE_ITEM_FALLBACK[{iid}] ppa_bucket 与 coach_catalogs 漂移",
+            )
+            self.assertEqual(
+                fb[iid].get("rarity"),
+                meta.get("rarity"),
+                f"BLIZZARD_STORE_ITEM_FALLBACK[{iid}] rarity 与 coach_catalogs 漂移",
+            )
+            self.assertIn(
+                hud_badges.resolve_store_item_rarity(iid, catalog=blz, state=st_blz),
+                ("blue", "purple", "gold", "rainbow"),
+                f"雪原商店道具 {iid} ({meta.get('name')}) 缺失品质映射",
+            )
+
+        # 老剧本全量目录同样无漏项
+        st_ch5 = {"chapter_cfg_id": 5}
+        for iid, meta in coach_catalogs.STORE_ITEM_CATALOG.items():
+            self.assertIn(
+                hud_badges.resolve_store_item_rarity(iid, catalog=coach_catalogs.STORE_ITEM_CATALOG, state=st_ch5),
+                ("blue", "purple", "gold", "rainbow"),
+                f"老剧本商店道具 {iid} ({meta.get('name')}) 缺失品质映射",
+            )
+
+        # 2) 品质解析抽检：含属性书、体力饮料、免费赠礼、教科书、Buff，且无 ID 跨档同名仍保持空串不瞎猜
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31035, state=st_blz), "blue")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31036, state=st_blz), "purple")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31037, state=st_blz), "gold")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31000, state=st_blz), "blue")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31001, state=st_blz), "purple")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31002, state=st_blz), "gold")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31056, state=st_blz), "purple")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31057, state=st_blz), "gold")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31060, state=st_blz), "purple")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31080, state=st_blz), "purple")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31081, state=st_blz), "gold")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31053, state=st_blz), "purple")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31054, state=st_blz), "gold")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31223, state=st_blz), "purple")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(31224, state=st_blz), "gold")
+        # 老剧本实锤复用与双写法兼容
+        self.assertEqual(
+            hud_badges.resolve_store_item_rarity(1002, catalog=coach_catalogs.STORE_ITEM_CATALOG),
+            "purple",
+        )
+        self.assertEqual(hud_badges.resolve_store_item_rarity(0, name="老板的馈赠", state=st_blz), "purple")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(0, name="神秘补给箱", state=st_blz), "")
+        self.assertEqual(hud_badges.resolve_store_item_rarity(99999, name="未知道具++", state=st_blz), "")
+
+        # 3) _build_store_checklist_specs 保留 right 纯文本并挂 item_rarity，左侧 style 顺序语义不变
+        specs = hud_badges._build_store_checklist_specs(
+            [
+                {"id": 31037, "name": "体能秘籍++", "kind": "stat", "price": 130, "count": 1},
+                {"id": 31001, "name": "精力饮料+", "kind": "pot", "price": 20, "count": 1},
+                {"id": 31035, "name": "体能秘籍", "kind": "stat", "price": 60, "count": 1},
+                {"id": 31060, "name": "怪味饮料+", "kind": "gamble_pot", "price": 40, "count": 1},
+            ],
+            state=st_blz,
+        )
+        self.assertEqual([sp["style"] for sp in specs], ["best", "shop", "shop", "warn"])
+        self.assertEqual([sp.get("item_rarity") for sp in specs], ["gold", "purple", "blue", "purple"])
+        self.assertEqual(specs[0]["right"], "体能秘籍++ · 130金")
+
+        # 4) resolve_badge_markups 正确分色商品名与价格/策略后缀
+        _, rm_gold = hud_badges.resolve_badge_markups(
+            left_markup="①买", right_markup="体能秘籍++ · 130金", style_key="best", item_rarity="gold"
+        )
+        self.assertIn(hud_badges.STORE_ITEM_RARITY_PALETTES["gold"]["name_fg"], rm_gold)
+        self.assertIn(hud_badges.STORE_ITEM_RARITY_PALETTES["gold"]["meta_fg"], rm_gold)
+        _, rm_gamble = hud_badges.resolve_badge_markups(
+            left_markup="②赌药", right_markup="怪味饮料+·中重/未中轻", style_key="warn", item_rarity="purple"
+        )
+        self.assertIn(hud_badges.STORE_ITEM_RARITY_PALETTES["purple"]["name_fg"], rm_gamble)
+        self.assertIn(hud_badges.STORE_ITEM_RARITY_PALETTES["purple"]["meta_fg"], rm_gamble)
+
+        # 5) Win 渲染缓存键隔离 item_rarity：右半边保持统一奶白底，底部细彩条按蓝/紫/金显著区分
+        win_diegetic_hud.clear_render_caches()
+        base_sp = {"left": "②买", "right": "测试道具 · 60金", "style": "shop", "tail": False}
+        im_plain = win_diegetic_hud.render_badge_rgba(base_sp, dpi_scale=1.0, gh=1080)
+        im_blue = win_diegetic_hud.render_badge_rgba(dict(base_sp, item_rarity="blue"), dpi_scale=1.0, gh=1080)
+        im_purple = win_diegetic_hud.render_badge_rgba(dict(base_sp, item_rarity="purple"), dpi_scale=1.0, gh=1080)
+        im_gold = win_diegetic_hud.render_badge_rgba(dict(base_sp, item_rarity="gold"), dpi_scale=1.0, gh=1080)
+        self.assertIsNot(im_plain, im_blue)
+        self.assertIsNot(im_blue, im_purple)
+        self.assertIsNot(im_purple, im_gold)
+
+        # 右侧顶部留白区统一保持纯奶白底（不染蓝/紫/黄与左侧撞色）
+        for lbl, im in (("plain", im_plain), ("blue", im_blue), ("purple", im_purple), ("gold", im_gold)):
+            w, h = im.size
+            bg_px = im.getpixel((int(w * 0.72), 6))
+            self.assertGreaterEqual(min(bg_px[:3]), 240, f"{lbl} 右侧顶底应为统一奶白: {bg_px}")
+            self.assertLessEqual(max(bg_px[:3]) - min(bg_px[:3]), 12, f"{lbl} 右侧顶底不应染色: {bg_px}")
+
+        # 采样右侧底边彩条区（紧贴底描边内侧），校验蓝/紫/金主导色通道
+        def _sample_bottom_bar(im):
+            w, h = im.size
+            # 从底部向上避开阴影与 1.5px 描边，找到饱和度最高的一行彩条像素
+            x = int(w * 0.72)
+            best = (0, 0, 0, 0)
+            best_sat = -1
+            for y in range(max(0, h - 12), h - 2):
+                px = im.getpixel((x, y))
+                sat = max(px[:3]) - min(px[:3])
+                if sat > best_sat:
+                    best_sat = sat
+                    best = px
+            return best
+
+        bar_b = _sample_bottom_bar(im_blue)
+        bar_p = _sample_bottom_bar(im_purple)
+        bar_g = _sample_bottom_bar(im_gold)
+        self.assertGreater(bar_b[2], bar_b[0] + 60, f"蓝档底边彩条应偏天蓝: {bar_b}")
+        self.assertGreater(bar_p[2], bar_p[1] + 60, f"紫档底边彩条应偏紫: {bar_p}")
+        self.assertGreater(bar_g[0], bar_g[2] + 80, f"金档底边彩条应偏琥珀金: {bar_g}")
+
+        # 6) 作战室实时商店货架透出 rarity 字段（含精力饮料等非属性道具）
+        live_items, _ = ds._build_live_shop_and_gasha(
+            {
+                "chapter_cfg_id": 6,
+                "store_items": [
+                    {"id": 31035, "num": 1, "price": 60},
+                    {"id": 31001, "num": 1, "price": 20},
+                    {"id": 31037, "num": 1, "price": 130},
+                    {"id": 31056, "num": 1, "price": 0},
+                ],
+            }
+        )
+        self.assertEqual([x["rarity"] for x in live_items], ["blue", "purple", "gold", "purple"])
+
 
 if __name__ == "__main__":
     unittest.main()

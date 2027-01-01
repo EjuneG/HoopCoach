@@ -1228,11 +1228,11 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
         and exp_r <= int(gold_task.get("deadline_round", 31) or 31)
     ):
         deadline_r = int(gold_task.get("deadline_round", 31) or 31)
-        target = int(gold_task.get("target", 650) or 650)
+        target = int(gold_task.get("target", gold_task.get("target_gold", 650)) or 650)
         passive_match = sum(70 for mr in (8, 15, 29) if exp_r <= mr <= deadline_r)
         passive_sat = sum(sat_allow for sr in (6, 13, 20, 27) if exp_r < sr <= deadline_r) if sat_allow > 0 else 0
-        passive_camp = 30 if exp_r < 10 <= deadline_r else 0
-        task_reserve = max(0, target - passive_match - passive_sat - passive_camp)
+        # 与 keep_gold.py / 笔记底仓同源：R10 集训为三选一且绝大多数局面刚需 +30 体，严禁按固定 +30 金预支抵扣底仓
+        task_reserve = max(0, target - passive_match - passive_sat)
 
     note_reserve = 0
     is_bliz_res = is_blizzard_chapter(state)

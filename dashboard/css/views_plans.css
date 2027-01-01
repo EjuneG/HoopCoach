@@ -1241,7 +1241,6 @@
   .runs-layout, .plans-layout { grid-template-columns: 1fr; }
   .runs-sidebar, .plans-sidebar { position: relative; top: auto; max-height: 360px; }
   .planner-grid, .live-grid, .reverse-split { grid-template-columns: 1fr; }
-  .compat-mode-tabs { grid-template-columns: 1fr; }
   .compat-sandbox-grid { grid-template-columns: 1fr; }
   .compat-arrow { display: none; }
 }

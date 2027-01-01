@@ -93,114 +93,114 @@ TRAVEL_INFO_VIEW_SUFFIXES: tuple[str, ...] = (
 )
 # 95 种雪原 31xxx 商店道具轻量元数据内联回退（严守 DAG，禁止 hud_badges 导入 coach_catalogs）
 BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
-    31000: {"name": "精力饮料", "cat": "stamina", "orig_price": 30, "ps": 20},
-    31001: {"name": "精力饮料+", "cat": "stamina", "orig_price": 50, "ps": 45},
-    31002: {"name": "精力饮料++", "cat": "stamina", "orig_price": 70, "ps": 70},
-    31007: {"name": "全能饮料", "cat": "stat", "orig_price": 70},
-    31008: {"name": "全能饮料+", "cat": "stat", "orig_price": 110},
-    31009: {"name": "全能饮料++", "cat": "stat", "orig_price": 150},
-    31011: {"name": "专属饮料", "cat": "stat", "orig_price": 60},
-    31012: {"name": "专属饮料+", "cat": "stat", "orig_price": 100},
-    31013: {"name": "专属饮料++", "cat": "stat", "orig_price": 130},
-    31015: {"name": "偶然饮料", "cat": "stat", "orig_price": 30, "uses_store_ppa": True},
-    31016: {"name": "偶然饮料+", "cat": "stat", "orig_price": 50, "uses_store_ppa": True},
-    31017: {"name": "偶然饮料++", "cat": "stat", "orig_price": 60, "uses_store_ppa": True},
-    31019: {"name": "投射秘籍", "cat": "stat", "orig_price": 60},
-    31020: {"name": "投射秘籍+", "cat": "stat", "orig_price": 100},
-    31021: {"name": "投射秘籍++", "cat": "stat", "orig_price": 130},
-    31023: {"name": "弹跳秘籍", "cat": "stat", "orig_price": 60},
-    31024: {"name": "弹跳秘籍+", "cat": "stat", "orig_price": 100},
-    31025: {"name": "弹跳秘籍++", "cat": "stat", "orig_price": 130},
-    31027: {"name": "防守秘籍", "cat": "stat", "orig_price": 60},
-    31028: {"name": "防守秘籍+", "cat": "stat", "orig_price": 100},
-    31029: {"name": "防守秘籍++", "cat": "stat", "orig_price": 130},
-    31031: {"name": "运控秘籍", "cat": "stat", "orig_price": 60},
-    31032: {"name": "运控秘籍+", "cat": "stat", "orig_price": 100},
-    31033: {"name": "运控秘籍++", "cat": "stat", "orig_price": 130},
-    31035: {"name": "体能秘籍", "cat": "stat", "orig_price": 60},
-    31036: {"name": "体能秘籍+", "cat": "stat", "orig_price": 100},
-    31037: {"name": "体能秘籍++", "cat": "stat", "orig_price": 130},
-    31039: {"name": "意识秘籍", "cat": "stat", "orig_price": 60},
-    31040: {"name": "意识秘籍+", "cat": "stat", "orig_price": 100},
-    31041: {"name": "意识秘籍++", "cat": "stat", "orig_price": 130},
-    31043: {"name": "器材手册+", "cat": "bond", "orig_price": 100, "ps": 0},
-    31044: {"name": "器材手册++", "cat": "bond", "orig_price": 110, "ps": 0},
-    31045: {"name": "器材手册", "cat": "bond", "orig_price": 80, "ps": 0},
-    31047: {"name": "大乐透", "cat": "gold", "orig_price": 60, "ps": 0},
-    31049: {"name": "神之庇佑", "cat": "buff", "orig_price": 70, "state_id": 205, "ps": 0},
-    31050: {"name": "神之庇佑+", "cat": "buff", "orig_price": 100, "state_id": 205, "ps": 0},
-    31051: {"name": "神之庇佑++", "cat": "buff", "orig_price": 120, "state_id": 205, "ps": 0},
-    31053: {"name": "酸奶", "cat": "stamina", "orig_price": 100, "ps": 60, "stat_delta": 10},
-    31054: {"name": "酸奶+", "cat": "stamina", "orig_price": 130, "ps": 100, "stat_delta": 20},
-    31056: {"name": "老板的赠礼(50金)", "cat": "free", "orig_price": 0, "ps": 0},
-    31057: {"name": "老板的赠礼+(80金)", "cat": "free", "orig_price": 0, "ps": 0},
-    31059: {"name": "怪味饮料", "cat": "stamina", "orig_price": 25, "ps": 15, "max_ps": 30, "is_gamble": True},
-    31060: {"name": "怪味饮料+", "cat": "stamina", "orig_price": 40, "ps": 30, "max_ps": 60, "is_gamble": True},
-    31061: {"name": "怪味饮料++", "cat": "stamina", "orig_price": 50, "ps": 45, "max_ps": 90, "is_gamble": True},
-    31063: {"name": "大师课程", "cat": "teammate", "orig_price": 60, "ps": 0},
-    31064: {"name": "大师课程+", "cat": "teammate", "orig_price": 100, "ps": 0},
-    31065: {"name": "大师课程++", "cat": "teammate", "orig_price": 130, "ps": 0},
-    31067: {"name": "器材指导书", "cat": "buff", "orig_price": 100, "state_id": 301, "ps": 0},
-    31068: {"name": "器材指导书+", "cat": "buff", "orig_price": 130, "state_id": 302, "ps": 0},
-    31070: {"name": "特训牛奶", "cat": "buff", "orig_price": 50, "state_id": 303, "ps": 0},
-    31071: {"name": "特训牛奶+", "cat": "buff", "orig_price": 60, "state_id": 304, "ps": 0},
-    31073: {"name": "苦味饮料", "cat": "stamina", "orig_price": 60, "ps": 80, "stat_delta": -10},
-    31074: {"name": "苦味饮料+", "cat": "stamina", "orig_price": 100, "ps": 100, "stat_delta": -15},
-    31076: {"name": "特调专属饮料", "cat": "stat", "orig_price": 60},
-    31077: {"name": "特调专属饮料+", "cat": "stat", "orig_price": 100},
-    31078: {"name": "特调专属饮料++", "cat": "stat", "orig_price": 130},
-    31080: {"name": "投射教科书", "cat": "facility", "orig_price": 100, "ps": 0},
-    31081: {"name": "投射教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
-    31083: {"name": "摇摆专属饮料", "cat": "stat", "orig_price": 60},
-    31084: {"name": "摇摆专属饮料+", "cat": "stat", "orig_price": 100},
-    31085: {"name": "双维特调饮++", "cat": "stat", "orig_price": 130},
-    31087: {"name": "弹跳教科书", "cat": "facility", "orig_price": 100, "ps": 0},
-    31088: {"name": "弹跳教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
-    31090: {"name": "防守教科书", "cat": "facility", "orig_price": 100, "ps": 0},
-    31091: {"name": "防守教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
-    31093: {"name": "体能教科书", "cat": "facility", "orig_price": 100, "ps": 0},
-    31094: {"name": "体能教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
-    31096: {"name": "运控教科书", "cat": "facility", "orig_price": 100, "ps": 0},
-    31097: {"name": "运控教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
-    31099: {"name": "意识教科书", "cat": "facility", "orig_price": 100, "ps": 0},
-    31100: {"name": "意识教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
-    31103: {"name": "器材指导教程", "cat": "buff", "orig_price": 100, "state_id": 337, "ps": 0},
-    31104: {"name": "器材指导教程+", "cat": "buff", "orig_price": 120, "state_id": 337, "ps": 0},
-    31106: {"name": "同心护符", "cat": "buff", "orig_price": 100, "state_id": 420, "ps": 0},
-    31108: {"name": "奇妙投射秘籍", "cat": "stat", "orig_price": 45},
-    31109: {"name": "奇妙投射秘籍+", "cat": "stat", "orig_price": 60},
-    31110: {"name": "奇妙投射秘籍++", "cat": "stat", "orig_price": 70},
-    31112: {"name": "奇妙弹跳秘籍", "cat": "stat", "orig_price": 45},
-    31113: {"name": "奇妙弹跳秘籍+", "cat": "stat", "orig_price": 60},
-    31114: {"name": "奇妙弹跳秘籍++", "cat": "stat", "orig_price": 70},
-    31116: {"name": "奇妙防守秘籍", "cat": "stat", "orig_price": 45},
-    31117: {"name": "奇妙防守秘籍+", "cat": "stat", "orig_price": 60},
-    31118: {"name": "奇妙防守秘籍++", "cat": "stat", "orig_price": 70},
-    31120: {"name": "奇妙运控秘籍", "cat": "stat", "orig_price": 45},
-    31121: {"name": "奇妙运控秘籍+", "cat": "stat", "orig_price": 60},
-    31122: {"name": "奇妙运控秘籍++", "cat": "stat", "orig_price": 70},
-    31124: {"name": "奇妙体能秘籍", "cat": "stat", "orig_price": 45},
-    31125: {"name": "奇妙体能秘籍+", "cat": "stat", "orig_price": 60},
-    31126: {"name": "奇妙体能秘籍++", "cat": "stat", "orig_price": 70},
-    31128: {"name": "奇妙意识秘籍", "cat": "stat", "orig_price": 45},
-    31129: {"name": "奇妙意识秘籍+", "cat": "stat", "orig_price": 60},
-    31130: {"name": "奇妙意识秘籍++", "cat": "stat", "orig_price": 70},
-    31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30},
-    31202: {"name": "招牌三明治", "cat": "stat", "orig_price": 150},
-    31204: {"name": "自选三明治", "cat": "stat", "orig_price": 130},
-    31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60},
-    31208: {"name": "年货福袋", "cat": "stat", "orig_price": 0, "is_free_gift": True, "gold_gain": 20},
-    31212: {"name": "巧克力夹心薄饼", "cat": "stamina", "orig_price": 130, "ps": 120, "stat_delta": 30},
-    31216: {"name": "拉丝昆布汁", "cat": "stat", "orig_price": 50},
-    31220: {"name": "苦荞茶", "cat": "stat", "orig_price": 100, "ps_cap_delta": -10},
-    31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
-    31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
-    31224: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
-    31226: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
-    31227: {"name": "买5赠礼(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
-    31228: {"name": "神秘补给箱(随机+45)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
-    31229: {"name": "豪华补给箱(随机+60)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
-    31231: {"name": "豪华补给箱(随机+60)", "cat": "stat", "orig_price": 0, "is_free_gift": True},
+    31000: {"name": "精力饮料", "cat": "stamina", "orig_price": 30, "ps": 20, "rarity": "blue"},
+    31001: {"name": "精力饮料+", "cat": "stamina", "orig_price": 50, "ps": 45, "rarity": "purple"},
+    31002: {"name": "精力饮料++", "cat": "stamina", "orig_price": 70, "ps": 70, "rarity": "gold"},
+    31007: {"name": "全能饮料", "cat": "stat", "orig_price": 70, "ppa_bucket": 2},
+    31008: {"name": "全能饮料+", "cat": "stat", "orig_price": 110, "ppa_bucket": 3},
+    31009: {"name": "全能饮料++", "cat": "stat", "orig_price": 150, "ppa_bucket": 4},
+    31011: {"name": "专属饮料", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31012: {"name": "专属饮料+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31013: {"name": "专属饮料++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31015: {"name": "偶然饮料", "cat": "stat", "orig_price": 30, "uses_store_ppa": True, "ppa_bucket": 2},
+    31016: {"name": "偶然饮料+", "cat": "stat", "orig_price": 50, "uses_store_ppa": True, "ppa_bucket": 3},
+    31017: {"name": "偶然饮料++", "cat": "stat", "orig_price": 60, "uses_store_ppa": True, "ppa_bucket": 4},
+    31019: {"name": "投射秘籍", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31020: {"name": "投射秘籍+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31021: {"name": "投射秘籍++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31023: {"name": "弹跳秘籍", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31024: {"name": "弹跳秘籍+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31025: {"name": "弹跳秘籍++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31027: {"name": "防守秘籍", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31028: {"name": "防守秘籍+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31029: {"name": "防守秘籍++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31031: {"name": "运控秘籍", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31032: {"name": "运控秘籍+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31033: {"name": "运控秘籍++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31035: {"name": "体能秘籍", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31036: {"name": "体能秘籍+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31037: {"name": "体能秘籍++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31039: {"name": "意识秘籍", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31040: {"name": "意识秘籍+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31041: {"name": "意识秘籍++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31043: {"name": "器材手册+", "cat": "bond", "orig_price": 100, "ps": 0, "rarity": "purple"},
+    31044: {"name": "器材手册++", "cat": "bond", "orig_price": 110, "ps": 0, "rarity": "gold"},
+    31045: {"name": "器材手册", "cat": "bond", "orig_price": 80, "ps": 0, "rarity": "blue"},
+    31047: {"name": "大乐透", "cat": "gold", "orig_price": 60, "ps": 0, "rarity": "purple"},
+    31049: {"name": "神之庇佑", "cat": "buff", "orig_price": 70, "state_id": 205, "ps": 0, "rarity": "blue"},
+    31050: {"name": "神之庇佑+", "cat": "buff", "orig_price": 100, "state_id": 205, "ps": 0, "rarity": "purple"},
+    31051: {"name": "神之庇佑++", "cat": "buff", "orig_price": 120, "state_id": 205, "ps": 0, "rarity": "gold"},
+    31053: {"name": "酸奶", "cat": "stamina", "orig_price": 100, "ps": 60, "stat_delta": 10, "ppa_bucket": 3},
+    31054: {"name": "酸奶+", "cat": "stamina", "orig_price": 130, "ps": 100, "stat_delta": 20, "ppa_bucket": 4},
+    31056: {"name": "老板的赠礼(50金)", "cat": "free", "orig_price": 0, "ps": 0, "rarity": "purple"},
+    31057: {"name": "老板的赠礼+(80金)", "cat": "free", "orig_price": 0, "ps": 0, "rarity": "gold"},
+    31059: {"name": "怪味饮料", "cat": "stamina", "orig_price": 25, "ps": 15, "max_ps": 30, "is_gamble": True, "rarity": "blue"},
+    31060: {"name": "怪味饮料+", "cat": "stamina", "orig_price": 40, "ps": 30, "max_ps": 60, "is_gamble": True, "rarity": "purple"},
+    31061: {"name": "怪味饮料++", "cat": "stamina", "orig_price": 50, "ps": 45, "max_ps": 90, "is_gamble": True, "rarity": "gold"},
+    31063: {"name": "大师课程", "cat": "teammate", "orig_price": 60, "ps": 0, "rarity": "blue"},
+    31064: {"name": "大师课程+", "cat": "teammate", "orig_price": 100, "ps": 0, "rarity": "purple"},
+    31065: {"name": "大师课程++", "cat": "teammate", "orig_price": 130, "ps": 0, "rarity": "gold"},
+    31067: {"name": "器材指导书", "cat": "buff", "orig_price": 100, "state_id": 301, "ps": 0, "rarity": "purple"},
+    31068: {"name": "器材指导书+", "cat": "buff", "orig_price": 130, "state_id": 302, "ps": 0, "rarity": "gold"},
+    31070: {"name": "特训牛奶", "cat": "buff", "orig_price": 50, "state_id": 303, "ps": 0, "rarity": "purple"},
+    31071: {"name": "特训牛奶+", "cat": "buff", "orig_price": 60, "state_id": 304, "ps": 0, "rarity": "gold"},
+    31073: {"name": "苦味饮料", "cat": "stamina", "orig_price": 60, "ps": 80, "stat_delta": -10, "rarity": "purple"},
+    31074: {"name": "苦味饮料+", "cat": "stamina", "orig_price": 100, "ps": 100, "stat_delta": -15, "rarity": "gold"},
+    31076: {"name": "特调专属饮料", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31077: {"name": "特调专属饮料+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31078: {"name": "特调专属饮料++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31080: {"name": "投射教科书", "cat": "facility", "orig_price": 100, "ps": 0, "rarity": "purple"},
+    31081: {"name": "投射教科书+", "cat": "facility", "orig_price": 150, "ps": 0, "rarity": "gold"},
+    31083: {"name": "摇摆专属饮料", "cat": "stat", "orig_price": 60, "ppa_bucket": 2},
+    31084: {"name": "摇摆专属饮料+", "cat": "stat", "orig_price": 100, "ppa_bucket": 3},
+    31085: {"name": "双维特调饮++", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31087: {"name": "弹跳教科书", "cat": "facility", "orig_price": 100, "ps": 0, "rarity": "purple"},
+    31088: {"name": "弹跳教科书+", "cat": "facility", "orig_price": 150, "ps": 0, "rarity": "gold"},
+    31090: {"name": "防守教科书", "cat": "facility", "orig_price": 100, "ps": 0, "rarity": "purple"},
+    31091: {"name": "防守教科书+", "cat": "facility", "orig_price": 150, "ps": 0, "rarity": "gold"},
+    31093: {"name": "体能教科书", "cat": "facility", "orig_price": 100, "ps": 0, "rarity": "purple"},
+    31094: {"name": "体能教科书+", "cat": "facility", "orig_price": 150, "ps": 0, "rarity": "gold"},
+    31096: {"name": "运控教科书", "cat": "facility", "orig_price": 100, "ps": 0, "rarity": "purple"},
+    31097: {"name": "运控教科书+", "cat": "facility", "orig_price": 150, "ps": 0, "rarity": "gold"},
+    31099: {"name": "意识教科书", "cat": "facility", "orig_price": 100, "ps": 0, "rarity": "purple"},
+    31100: {"name": "意识教科书+", "cat": "facility", "orig_price": 150, "ps": 0, "rarity": "gold"},
+    31103: {"name": "器材指导教程", "cat": "buff", "orig_price": 100, "state_id": 337, "ps": 0, "rarity": "purple"},
+    31104: {"name": "器材指导教程+", "cat": "buff", "orig_price": 120, "state_id": 337, "ps": 0, "rarity": "gold"},
+    31106: {"name": "同心护符", "cat": "buff", "orig_price": 100, "state_id": 420, "ps": 0, "rarity": "purple"},
+    31108: {"name": "奇妙投射秘籍", "cat": "stat", "orig_price": 45, "ppa_bucket": 2},
+    31109: {"name": "奇妙投射秘籍+", "cat": "stat", "orig_price": 60, "ppa_bucket": 3},
+    31110: {"name": "奇妙投射秘籍++", "cat": "stat", "orig_price": 70, "ppa_bucket": 4},
+    31112: {"name": "奇妙弹跳秘籍", "cat": "stat", "orig_price": 45, "ppa_bucket": 2},
+    31113: {"name": "奇妙弹跳秘籍+", "cat": "stat", "orig_price": 60, "ppa_bucket": 3},
+    31114: {"name": "奇妙弹跳秘籍++", "cat": "stat", "orig_price": 70, "ppa_bucket": 4},
+    31116: {"name": "奇妙防守秘籍", "cat": "stat", "orig_price": 45, "ppa_bucket": 2},
+    31117: {"name": "奇妙防守秘籍+", "cat": "stat", "orig_price": 60, "ppa_bucket": 3},
+    31118: {"name": "奇妙防守秘籍++", "cat": "stat", "orig_price": 70, "ppa_bucket": 4},
+    31120: {"name": "奇妙运控秘籍", "cat": "stat", "orig_price": 45, "ppa_bucket": 2},
+    31121: {"name": "奇妙运控秘籍+", "cat": "stat", "orig_price": 60, "ppa_bucket": 3},
+    31122: {"name": "奇妙运控秘籍++", "cat": "stat", "orig_price": 70, "ppa_bucket": 4},
+    31124: {"name": "奇妙体能秘籍", "cat": "stat", "orig_price": 45, "ppa_bucket": 2},
+    31125: {"name": "奇妙体能秘籍+", "cat": "stat", "orig_price": 60, "ppa_bucket": 3},
+    31126: {"name": "奇妙体能秘籍++", "cat": "stat", "orig_price": 70, "ppa_bucket": 4},
+    31128: {"name": "奇妙意识秘籍", "cat": "stat", "orig_price": 45, "ppa_bucket": 2},
+    31129: {"name": "奇妙意识秘籍+", "cat": "stat", "orig_price": 60, "ppa_bucket": 3},
+    31130: {"name": "奇妙意识秘籍++", "cat": "stat", "orig_price": 70, "ppa_bucket": 4},
+    31200: {"name": "牧场牛奶", "cat": "stamina", "orig_price": 70, "ps": 60, "stat_delta": 30, "ppa_bucket": 3},
+    31202: {"name": "招牌三明治", "cat": "stat", "orig_price": 150, "ppa_bucket": 4},
+    31204: {"name": "自选三明治", "cat": "stat", "orig_price": 130, "ppa_bucket": 4},
+    31206: {"name": "盲盒三明治", "cat": "stat", "orig_price": 60, "ppa_bucket": 4},
+    31208: {"name": "年货福袋", "cat": "stat", "orig_price": 0, "is_free_gift": True, "gold_gain": 20, "ppa_bucket": 4},
+    31212: {"name": "巧克力夹心薄饼", "cat": "stamina", "orig_price": 130, "ps": 120, "stat_delta": 30, "ppa_bucket": 4},
+    31216: {"name": "拉丝昆布汁", "cat": "stat", "orig_price": 50, "ppa_bucket": 4},
+    31220: {"name": "苦荞茶", "cat": "stat", "orig_price": 100, "ps_cap_delta": -10, "ppa_bucket": 4},
+    31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 2},
+    31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 3},
+    31224: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 4},
+    31226: {"name": "神秘补给箱(随机+40)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 4},
+    31227: {"name": "买5赠礼(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 2},
+    31228: {"name": "神秘补给箱(随机+45)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 3},
+    31229: {"name": "豪华补给箱(随机+60)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 4},
+    31231: {"name": "豪华补给箱(随机+60)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 4},
 }
 # 由内联回退表派生原价兜底（仅在 item["orig_price"] 为 None 且 catalog 未提供 orig_price 时查询）
 BLIZZARD_DEFAULT_ORIG_PRICES: dict[int, int] = {
@@ -362,6 +362,92 @@ def clean_store_item_display_name(name: str) -> str:
     if not s:
         return ""
     return re.sub(r"\((?:随机[+-]?\d+|\d+金)\)$", "", s).strip()
+
+
+_PPA_BUCKET_TO_RARITY: dict[int, str] = {
+    2: "blue",
+    3: "purple",
+    4: "gold",
+    5: "rainbow",
+}
+_VALID_STORE_RARITIES: frozenset[str] = frozenset(_PPA_BUCKET_TO_RARITY.values())
+
+
+def _build_unique_store_item_name_rarity() -> dict[str, str]:
+    """从已核验 `rarity` / `ppa_bucket` 的静态表派生唯一名称→品质映射（同名跨档如 `神秘补给箱` 自动剔除，零猜测）。"""
+    buckets_by_name: dict[str, set[str]] = {}
+    for meta in BLIZZARD_STORE_ITEM_FALLBACK.values():
+        rar = str(meta.get("rarity") or "").strip().lower()
+        if rar not in _VALID_STORE_RARITIES:
+            b = meta.get("ppa_bucket")
+            rar = _PPA_BUCKET_TO_RARITY.get(int(b), "") if b is not None else ""
+        if not rar:
+            continue
+        cn = clean_store_item_display_name(str(meta.get("name") or ""))
+        if cn:
+            buckets_by_name.setdefault(cn, set()).add(rar)
+    # 兼容游戏内「老板的馈赠」与目录名「老板的赠礼」双写法
+    buckets_by_name.setdefault("老板的馈赠", set()).add("purple")
+    buckets_by_name.setdefault("老板的馈赠+", set()).add("gold")
+    return {nm: next(iter(rset)) for nm, rset in buckets_by_name.items() if len(rset) == 1}
+
+
+_UNIQUE_STORE_ITEM_NAME_RARITY: dict[str, str] = _build_unique_store_item_name_rarity()
+
+
+def resolve_store_item_rarity(
+    iid: int = 0,
+    *,
+    name: str = "",
+    catalog: Optional[dict] = None,
+    state: Optional[dict] = None,
+    explicit_rarity: str = "",
+) -> str:
+    """
+    解析商店道具的游戏内品质色键（'blue' / 'purple' / 'gold' / 'rainbow'，未实锤返回 ''，严禁凭 '+' 后缀瞎猜）：
+    1. 显式传入的 `explicit_rarity`（若有效）优先；
+    2. 按 `iid` 查询合并目录（及雪原静态回退表）中的 `rarity` 或实锤 `ppa_bucket` (2=blue/3=purple/4=gold/5=rainbow)；
+    3. 老剧本 `10xx` 同名道具或无 `iid` 文本回退时，仅在展示名唯一对应单一已核验品质时复用（同名跨档不猜）。
+    """
+    exp = str(explicit_rarity or "").strip().lower()
+    if exp in _VALID_STORE_RARITIES:
+        return exp
+
+    try:
+        iid_i = int(iid or 0)
+    except (TypeError, ValueError):
+        iid_i = 0
+
+    meta: Optional[dict] = None
+    if iid_i > 0:
+        eff = _get_effective_store_catalog(catalog, state)
+        cand = eff.get(iid_i)
+        if isinstance(cand, dict):
+            meta = cand
+        elif iid_i in BLIZZARD_STORE_ITEM_FALLBACK:
+            meta = BLIZZARD_STORE_ITEM_FALLBACK[iid_i]
+
+    if isinstance(meta, dict):
+        m_rar = str(meta.get("rarity") or "").strip().lower()
+        if m_rar in _VALID_STORE_RARITIES:
+            return m_rar
+        b = meta.get("ppa_bucket")
+        if b is not None:
+            try:
+                rar = _PPA_BUCKET_TO_RARITY.get(int(b), "")
+                if rar:
+                    return rar
+            except (TypeError, ValueError):
+                pass
+        if not name:
+            name = str(meta.get("name") or "")
+
+    cn = clean_store_item_display_name(str(name or ""))
+    if cn:
+        cn_base = re.sub(r"[×xX]\d+$", "", cn).strip()
+        if cn_base in _UNIQUE_STORE_ITEM_NAME_RARITY:
+            return _UNIQUE_STORE_ITEM_NAME_RARITY[cn_base]
+    return ""
 
 
 _SHIRAKAMI_FREE_ITEM_IDS: frozenset[int] = frozenset(
@@ -861,6 +947,30 @@ ACCENT_PALETTES = {
         "#FFFFFF",
         HUD_TEXT_MUTED,
     ),
+}
+
+# 商店道具品质色板（方案 A · 轻量品阶锚点：右半边保持统一奶白底避免与左半边行动色撞色，仅以底部品阶细彩条 + 高对比度品阶商品名 + 统一中性价签区分蓝/紫/金）
+STORE_ITEM_RARITY_PALETTES: dict[str, dict] = {
+    "blue": {
+        "accent_rgb": (14 / 255.0, 165 / 255.0, 233 / 255.0),   # #0EA5E9 游戏蓝卡主色
+        "name_fg": "#0369A1",                                    # 清亮深海蓝商品名（奶白底高对比度）
+        "meta_fg": "#3B4D6B",                                    # 价格/后缀统一中性深灰蓝
+    },
+    "purple": {
+        "accent_rgb": (147 / 255.0, 51 / 255.0, 234 / 255.0),   # #9333EA 游戏紫卡主色
+        "name_fg": "#7E22CE",                                    # 鲜明紫罗兰商品名（奶白底高对比度）
+        "meta_fg": "#3B4D6B",                                    # 价格/后缀统一中性深灰蓝
+    },
+    "gold": {
+        "accent_rgb": (245 / 255.0, 158 / 255.0, 11 / 255.0),   # #F59E0B 亮暖琥珀金主色
+        "name_fg": "#B45309",                                    # 暖琥珀金商品名（奶白底高对比度）
+        "meta_fg": "#3B4D6B",                                    # 价格/后缀统一中性深灰蓝
+    },
+    "rainbow": {
+        "accent_rgb": (236 / 255.0, 72 / 255.0, 153 / 255.0),   # #EC4899 玫瑰炫彩主色（预留 5 桶）
+        "name_fg": "#BE185D",
+        "meta_fg": "#3B4D6B",
+    },
 }
 
 
@@ -1457,25 +1567,39 @@ def resolve_badge_markups(
     right_markup: str = "",
     markup: str = "",
     style_key: str = "best",
+    item_rarity: str = "",
 ) -> tuple[str, str]:
-    """统一将 spec 中的 left/right/markup 标准化为带默认前景色的 (lm, rm)。"""
+    """统一将 spec 中的 left/right/markup 标准化为带默认前景色的 (lm, rm)；命中商店道具品质时自动分色高亮商品名。"""
     pal = ACCENT_PALETTES.get(style_key, ACCENT_PALETTES["second"])
     l_fg, r_fg = pal[3], pal[4]
+    r_pal = STORE_ITEM_RARITY_PALETTES.get(str(item_rarity or "").strip().lower())
     if left_markup or right_markup:
         lm = (
             f"<span foreground='{l_fg}'>{left_markup}</span>"
             if "<span" in left_markup
             else f"<span foreground='{l_fg}'>{html.escape(left_markup)}</span>"
         )
-        rm = (
-            (
-                f"<span foreground='{r_fg}'>{right_markup}</span>"
-                if "<span" in right_markup
-                else f"<span foreground='{r_fg}'>{html.escape(right_markup)}</span>"
-            )
-            if right_markup
-            else ""
-        )
+        if not right_markup:
+            rm = ""
+        elif "<span" in right_markup:
+            rm = f"<span foreground='{r_fg}'>{right_markup}</span>"
+        elif r_pal is not None:
+            if " · " in right_markup:
+                nm_part, rest_part = right_markup.split(" · ", 1)
+                rm = (
+                    f"<span foreground='{r_pal['name_fg']}'>{html.escape(nm_part)}</span>"
+                    f"<span foreground='{r_pal['meta_fg']}'> · {html.escape(rest_part)}</span>"
+                )
+            elif "·" in right_markup:
+                nm_part, rest_part = right_markup.split("·", 1)
+                rm = (
+                    f"<span foreground='{r_pal['name_fg']}'>{html.escape(nm_part)}</span>"
+                    f"<span foreground='{r_pal['meta_fg']}'>·{html.escape(rest_part)}</span>"
+                )
+            else:
+                rm = f"<span foreground='{r_pal['name_fg']}'>{html.escape(right_markup)}</span>"
+        else:
+            rm = f"<span foreground='{r_fg}'>{html.escape(right_markup)}</span>"
         return lm, rm
     return split_legacy_markup(markup, style_key)
 
@@ -1722,6 +1846,19 @@ def _resolve_weekday_shop_items_for_hud(ctx: dict, state: dict, scored: list) ->
     return None
 
 
+def _get_blizzard_deferred_gift_right_text(state: Optional[dict], catalog: Optional[dict] = None) -> str:
+    """雪原剧本外层商店入口无即刻必买时，若货架有刻意延后的 0 金赠礼（如老板的赠礼/白神馈赠），返回明确延后短签替代「暂无必买」。"""
+    if not isinstance(state, dict) or not is_blizzard_chapter(state):
+        return ""
+    summary = build_blizzard_shop_status_summary(state, catalog=catalog)
+    if not summary.get("has_deferred_gift"):
+        return ""
+    badge = str(summary.get("deferred_gift_badge") or "").strip()
+    if "｜" in badge:
+        badge = badge.split("｜", 1)[1].strip()
+    return badge or "赠礼留刷店前领"
+
+
 def _build_stacked_shop_specs(
     shop_badge: str,
     *,
@@ -1731,6 +1868,7 @@ def _build_stacked_shop_specs(
     font_scale_muted: float = 0.90,
     step_ry: float = 0.044,
     shop_items: Optional[list] = None,
+    empty_right: str = "暂无必买",
 ) -> list[dict]:
     """
     将平日商店提示按语义分轨（买药 / 商店好货 / 0金）拆分为右上角独立纵向堆叠胶囊：
@@ -1752,11 +1890,12 @@ def _build_stacked_shop_specs(
     pot_has_gamble = False
     gold_complete = True
 
+    empty_label = str(empty_right or "").strip() or "暂无必买"
     if shop_items is not None:
         if not shop_items:
             return [{
                 "left": "商店",
-                "right": "暂无必买",
+                "right": empty_label,
                 "rx": rx,
                 "ry": ry,
                 "anchor": "right",
@@ -1827,7 +1966,7 @@ def _build_stacked_shop_specs(
         if not clean_sh:
             return [{
                 "left": "商店",
-                "right": "暂无必买",
+                "right": empty_label,
                 "rx": rx,
                 "ry": ry,
                 "anchor": "right",
@@ -2337,7 +2476,7 @@ def _build_weekend_stacked_side_specs(
             grouped.append(("0金·速领" if free_urgent else "0金", " / ".join(free_items), "shop"))
 
         if not (pot_items or shop_items or free_items):
-            defer_lbl = _detect_weekend_deferred_shop_label(wk)
+            defer_lbl = _detect_weekend_deferred_shop_label(wk) or _get_blizzard_deferred_gift_right_text(state, catalog=cat_map)
             grouped.append(("商店", defer_lbl or "暂无必买", "muted"))
 
     out_specs: list[dict] = []
@@ -2536,14 +2675,43 @@ def _is_weekday_shop_refresh_eve(state: Optional[dict]) -> bool:
     """
     判定当前平日是否为次日商店刷新的最后清仓窗口：
     - 第 2 周周二 (exp_round == 9)：W1 store_id=8 贯穿 R01~R09，R10 周三首刷；
+    - 第 5 周周二 (exp_round == 30)：龙宫寺 650 金心愿达标前夜，次日 R31 触发买单并刷新货架与岚山 6 槽；
     - 第 7 周周二 (exp_round == 44)：49R 剧本 (ch5/ch6) store_id=14 贯穿 R43~R44，R45 周三刷新终店。
+    （保持零向上依赖 ev.*，维持公开源码严格 DAG。）
     """
     if not isinstance(state, dict):
         return False
     if int(state.get("round_type", 1) or 1) != 1:
         return False
     exp_r = int(state.get("exp_round", 0) or 0)
-    return exp_r in (9, 44)
+    if exp_r in (9, 44):
+        return True
+    gt = state.get("active_gold_task")
+    if isinstance(gt, dict) and int(gt.get("status", 0) or 0) == 1:
+        tid = int(gt.get("id", 0) or 0)
+        target = int(gt.get("target", gt.get("target_gold", 0)) or 0)
+        deadline_r = int(gt.get("deadline_round", 31) or 31)
+        if (tid == 116 or target >= 650) and exp_r == (deadline_r - 1):
+            gold_now = max(0, int(state.get("gold", 0) or 0))
+            if gold_now >= target:
+                return True
+            _shira_gold_map = {30015: 60, 30016: 66, 30017: 72, 30018: 75, 30019: 78, 30020: 81, 30021: 84}
+            free_cash = 0
+            for it in (state.get("store_items") or []):
+                if not isinstance(it, dict) or int(it.get("num", 0) or 0) <= 0 or bool(it.get("frozen", False)):
+                    continue
+                if int(it.get("price", 0) or 0) != 0:
+                    continue
+                iid = int(it.get("id", 0) or 0)
+                qty = max(1, int(it.get("num", 1) or 1))
+                if iid in (1151, 31056):
+                    free_cash += 50 * qty
+                elif iid in (1152, 31057):
+                    free_cash += 100 * qty
+                elif iid in _shira_gold_map:
+                    free_cash += _shira_gold_map[iid] * qty
+            return (gold_now + free_cash) >= target
+    return False
 
 
 def _build_ycjm02_return_to_shop_spec(
@@ -2739,6 +2907,7 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
             font_scale_muted=0.90,
             step_ry=0.044,
             shop_items=wd_shop_items_01,
+            empty_right=_get_blizzard_deferred_gift_right_text(state) or "暂无必买",
         )
     has_actionable_shop_01 = _has_actionable_shop_spec(shop_specs_01)
     is_refresh_eve_01 = _is_weekday_shop_refresh_eve(state)
@@ -3164,6 +3333,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
             font_scale_muted=0.88,
             step_ry=0.042,
             shop_items=wd_shop_items_02,
+            empty_right=_get_blizzard_deferred_gift_right_text(state) or "暂无必买",
         )
     pot_rescue_02 = _extract_weekday_potion_rescue_info(shop_badge) if shop_badge else None
     shield_rescue_02 = (
@@ -5238,6 +5408,7 @@ def _order_store_checklist_items(
     has_engine_arashi_prio = can_restock_now and any(bool(it.get("arashiyama_restock_prio")) for it in items)
     has_inline_finish_prio = any(bool(it.get("inline_finish_prio")) for it in items)
 
+    potion_kinds = ("gamble_pot", "passive_pot", "backup_pot", "potion", "restock_pot")
     indexed = list(enumerate(items))
 
     def _sort_key(pair: tuple[int, dict]) -> tuple:
@@ -5251,18 +5422,30 @@ def _order_store_checklist_items(
         in_restock = iid_i in restockable_set
         price_i = max(0, int(it.get("price", 0) or 0))
         is_disc_zero = bool(price_i == 0 and (in_restock or it.get("is_discounted_zero")))
+        is_pot_k = k in potion_kinds
         if has_engine_arashi_prio:
             # 引擎已按岚山补货槽 + 预算可执行顺序精确排过：
-            # 真免费不占槽(0/1) → 引擎高优吃槽大件(2, 保原序) → 其余项(按常规层级保原序，其中0金折后偷槽小件压后)
+            # 真免费不占槽(0/1) → 引擎高优吃槽货(2, 保原序，含无付费大件时升格的折0金属性货) → 赌/保体药(3/4) →
+            # 付费可补货非药水(5) → 折0金可补货属性货(6, 排付费大件后但优先于普通药水) → 备药/普通药水(7/8, 折0金药水与付费药水同桶不反超) → 不可补货杂项(9)
             if k in ("free_urgent", "free") and not is_disc_zero:
                 return (0 if k == "free_urgent" else 1, 0, orig_idx)
             if k == "gold_arb":
                 return (1, 1, orig_idx)
             if bool(it.get("arashiyama_restock_prio")):
                 return (2, 0, orig_idx)
-            if is_disc_zero:
+            if k == "gamble_pot":
+                return (3, 0, orig_idx)
+            if k == "passive_pot":
+                return (4, 0, orig_idx)
+            if (not is_pot_k) and price_i > 0 and in_restock:
+                return (5, 0, orig_idx)
+            if is_disc_zero and (not is_pot_k):
+                return (6, 0, orig_idx)
+            if k == "backup_pot":
+                return (7, 0, orig_idx)
+            if k in ("potion", "restock_pot"):
                 return (8, 0, orig_idx)
-            return (kind_rank.get(k, 6) + 1, 0 if in_restock else 1, orig_idx)
+            return (9, 0 if in_restock else 1, orig_idx)
 
         if has_inline_finish_prio:
             # 6/6 补货槽刚满时的零损原地收尾：真免费/大乐透/赌体药之后，优先让手头刚补出的商品收尾，不被折0金小件或普通药水插队
@@ -5278,13 +5461,30 @@ def _order_store_checklist_items(
                 return (8, 0, orig_idx)
             return (kind_rank.get(k, 6) + 1, 0, orig_idx)
 
-        if can_restock_now and is_disc_zero:
+        if can_restock_now:
+            # 带岚山且仍有余槽（引擎未标 arashiyama_restock_prio 的兜底排序）：
+            # 真免费不占槽(0/1) → 赌/保体药(2/3) → 付费可补货非药水(4) → 折0金可补货属性货(5, 必在普通药水前吃余槽) →
+            # 备药/普通药水(6/7, 折0金精力药水不再被错误压到付费药水之后) → 不可补货杂项(8)
+            if k in ("free_urgent", "free") and not is_disc_zero:
+                return (0 if k == "free_urgent" else 1, 0, orig_idx)
+            if k == "gold_arb":
+                return (1, 1, orig_idx)
+            if k == "gamble_pot":
+                return (2, 0, orig_idx)
+            if k == "passive_pot":
+                return (3, 0, orig_idx)
+            if (not is_pot_k) and price_i > 0 and in_restock:
+                return (4, 0, orig_idx)
+            if is_disc_zero and (not is_pot_k):
+                return (5, 0, orig_idx)
+            if k == "backup_pot":
+                return (6, 0, orig_idx)
+            if k in ("potion", "restock_pot"):
+                return (7, 0, orig_idx)
             return (8, 0, orig_idx)
+
         tier = kind_rank.get(k, 6)
-        restock_prio = 0
-        if can_restock_now and tier == 6:
-            restock_prio = 0 if in_restock else 1
-        return (tier, restock_prio, orig_idx)
+        return (tier, 0, orig_idx)
 
     indexed.sort(key=_sort_key)
     return [it for _, it in indexed]
@@ -5297,6 +5497,8 @@ def _build_store_checklist_specs(
     ry: float = 0.918,
     max_slots: int = 4,
     blz_summary: Optional[dict] = None,
+    catalog: Optional[dict] = None,
+    state: Optional[dict] = None,
 ) -> list[dict]:
     """
     构建商店底部安全留白带（ry=0.918）的『按序逐件购买 · 买1消1/补后重算』居中清单贴纸。
@@ -5368,6 +5570,8 @@ def _build_store_checklist_specs(
                     right = f"{base_r}·中停/补续≤{max_gb}"
                 else:
                     right = f"{base_r}·中重/未中轻"
+            elif it.get("zf_fallback_name"):
+                right = f"{base_r}·未中补庇佑"
             else:
                 right = base_r
             style = "warn"
@@ -5407,7 +5611,14 @@ def _build_store_checklist_specs(
             right = f"{nm} · {price}金" if price > 0 else nm
             style = "best" if is_first else "shop"
 
-        specs.append({
+        item_rarity = resolve_store_item_rarity(
+            iid_i,
+            name=nm,
+            catalog=catalog,
+            state=state,
+            explicit_rarity=str(it.get("rarity") or ""),
+        )
+        sp_out = {
             "left": left,
             "right": right,
             "rx": rx,
@@ -5417,7 +5628,10 @@ def _build_store_checklist_specs(
             "tail": False,
             "font_scale": 0.94,
             "row_group": "store_checklist",
-        })
+        }
+        if item_rarity:
+            sp_out["item_rarity"] = item_rarity
+        specs.append(sp_out)
 
     if overflow_fold:
         specs.append({
@@ -5477,7 +5691,13 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             blz_summary=blz_summary,
         )
         checklist_specs = _build_store_checklist_specs(
-            ordered_items, rx=0.5, ry=checklist_ry, max_slots=4, blz_summary=blz_summary
+            ordered_items,
+            rx=0.5,
+            ry=checklist_ry,
+            max_slots=4,
+            blz_summary=blz_summary,
+            catalog=catalog,
+            state=state,
         )
         all_specs = list(blz_specs) + checklist_specs
         first_it = ordered_items[0] if ordered_items else None
@@ -5651,7 +5871,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                 or (
                     can_restock_wk
                     and any(
-                        int(it.get("price", 0) or 0) > 0 and int(it.get("id", 0) or 0) in restockable_set_w
+                        int(it.get("id", 0) or 0) in restockable_set_w
                         for it in seq_items_w
                     )
                 )
@@ -6471,6 +6691,10 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
     total = int(scan_state.get("total_cards") or (rainbow + red + gold))
     broken = bool(scan_state.get("continuity_broken"))
     mixed = bool(scan_state.get("mixed_order_detected"))
+    gap_short = str(scan_state.get("continuity_gap_short") or "").strip()
+    speed_warn = bool(scan_state.get("scroll_speed_warn"))
+    draining = bool(scan_state.get("draining_queue"))
+    pending_frames = int(scan_state.get("pending_frames") or 0)
     active_view = str(scan_state.get("active_view") or "")
     three_lights = scan_state.get("three_lights") or {}
 
@@ -6497,6 +6721,13 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
             f"<span foreground='#0f766e' weight='bold'>✓ 已自动保存</span>  "
             f"{tier_mk}{lights_mk}"
         )
+    elif phase == "committing":
+        style = "shop"
+        left = "整理入库"
+        right = (
+            f"<span foreground='#0f766e' weight='bold'>正在整理最后几张并保存…</span>  "
+            f"{tier_mk}{lights_mk}"
+        )
     elif mixed:
         style = "warn"
         left = "切品质序!"
@@ -6507,8 +6738,19 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
     elif broken:
         style = "warn"
         left = "滑太快!"
+        if gap_short:
+            back_tip = f"回滚到 {html.escape(gap_short)} 接上"
+        else:
+            back_tip = "往回微滚半行接上"
         right = (
-            f"<span foreground='#be123c' weight='bold'>往回微滚半行接上</span>  "
+            f"<span foreground='#be123c' weight='bold'>{back_tip}</span>  "
+            f"{tier_mk}{lights_mk}"
+        )
+    elif speed_warn and total > 0:
+        style = "second"
+        left = "略快微缓"
+        right = (
+            f"<span foreground='#b45309' weight='bold'>滑得略快，稍放缓一点～</span>  "
             f"{tier_mk}{lights_mk}"
         )
     elif total == 0:
@@ -6516,12 +6758,15 @@ def build_live_scan_badge_specs(scan_state: Optional[dict]) -> list[dict]:
         left = mode_left
         right = (
             "<span foreground='#1e3a5f' weight='bold'>先点【品质降序】</span>  "
-            f"<span foreground='#435370'>往下滑到露出{cutoff_name}即自动停</span>"
+            f"<span foreground='#435370'>顺滑往下滚，露{cutoff_name}自动停</span>"
         )
     else:
         style = "second"
         left = mode_left
-        ok_tag = "<span foreground='#0f766e' weight='bold'>✓衔接正常</span>"
+        if draining and pending_frames >= 2:
+            ok_tag = f"<span foreground='#0f766e' weight='bold'>✓跟拍中(排队{pending_frames})</span>"
+        else:
+            ok_tag = "<span foreground='#0f766e' weight='bold'>✓衔接正常</span>"
         tip = f"切下栏或露{cutoff_name}停" if active_view == "formation_train_note_select_view" else f"露{cutoff_name}自动停"
         right = f"{tier_mk}  {ok_tag}{lights_mk}  <span foreground='#6c7d9c'>{tip}</span>"
 

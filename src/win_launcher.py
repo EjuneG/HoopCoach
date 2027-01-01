@@ -6907,7 +6907,8 @@ class LQSNCoachDesktopApp:
                         elif ek == "view_close" and en in NOTE_VISUAL_VIEWS:
                             self._on_note_visual_view_close(str(en))
                         elif ek == "view_open" and en == "formation_support_select_view_v2":
-                            self._start_support_select_follow()
+                            # 停用未校准的 P1-C 好友助战页后台静默截屏（避免误识别污染 borrowed_cards；改由日志实借记录 + 诚实借卡分层）
+                            pass
                         elif ek == "view_close" and en == "formation_support_select_view_v2":
                             self._stop_support_select_follow()
                         elif ek == "rpc" and en == "education.cs_start_education":
@@ -6933,6 +6934,13 @@ class LQSNCoachDesktopApp:
                     self._handle_rainbow_auto_capture_events(evs)
                     self._handle_roster_detail_auto_capture_events(evs)
                     self._render_current_state(force=False)
+                elif (
+                    float(self.mirror.state.get("_store_keep_open_sync_ts", 0.0) or 0.0) > 0.0
+                    or float(self.mirror.state.get("_store_reopen_pending_ts", 0.0) or 0.0) > 0.0
+                ):
+                    # 极端情况兜底超时过期后，即使无后续新日志行也能及时切回可见视图不卡死
+                    if lc.compute_active_hud_view_mode(self.mirror.state) != getattr(self, "_last_rendered_mode", ""):
+                        self._render_current_state(force=False)
         except Exception as e:
             self._record_runtime_error("日志轮询", e)
         next_ms = 16 if (self.mirror is not None and self.mirror.fp is not None) else 150
@@ -7028,7 +7036,14 @@ class LQSNCoachDesktopApp:
             for x in skill_choices_raw
         )
         store_sig = tuple(
-            (int(it.get("id") or 0), int(it.get("num") or 0), int(it.get("price") or 0))
+            (
+                int(it.get("id") or 0),
+                int(it.get("num") or 0),
+                int(it.get("price") or 0),
+                it.get("orig_price"),
+                bool(it.get("frozen", False)),
+                int(it.get("restock_effect_pct") or 0),
+            )
             for it in (state.get("store_items") or ())
             if isinstance(it, dict)
         )
@@ -7098,6 +7113,10 @@ class LQSNCoachDesktopApp:
             bool(state.get("store_open", False)),
             bool(state.get("store_feature_open", False)),
             store_sig,
+            tuple(sorted((state.get("item_restock_tbl") or {}).items())),
+            int(state.get("store_cur_buy_cnt") or 0),
+            int(state.get("last_store_buy_item_id") or 0),
+            int(state.get("normal_store_buy_cnt") or 0),
             state.get("cur_story"),
             bool(state.get("in_story_choice", False)),
             int(state.get("story_choice_seq", 0) or 0),
@@ -7644,12 +7663,12 @@ class LQSNCoachDesktopApp:
                 res = eng.start_note_live_scan(
                     view_type="auto",
                     cur_main_actor_id=cur_aid,
-                    interval_sec=0.15,
+                    interval_sec=0.045,
                 )
                 if not res.get("ok"):
                     messagebox.showerror("启动笔记跟拍失败", str(res.get("error") or "未知错误"), parent=self.root)
                     return
-                self.var_scan_status.set("◆ 彩+红跟拍中：切回游戏点【品质降序】滑至露金卡自动停")
+                self.var_scan_status.set("◆ 彩+红高速跟拍中：切回游戏点【品质降序】顺滑往下滚至露金卡自动停")
             self._sync_live_scan_buttons()
             self._schedule_live_scan_poll()
         except Exception as e:

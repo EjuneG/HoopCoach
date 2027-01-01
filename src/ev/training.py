@@ -1341,9 +1341,16 @@ def annotate_focus_dual_track(
     cmds: list,
     strategy: dict,
     focus_st: Optional[int],
+    *,
+    allow_dual_track: Optional[bool] = None,
 ) -> list:
     """子评分器 3：专项特化双轨对照，透明标注总评 EV 让利与原总评 #1。"""
-    if focus_st and not (isinstance(strategy, dict) and "_focus_override" in strategy):
+    should_run = (
+        allow_dual_track
+        if allow_dual_track is not None
+        else not (isinstance(strategy, dict) and "_focus_override" in strategy)
+    )
+    if focus_st and should_run:
         base_strat = dict(strategy)
         base_strat["_focus_override"] = (None, 1.0)
         base_scored = score_training_turn(state, cmds, base_strat)
@@ -1379,6 +1386,11 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
     - 器材彩圈期权去重 + 队友合训实收倍率 + 经理能量与 3/6/9 爆里程碑复利 + 体力线挽救
     """
     strategy = resolve_turn_strategy(strategy, state)
+    had_focus_override = isinstance(strategy, dict) and "_focus_override" in strategy
+    focus_st, focus_bonus = get_active_focus(strategy)
+    if isinstance(strategy, dict) and not had_focus_override:
+        strategy = dict(strategy)
+        strategy["_focus_override"] = (focus_st, focus_bonus)
     w = strategy.get("weights") or {}
     rc = strategy.get("risk_control") or {}
     props = state.get("props", {})
@@ -1405,7 +1417,6 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
     stamina_104_decay_ratio = float(w.get("stamina_104_early_decay_ratio", w.get("cap_proximity_decay_start_ratio", 0.92)))
     iso_106_mult = float(w.get("isolated_106_catchup_extra_mult", 1.0))
     growth_scale = float(w.get("growth_rate_synergy_scale", 0.0))
-    focus_st, focus_bonus = get_active_focus(strategy)
     focus_cur_ratio = (
         props.get(focus_st, 200) / max(1, prop_max.get(focus_st, 1600))
         if focus_st
@@ -1476,7 +1487,14 @@ def score_training_turn(state: dict, cmds: list, strategy: dict):
         scored.append(score_weekday_rest_candidate(state, cmds, scored, strategy, turn_ctx))
 
     scored.sort(key=lambda x: x["score"], reverse=True)
-    return annotate_focus_dual_track(scored, state, cmds, strategy, focus_st)
+    return annotate_focus_dual_track(
+        scored,
+        state,
+        cmds,
+        strategy,
+        focus_st,
+        allow_dual_track=not had_focus_override,
+    )
 
 
 def estimate_sunday_blind_train_dist(

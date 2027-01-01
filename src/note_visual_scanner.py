@@ -109,6 +109,7 @@ from note_card_parser import (
 )
 from note_scan_session import (
     BucketState,
+    HighSpeedNoteScanPipeline,
     NoteVisualScanSession as _BaseNoteVisualScanSession,
     RainbowNoteAutoCaptureController,
     card_session_key,
@@ -118,7 +119,7 @@ from note_scan_session import (
     format_rainbow_capture_toast,
     scan_single_note_image_and_commit as _base_scan_single_note_image_and_commit,
 )
-from screen_capture import capture_game_frame, normalize_game_frame
+from screen_capture import WindowCaptureSession, capture_game_frame, normalize_game_frame
 
 _REPO_ROOT_DEFAULT_NOTE_POOL = os.path.normcase(
     os.path.abspath(os.path.join(os.path.dirname(SCRIPT_DIR), "data", "note_pool.json"))
@@ -244,9 +245,11 @@ def _build_cli_hud_payload(
     active: bool,
     phase_state: str,
     phase_hint: str,
+    pipeline_metrics: Optional[dict] = None,
 ) -> dict:
     snap = sess.status_snapshot()
     tc = snap.get("tier_counts") or {}
+    pm = pipeline_metrics or {}
     return {
         "kind": "note",
         "active": bool(active),
@@ -259,7 +262,11 @@ def _build_cli_hud_payload(
         "red_count": int(tc.get("red") or 0),
         "gold_count": int(tc.get("gold") or 0),
         "continuity_broken": bool(snap.get("continuity_broken")),
+        "continuity_gap_short": str(snap.get("continuity_gap_short") or ""),
         "mixed_order_detected": bool(snap.get("mixed_order_detected")),
+        "scroll_speed_warn": bool(pm.get("scroll_speed_warn")),
+        "draining_queue": bool(pm.get("draining_queue")),
+        "pending_frames": int(pm.get("pending_frames") or 0),
         "three_lights": snap.get("three_lights") or {},
     }
 
@@ -267,7 +274,7 @@ def _build_cli_hud_payload(
 def run_live_note_scan_cli(
     *,
     view_type: str = "auto",
-    interval_sec: float = 0.15,
+    interval_sec: float = 0.045,
     max_duration_sec: float = 150.0,
     commit: bool = True,
     use_overlay: bool = True,
@@ -275,7 +282,7 @@ def run_live_note_scan_cli(
     cur_main_actor_id: Optional[int] = None,
 ) -> dict:
     """
-    Linux/跨平台 CLI 高频连续跟拍入口（默认只录 7阶彩 + 6阶红，露金卡自动完工；新手首屏顺手收金卡）：
+    Linux/跨平台 CLI 高频连续跟拍入口（20+ FPS 异步关键帧采集 + 光流接力，默认只录 7阶彩 + 6阶红，露金卡自动完工）：
     - 实时发布状态至 hud_badges，常驻 HUD 在跑时自动于游戏顶部浮出穿透进度条；
     - Linux 未开常驻 HUD 且有 GTK3 桌面环境时，自动拉起 1 枚轻量独立穿透胶囊跟窗提示，完工 2.4 秒后零残影退出。
     """
@@ -305,24 +312,23 @@ def run_live_note_scan_cli(
         debounce_ghost_cards=True,
         async_ocr=True,
     )
-    poll = max(0.10, min(2.0, float(interval_sec or 0.15)))
-    deadline = time.time() + max(15.0, float(max_duration_sec or 150.0))
+    cap_interval = max(0.025, min(0.50, float(interval_sec or 0.045)))
     stop_evt = threading.Event()
     result_box: dict = {"ok": False, "auto_stopped": False, "merge": None}
 
-    print("📷 已开启笔记高频跟拍（只录彩+红，新手首屏顺手收金卡）")
-    print("👉 请切回游戏打开「笔记背包」或「选笔记三栏」，先点【品质排序(降序)】，往下滑到露出 5 阶金卡即自动完工（随时 Ctrl+C 停止并保存）")
+    print("📷 已开启笔记高速跟拍（20+ FPS 异步关键帧，只录彩+红，新手首屏顺手收金卡）")
+    print("👉 请切回游戏打开「笔记背包」或「选笔记三栏」，先点【品质排序(降序)】，顺滑往下滚到露出 5 阶金卡即自动完工（随时 Ctrl+C 停止并保存）")
 
     hud_badges.publish_live_scan_hud_state(
         _build_cli_hud_payload(
             sess,
             active=True,
             phase_state="scanning",
-            phase_hint="请切回游戏点【品质排序(降序)】下滑至露金卡自动停",
+            phase_hint="请切回游戏点【品质排序(降序)】顺滑下滑至露金卡自动停",
         )
     )
 
-    def _format_cli_line() -> str:
+    def _format_cli_line(pm: Optional[dict] = None) -> str:
         snap = sess.status_snapshot()
         tc = snap.get("tier_counts") or {}
         rb, rd, gd = int(tc.get("rainbow") or 0), int(tc.get("red") or 0), int(tc.get("gold") or 0)
@@ -333,67 +339,98 @@ def run_live_note_scan_cli(
             info = lights.get(bk) or {}
             dot = "🟢" if info.get("light") == "green" else ("🟡" if info.get("light") == "yellow" else "⚪")
             lparts.append(f"{lb}{dot}{int(info.get('count') or 0)}")
+        pm = pm or {}
         if snap.get("mixed_order_detected"):
             st_txt = "⚠️ 请先点【品质排序(降序)】再滑"
         elif snap.get("continuity_broken"):
-            st_txt = "⚠️ 滑太快漏行！请往回微滚半行接上"
+            gs = str(snap.get("continuity_gap_short") or "")
+            st_txt = f"⚠️ 滑太快！回滚到 {gs} 接上" if gs else "⚠️ 滑太快漏行！请往回微滚半行接上"
+        elif pm.get("scroll_speed_warn"):
+            st_txt = "⚡ 滑得略快，稍放缓一点～"
         elif rb + rd + gd == 0:
             st_txt = "等待切回游戏笔记页…"
         else:
             st_txt = "✓衔接正常（露金卡自动停）"
-        return f"\r[跟拍] {tier_s} | {' '.join(lparts)} | 帧:{snap['frames_processed']} | {st_txt}   "
+        fps_s = f" {pm.get('capture_fps', 0):.0f}fps" if pm.get("capture_fps") else ""
+        return f"\r[跟拍] {tier_s} | {' '.join(lparts)} | 帧:{snap['frames_processed']}{fps_s} | {st_txt}   "
+
+    def _should_auto_stop(s: NoteVisualScanSession) -> tuple[bool, str]:
+        if (
+            s.active_view == "train_note_main_view_v2"
+            and s.is_bucket_authoritative("own")
+            and len(s.buckets["own"].cards) >= 1
+        ):
+            own_bs = s.buckets["own"]
+            return True, ("cutoff" if getattr(own_bs, "gold_boundary_seen", False) else "bottom")
+        if (
+            s.active_view == "formation_train_note_select_view"
+            and all(s.is_bucket_authoritative(b) for b in ("own", "friend", "guild"))
+        ):
+            all_cut = all(getattr(s.buckets[b], "gold_boundary_seen", False) for b in ("own", "friend", "guild"))
+            return True, ("cutoff" if all_cut else "bottom")
+        return False, ""
 
     def _scan_loop() -> None:
         last_pub = time.monotonic()
         last_line = ""
-        auto_stopped = False
-        while not stop_evt.is_set():
-            t_loop = time.monotonic()
-            if time.time() >= deadline:
-                auto_stopped = True
-                break
-            try:
-                img = capture_game_frame()
-                need_pub = (time.monotonic() - last_pub) >= 1.2
-                if img is not None:
-                    feed = sess.feed_image(img, view_type=view_type)
-                    if feed.get("changed") or feed.get("continuity_broken") or feed.get("mixed_order_detected") or need_pub:
-                        ph = "warn" if (sess.continuity_broken or sess.mixed_order_detected) else "scanning"
-                        hud_badges.publish_live_scan_hud_state(
-                            _build_cli_hud_payload(sess, active=True, phase_state=ph, phase_hint="")
-                        )
-                        last_pub = time.monotonic()
-                    if (
-                        sess.active_view == "train_note_main_view_v2"
-                        and sess.is_bucket_authoritative("own")
-                        and len(sess.buckets["own"].cards) >= 1
-                    ):
-                        auto_stopped = True
-                        break
-                    if (
-                        sess.active_view == "formation_train_note_select_view"
-                        and all(sess.is_bucket_authoritative(b) for b in ("own", "friend", "guild"))
-                    ):
-                        auto_stopped = True
-                        break
-                elif need_pub:
+
+        with WindowCaptureSession() as cap_sess:
+            def _capture_one():
+                return cap_sess.capture()
+
+            pipeline = HighSpeedNoteScanPipeline(
+                sess,
+                _capture_one,
+                view_type=view_type,
+                capture_interval_sec=cap_interval,
+                max_duration_sec=max_duration_sec,
+                should_auto_stop=_should_auto_stop,
+            )
+
+            def _on_frame(feed: dict) -> None:
+                nonlocal last_pub
+                now_t = time.monotonic()
+                pm = pipeline.get_metrics()
+                now_warn = bool(sess.continuity_broken or sess.mixed_order_detected)
+                need_pub = (now_t - last_pub) >= 0.8 or bool(pm.get("scroll_speed_warn"))
+                if feed.get("changed") or now_warn or need_pub:
+                    ph = "warn" if now_warn else "scanning"
                     hud_badges.publish_live_scan_hud_state(
-                        _build_cli_hud_payload(sess, active=True, phase_state="waiting", phase_hint="未检测到游戏窗口")
+                        _build_cli_hud_payload(sess, active=True, phase_state=ph, phase_hint="", pipeline_metrics=pm)
                     )
-                    last_pub = time.monotonic()
-            except Exception:
-                pass
-            ln = _format_cli_line()
-            if ln != last_line:
-                sys.stdout.write(ln)
-                sys.stdout.flush()
-                last_line = ln
-            sleep_left = max(0.03, poll - (time.monotonic() - t_loop))
-            stop_evt.wait(sleep_left)
+                    last_pub = now_t
+
+            def _on_err(msg: str) -> None:
+                nonlocal last_pub
+                now_t = time.monotonic()
+                if (now_t - last_pub) >= 1.2:
+                    hud_badges.publish_live_scan_hud_state(
+                        _build_cli_hud_payload(sess, active=True, phase_state="waiting", phase_hint=msg)
+                    )
+                    last_pub = now_t
+
+            pipeline.on_frame_result = _on_frame
+            pipeline.on_capture_error = _on_err
+            pipeline.start()
+
+            while not stop_evt.is_set() and not pipeline._done_evt.is_set():
+                pm = pipeline.get_metrics()
+                ln = _format_cli_line(pm)
+                if ln != last_line:
+                    sys.stdout.write(ln)
+                    sys.stdout.flush()
+                    last_line = ln
+                stop_evt.wait(0.12)
+
+            auto_stopped, _stop_reason = pipeline.stop_and_drain(drain=True, timeout=3.0)
 
         sys.stdout.write("\n")
         sys.stdout.flush()
         has_data = any(len(b.cards) > 0 for b in sess.buckets.values()) or bool(sess.detail_updates)
+        if has_data:
+            hud_badges.publish_live_scan_hud_state(
+                _build_cli_hud_payload(sess, active=True, phase_state="committing", phase_hint="正在整理并保存入库…")
+            )
         merge_res = None
         if commit and has_data:
             merge_res = sess.commit_to_pool(pool_file=pool_file)

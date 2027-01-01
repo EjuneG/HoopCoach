@@ -933,6 +933,52 @@ class TestNoteFrontStickersAndBorders(unittest.TestCase):
         self.assertEqual(m_ncc["actor_id"], 1007)
         self.assertGreater(m_ncc["gap"], 0.10)
 
+    def test_issue73_hinata_1047_released_and_matched(self) -> None:
+        """Issue #73-A 回归：1047 日向 巡已实装(released=True)，不得落入未实装角色隔离门控被压成毒岛。"""
+        self.matcher.ensure_loaded()
+        self.assertNotIn(1047, self.matcher.unreleased_actor_ids)
+        head_path = os.path.join(nvs.HEADS_DIR, "portrait_head_1047_日向.png")
+        self.assertTrue(os.path.isfile(head_path))
+        head = Image.open(head_path).convert("RGBA")
+        for bg in ((245, 245, 245), (210, 80, 80), (235, 215, 245)):
+            canvas = Image.new("RGB", head.size, bg)
+            canvas.paste(head, (0, 0), head)
+            shifted = canvas.crop((10, 0, 240, 230))
+            m = self.matcher.match(shifted)
+            self.assertIsNotNone(m)
+            self.assertEqual(m["actor_id"], 1047)
+            self.assertGreater(m["gap"], 0.08)
+
+    def test_released_characters_portrait_head_not_q_placeholder(self) -> None:
+        """L1 防呆门禁：所有 released=True 的已实装球员，其 portrait_head 严禁拿 Q 版 q_head_s 占位充数（相关系数须 < 0.75）。"""
+        import glob
+        import json
+
+        with open(nvs.CHAR_DB_FILE, encoding="utf-8") as f:
+            chars = json.load(f)
+        bad_heads: list[str] = []
+        for c in chars:
+            if c.get("kind") != "player" or c.get("released") is not True:
+                continue
+            cid = int(c["id"])
+            matches = sorted(glob.glob(os.path.join(nvs.HEADS_DIR, f"portrait_head_{cid}_*.png")))
+            self.assertTrue(matches, f"released 球员 {cid} 缺少 portrait_head 文件")
+            hp = matches[0]
+            qh = hp.replace("portrait_head_", "q_head_s_")
+            if not os.path.isfile(qh):
+                continue
+            im1 = Image.open(hp).convert("RGB").resize((32, 32))
+            im2 = Image.open(qh).convert("RGB").resize((32, 32))
+            p1 = [v for px in ncp.img_pixels(im1) for v in px]
+            p2 = [v for px in ncp.img_pixels(im2) for v in px]
+            m1, m2 = sum(p1) / len(p1), sum(p2) / len(p2)
+            num = sum((a - m1) * (b - m2) for a, b in zip(p1, p2))
+            den = ((sum((a - m1) ** 2 for a in p1) ** 0.5) * (sum((b - m2) ** 2 for b in p2) ** 0.5)) + 1e-9
+            corr = num / den
+            if corr >= 0.75:
+                bad_heads.append(f"{os.path.basename(hp)}(corr={corr:.3f})")
+        self.assertEqual(bad_heads, [], f"检测到已实装角色仍在使用 Q 版假占位图: {bad_heads}")
+
 
 if __name__ == "__main__":
     unittest.main()

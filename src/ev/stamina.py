@@ -5,6 +5,7 @@ ev/stamina.py — 日程与雪原雪灯可达性上下文、精力势能曲线�
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Optional
 
 from coach_catalogs import BLIZZARD_MODES, BLIZZARD_ROUNDS, get_blizzard_mode
@@ -24,6 +25,7 @@ from .primitives import (
     blizzard_camp_lv3_fri_heal,
     blizzard_is_final_train,
     blizzard_next_building_cost,
+    blizzard_upgrade_heat_deg,
     estimate_shop_window_stamina_room,
     get_active_nightly_ps_regen,
     get_blizzard_enhance_mat_bonus,
@@ -36,6 +38,7 @@ from .primitives import (
     has_doumeki_in_lineup,
     has_nogami_in_lineup,
     is_blizzard_wish_gated,
+    is_ryuguji_650_pre_refresh_eve,
     is_store_item_buyable,
 )
 from .strategy import (
@@ -44,6 +47,67 @@ from .strategy import (
     fast_strategy_archetype,
     get_lineup_ps_bonus_thresholds,
 )
+
+
+def _eval_heat_steps(th: tuple[tuple[int, int], ...], mat_2x: int) -> int:
+    deg = 0
+    for need_2x, cum_deg in th:
+        if mat_2x >= need_2x:
+            deg = cum_deg
+        else:
+            break
+    return deg
+
+
+_HEAT_DP_CACHE: dict[tuple, int] = {}
+_HEAT_DP_CACHE_MAX = 4096
+
+
+def _solve_3bldg_heat_dp(
+    th21: tuple[tuple[int, int], ...],
+    th22: tuple[tuple[int, int], ...],
+    th23: tuple[tuple[int, int], ...],
+    groups_tuple: tuple[tuple[int, int], ...],
+    total_2x: int,
+) -> int:
+    """2× 整数化分组无损 3 建筑精确升温 DP：
+    状态仅记录 (m1, m2)（m3 = total_2x - m1 - m2 隐式唯一，严禁中途截断），
+    保证对任意初始建材余料与未来产材严格单调无损。
+    """
+    if not (th21 or th22 or th23):
+        return 0
+    cache_key = (th21, th22, th23, groups_tuple, total_2x)
+    cached = _HEAT_DP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    reachable: set[tuple[int, int]] = {(0, 0)}
+    for w, cnt in groups_tuple:
+        if w <= 0 or cnt <= 0:
+            continue
+        deltas = [
+            (a * w, b * w)
+            for a in range(cnt + 1)
+            for b in range(cnt - a + 1)
+        ]
+        nxt: set[tuple[int, int]] = set()
+        for m1, m2 in reachable:
+            for da, db in deltas:
+                nxt.add((m1 + da, m2 + db))
+        reachable = nxt
+    best = 0
+    for m1, m2 in reachable:
+        m3 = total_2x - m1 - m2
+        h = (
+            _eval_heat_steps(th21, m1)
+            + _eval_heat_steps(th22, m2)
+            + _eval_heat_steps(th23, m3)
+        )
+        if h > best:
+            best = h
+    if len(_HEAT_DP_CACHE) >= _HEAT_DP_CACHE_MAX:
+        _HEAT_DP_CACHE.clear()
+    _HEAT_DP_CACHE[cache_key] = best
+    return best
 
 
 def estimate_blizzard_max_future_heat(
@@ -56,8 +120,8 @@ def estimate_blizzard_max_future_heat(
     override_mats: Optional[dict[int, int]] = None,
 ) -> float:
     """
-    基于三栋功能建筑（21 营舍 / 22 餐车 / 23 球场）当前等级与余料，按真实升级消耗表
-    贪心模拟剩余 future_wd_rounds 个平日可升温回合的真实升温上限（°C）。
+    基于三栋功能建筑（21 营舍 / 22 餐车 / 23 球场）当前等级与余料，按真实升级消耗表与逐级升温真源
+    （blizzard_upgrade_heat_deg）精确求解剩余 future_wd_rounds 个平日可升温回合的真实升温上限（°C）。
     - 默认 optimistic_for_great=False（用于 `-20°C` 保底线严守不误判）：
       常规平日 14.5 / 温泉周 19.5 / 野上平日出行 20.0（仅在显式观测到强化树 >=60 级时叠加 +1/+3/+5/+6 实锤建材加成）；
     - optimistic_for_great=True（专用于评估 R8/R21/R36 大成功线是否可通过全力追小灯+灯同框摸到）：
@@ -90,7 +154,8 @@ def estimate_blizzard_max_future_heat(
         has_nogami_s2 = has_nogami and _has_hk_h(1037, 2)
     except Exception:
         has_nogami = has_nogami_in_lineup(state)
-    ups = 0
+
+    turn_mats_raw: list[float] = []
     for r_no in future_wd_rounds:
         r_i = int(r_no)
         is_nogami_mat_day = has_nogami and (
@@ -105,30 +170,77 @@ def estimate_blizzard_max_future_heat(
             else:
                 turn_mat = (21.5 if (22 <= r_i <= 25) else 16.0) + enh_mat_bonus
         else:
-            # 实机日志均值：野上平日出行稳定自选 +20、温泉周常规格 16~20 材、普通平日 12~15 材（贪心集中单建筑已是乐观上界，故取真实均值防高估）
+            # 实机日志均值：野上平日出行稳定自选 +20、温泉周常规格 16~20 材、普通平日 12~15 材
             turn_mat = (20.0 if is_nogami_mat_day else (19.5 if (22 <= r_i <= 25) else 14.5)) + enh_mat_bonus
-        best_k = None
-        best_need = None
-        for k in (21, 22, 23):
-            c_need = blizzard_next_building_cost(cid, sim_lvs[k], mat_key=k, state=state)
-            if c_need is None or c_need <= 0:
-                continue
-            rem_need = max(0.0, float(c_need) - sim_mats[k])
-            if best_need is None or rem_need < best_need:
-                best_need = rem_need
-                best_k = k
-        if best_k is None:
-            break
-        sim_mats[best_k] += turn_mat
-        while True:
-            c_cur = blizzard_next_building_cost(cid, sim_lvs[best_k], mat_key=best_k, state=state)
-            if c_cur is None or c_cur <= 0 or sim_mats[best_k] < float(c_cur):
+        turn_mats_raw.append(max(0.0, turn_mat))
+
+    # 正常雪原暴风雪窗口 T <= 9，超出 12 训的极端调用保留防御回退（按逐级升温真源累加）
+    if len(turn_mats_raw) > 12:
+        deg_sum = 0
+        for turn_mat in turn_mats_raw:
+            best_k = None
+            best_need = None
+            for k in (21, 22, 23):
+                c_need = blizzard_next_building_cost(cid, sim_lvs[k], mat_key=k, state=state)
+                if c_need is None or c_need <= 0:
+                    continue
+                rem_need = max(0.0, float(c_need) - sim_mats[k])
+                if best_need is None or rem_need < best_need:
+                    best_need = rem_need
+                    best_k = k
+            if best_k is None:
                 break
-            sim_mats[best_k] -= float(c_cur)
-            sim_lvs[best_k] += 1
-            ups += 1
-    deg_per_up = 4.3 if (optimistic_for_great and cid == 6) else 4.2
-    return round(ups * deg_per_up, 1)
+            sim_mats[best_k] += turn_mat
+            while True:
+                c_cur = blizzard_next_building_cost(cid, sim_lvs[best_k], mat_key=best_k, state=state)
+                if c_cur is None or c_cur <= 0 or sim_mats[best_k] < float(c_cur):
+                    break
+                sim_mats[best_k] -= float(c_cur)
+                sim_lvs[best_k] += 1
+                deg_sum += blizzard_upgrade_heat_deg(sim_lvs[best_k])
+        return round(float(deg_sum), 1)
+
+    turn_mats_2x = [int(round(tm * 2.0)) for tm in turn_mats_raw]
+    total_2x = sum(turn_mats_2x)
+    groups_tuple = tuple(sorted(Counter(turn_mats_2x).items()))
+
+    base_deg_sum = 0
+    thresholds: dict[int, tuple[tuple[int, int], ...]] = {}
+    for k in (21, 22, 23):
+        lv_i = sim_lvs[k]
+        stock_2x = int(round(sim_mats[k] * 2.0))
+        while True:
+            c_need = blizzard_next_building_cost(cid, lv_i, mat_key=k, state=state)
+            if c_need is None or c_need <= 0:
+                break
+            c_2x = int(c_need) * 2
+            if stock_2x < c_2x:
+                break
+            stock_2x -= c_2x
+            lv_i += 1
+            base_deg_sum += blizzard_upgrade_heat_deg(lv_i)
+        th_list: list[tuple[int, int]] = []
+        cum_need_2x = 0
+        cum_deg = 0
+        while True:
+            c_need = blizzard_next_building_cost(cid, lv_i, mat_key=k, state=state)
+            if c_need is None or c_need <= 0:
+                break
+            c_2x = int(c_need) * 2
+            need_2x = c_2x - stock_2x
+            stock_2x = 0
+            cum_need_2x += need_2x
+            if cum_need_2x > total_2x:
+                break
+            lv_i += 1
+            cum_deg += blizzard_upgrade_heat_deg(lv_i)
+            th_list.append((cum_need_2x, cum_deg))
+        thresholds[k] = tuple(th_list)
+
+    best_deg = _solve_3bldg_heat_dp(
+        thresholds[21], thresholds[22], thresholds[23], groups_tuple, total_2x
+    )
+    return round(float(base_deg_sum + best_deg), 1)
 
 
 def is_ch6_snow_lantern_reachable(state: dict, exp_r_now: int) -> bool:
@@ -1250,6 +1362,9 @@ def calc_weekday_shop_potion_reserve(
     if not store_items:
         return 0, ""
     exp_r = infer_exp_round(state)
+    # 龙宫寺 650 档达标 R30（W5·周二）：次日 R31 起连续 4 天商店/药全 0 金免费，无需替周三~周五预留稳药费
+    if is_ryuguji_650_pre_refresh_eve(state, exp_r):
+        return 0, ""
     is_bliz_pr = is_blizzard_chapter(state)
     if is_bliz_pr:
         if int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 40:
