@@ -72,7 +72,9 @@ def format_weekend_summary_and_badges(
     best_act = dp_res["best_act"]
     best_ev = dp_res["best_ev"]
     base_keep_gold_ev = round(float(dp_res.get("base_keep_gold_ev", 0.0) or 0.0), 1)
-    net_best_ev = round(float(dp_res.get("net_best_ev", best_ev - base_keep_gold_ev)), 1)
+    shop_baseline_ev = round(float(dp_res.get("shop_baseline_ev", 0.0) or 0.0), 1)
+    net_ev_baseline = round(float(dp_res.get("net_ev_baseline", base_keep_gold_ev + shop_baseline_ev)), 1)
+    net_best_ev = round(float(dp_res.get("net_best_ev", best_ev - net_ev_baseline)), 1)
     best_compact = dp_res["best_compact"]
     recommended_shop_buys = dp_res["recommended_shop_buys"]
 
@@ -88,7 +90,7 @@ def format_weekend_summary_and_badges(
             t_item["net_route_ev"] = (
                 r_info["net_total_ev"]
                 if (r_info and "net_total_ev" in r_info)
-                else (round(r_info["total_ev"] - base_keep_gold_ev, 1) if r_info else t_item["score"])
+                else (round(r_info["total_ev"] - net_ev_baseline, 1) if r_info else t_item["score"])
             )
             t_item["route_compact"] = r_info["compact"] if r_info else f"🏋️加训【{t_item['name']}】"
         scored_sat_trains.sort(key=lambda x: (x["route_ev"], x["score"]), reverse=True)
@@ -106,7 +108,7 @@ def format_weekend_summary_and_badges(
             {
                 "act": ak,
                 "total_ev": av["total_ev"],
-                "net_total_ev": av.get("net_total_ev", round(av["total_ev"] - base_keep_gold_ev, 1)),
+                "net_total_ev": av.get("net_total_ev", round(av["total_ev"] - net_ev_baseline, 1)),
                 "compact": av["compact"],
             }
             for ak, av in act_ev_map.items()
@@ -405,6 +407,8 @@ def format_weekend_summary_and_badges(
         "best_act": best_act,
         "best_ev": best_ev,
         "base_keep_gold_ev": base_keep_gold_ev,
+        "shop_baseline_ev": shop_baseline_ev,
+        "net_ev_baseline": net_ev_baseline,
         "net_best_ev": net_best_ev,
         "best_compact": best_compact,
         "alt_compact": alt_compact,

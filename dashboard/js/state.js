@@ -35,7 +35,7 @@ export const state = {
   plannerBorrowScope: "auto",
   plannerEquipTab: "owned",
   plannerData: null,
-  boxSubTab: "gap",
+  boxSubTab: "own_notes",
   boxSearch: "",
   boxOnlySnow: false,
   compat: null,

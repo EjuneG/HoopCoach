@@ -93,6 +93,18 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "desc": "获得急速盖帽动作[速]，动作威力：防守*90%+弹跳*50%\n获得技能效果：防守回合，中概率中幅提升自己及我方分卫和小前干扰能力，持续1回合",
         "short_desc": "获得[速]急速盖帽动作(防守90%+弹跳50%)\n防守回合提自己与分卫/小前干扰",
     },
+    # 2027-01-01 实机详情截图 + 上游 skills.json 交叉实锤：13004 黑星瑜伽垫白/金技 210464 快速锁防 <-> 210465 疾影锁防 上下位覆盖链
+    210464: {
+        "preferred_roles": ["防守者"],
+        "skill_group": 210464,
+        "replaced_by_skill_ids": [210465],
+    },
+    210465: {
+        "preferred_roles": ["防守者"],
+        "skill_group": 210464,
+        "replaces_skill_ids": [210464],
+        "net_score_delta_on_upgrade": 25,
+    },
     # 2026-12-25 实机三选一截图 + 日志(L2134326)实锤下位白技 210539 克制提升；补齐 210539 <-> 210540 覆盖链与已核验详述
     210540: {
         "preferred_roles": [],
@@ -151,6 +163,26 @@ VERIFIED_NEW_SKILLS: dict[int, dict[str, Any]] = {
         "rank": 25,
         "pt_cost": 10,
         "level": 1,
+        "skill_group": 210464,
+        "replaced_by_skill_ids": [210465],
+        "preferred_roles": ["防守者"],
+        "source": "verified_live_capture:equip_13004",
+    },
+    # 2027-01-01 实机详情截图 + 上游 skills.json 实锤：13004 黑星瑜伽垫上位金技「疾影锁防」
+    210465: {
+        "skill_id": 210465,
+        "name": "疾影锁防",
+        "rarity": "金",
+        "quality": 2,
+        "role_tag": "通用",
+        "desc": "防守回合，在近距离，中概率中幅提升速卡威力，持续1回合",
+        "short_desc": "防守速卡威力提升",
+        "rank": 50,
+        "pt_cost": 20,
+        "level": 2,
+        "skill_group": 210464,
+        "replaces_skill_ids": [210464],
+        "net_score_delta_on_upgrade": 25,
         "preferred_roles": ["防守者"],
         "source": "verified_live_capture:equip_13004",
     },

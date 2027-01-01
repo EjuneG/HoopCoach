@@ -67,12 +67,36 @@ def build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, shop
     plan_shop_inv_and_pot = shop_ctx["plan_shop_inv_and_pot"]
 
     # 2. 评估今日 6号建筑·扭蛋机 (#1~#3) 的精确动态 EV（按扣除金币机会成本后的净收益 net_ev 优选）
-    # 单卡净 EV 的金币机会成本：与路线总分共用 keep_gold_ev 分段曲线的边际差（不再用固定 0.38/0.28 单价，避免与路线总分口径打架）
+    # 单卡净 EV 的金币机会成本：与路线总分共用「先扣本周计划扫货投资 + 岚山连补、再算留金折线」的真实边际现金价值
+    # eff_gold_val(g) = plan_shop_investments(g)["ev"] + keep_gold_ev(g - cost)，
+    # 消除高现金未逛店时错用溢仓尾段斜率导致单卡净 EV 虚高（买完商店后暴跌）的口径割裂；
+    # 货架已空或野上平日出行/特惠扭蛋/连抽弹窗时自动退化为原 keep_gold_ev。
+    use_shop_aware_gold = not (
+        is_final_single_weekend
+        or bool(ctx.get("is_weekday_outing", False))
+        or bool(ctx.get("is_special_event_gasha", False))
+        or bool(ctx.get("is_gasha_continue", False))
+    )
+    _eff_gold_val_cache: dict[int, float] = {}
+
+    def eff_gold_val(g_amt: float) -> float:
+        g_i = max(0, int(round(float(g_amt))))
+        if not use_shop_aware_gold:
+            return float(keep_gold_ev(g_i))
+        cached = _eff_gold_val_cache.get(g_i)
+        if cached is not None:
+            return cached
+        inv_g = plan_shop_investments(g_i, extra_gold_after=0)
+        rem_g = max(0, g_i - int(inv_g["cost"]))
+        val_g = float(inv_g["ev"]) + float(keep_gold_ev(rem_g))
+        _eff_gold_val_cache[g_i] = val_g
+        return val_g
+
     def gold_opp_cost(price: int) -> float:
         if is_final_single_weekend or price <= 0:
             return 0.0
         g_now = max(float(gold), float(price))
-        return round(keep_gold_ev(g_now) - keep_gold_ev(g_now - price), 1)
+        return round(eff_gold_val(g_now) - eff_gold_val(g_now - price), 1)
 
     scored_gashapon = []
     refreshed_s2_waka = bool(state.get("gasha_refreshed_in_session")) and bool(gasha_profile.get("has_waka_s2"))
@@ -331,7 +355,7 @@ def build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, shop
             net_g_ev = round(g_ev, 1)
         elif g_inst_gold > 0:
             g_base_now = max(float(gold), float(price))
-            gold_delta_ev = keep_gold_ev(g_base_now - price + g_inst_gold) - keep_gold_ev(g_base_now)
+            gold_delta_ev = eff_gold_val(g_base_now - price + g_inst_gold) - eff_gold_val(g_base_now)
             net_g_ev = round(g_ev + gold_delta_ev, 1)
         else:
             net_g_ev = round(g_ev - gold_opp_cost(price), 1)
@@ -1059,4 +1083,5 @@ def build_weekend_action_candidates(state: dict, strategy: dict, ctx: dict, shop
         "mg_profile": mg_profile,
         "active_regen_tonight": active_regen_tonight,
         "base_regen_ps_bonus": base_regen_ps_bonus,
+        "eff_gold_val": eff_gold_val,
     }

@@ -222,6 +222,7 @@ class BadgePillWindow:
         self._drawn_sig = None
         self._drawn_size: Optional[tuple[int, int]] = None
         self._visible = False
+        self._visible_opacity = 0.0
         self._closing = False
         self._last_pos: Optional[tuple[int, int]] = None
         self._last_size: Optional[tuple[int, int]] = None
@@ -331,6 +332,7 @@ class BadgePillWindow:
                 self._gdk_display.error_trap_push()
             try:
                 self.Gtk.Widget.set_opacity(self.win, 1.0)
+                self._visible_opacity = 1.0
                 gdk_win = self.win.get_window()
                 if gdk_win:
                     gdk_win.raise_()
@@ -597,6 +599,7 @@ class BadgePillWindow:
             self._cancel_reveal_timer()
             if defer_reveal:
                 self.Gtk.Widget.set_opacity(self.win, 0.0)
+                self._visible_opacity = 0.0
             self._pending_reveal = False
 
             if size_changed:
@@ -659,8 +662,9 @@ class BadgePillWindow:
                 # 未能同步完成首帧（例如首次 map 尚未 viewable），平滑降级为异步 14ms 兜底显形
                 self._pending_reveal = True
                 self._reveal_src_id = self.GLib.timeout_add(14, self._reveal_if_pending)
-            else:
+            elif float(getattr(self, "_visible_opacity", 0.0)) < 0.999:
                 self.Gtk.Widget.set_opacity(self.win, 1.0)
+                self._visible_opacity = 1.0
 
             gdk_win = self.win.get_window()
             if gdk_win:
@@ -683,6 +687,7 @@ class BadgePillWindow:
         try:
             # 保持映射并透明移至屏外 + 置空点击区，保留 backing store 像素供同内容 0ms 复显
             self.Gtk.Widget.set_opacity(self.win, 0.0)
+            self._visible_opacity = 0.0
             self.win.move(-8192, -8192)
             self._apply_click_through()
         finally:
@@ -1625,6 +1630,10 @@ class FloatingHUD(HUDControllerBase):
         self._closing = False
         self._pending_hide_src_id = None
         self._last_rect_query_ts = 0.0
+        self._last_topmost_raise_ts = 0.0
+        self._rect_query_inflight = False
+        self._async_rect_result = None
+        self._async_rect_ready = False
         self._gdk_display = self.win.get_display()
         # 常驻开启根级 GDK X11 异步错误陷阱（深度始终 >= 1），防止 cosmic-comp Xwayland 在高频 POPUP 显隐/改尺寸时
         # 偶发异步 BadWindow/BadDrawable 落入 GTK 内部帧循环触发 C 层 _exit(1) 导致 HUD 莫名静默退出
@@ -1782,7 +1791,7 @@ class FloatingHUD(HUDControllerBase):
         while Gtk.events_pending():
             Gtk.main_iteration()
         GLib.timeout_add(400, self.sync_position_and_raise)
-        GLib.timeout_add(160, self._sync_live_scan_overlay)
+        GLib.timeout_add(250, self._sync_live_scan_overlay)
         if self._gdk_display:
             GLib.timeout_add_seconds(30, self._rotate_root_x11_trap)
         if self._gdk_root and self._gdk_pointer:
@@ -1867,16 +1876,22 @@ class FloatingHUD(HUDControllerBase):
         if self._gdk_display:
             self._gdk_display.error_trap_push()
         try:
-            self.Gtk.Widget.set_opacity(self.win, 0.0)
-            self._main_visible_opacity = 0.0
             cur_x, cur_y = self.win.get_position()
-            if cur_x > -4000 or cur_y > -4000:
-                self.win.move(-8192, -8192)
-            gdk_win = self.win.get_window()
-            if gdk_win:
-                empty_reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
-                gdk_win.input_shape_combine_region(empty_reg, 0, 0)
-            self.win.queue_draw()
+            already_offscreen = (
+                cur_x <= -4000
+                and cur_y <= -4000
+                and float(getattr(self, "_main_visible_opacity", 1.0)) <= 0.001
+            )
+            if not already_offscreen:
+                self.Gtk.Widget.set_opacity(self.win, 0.0)
+                self._main_visible_opacity = 0.0
+                if cur_x > -4000 or cur_y > -4000:
+                    self.win.move(-8192, -8192)
+                gdk_win = self.win.get_window()
+                if gdk_win:
+                    empty_reg = self.cairo.Region(self.cairo.RectangleInt(0, 0, 0, 0))
+                    gdk_win.input_shape_combine_region(empty_reg, 0, 0)
+                self.win.queue_draw()
         finally:
             if self._gdk_display:
                 self._gdk_display.error_trap_pop_ignored()
@@ -2827,8 +2842,9 @@ class FloatingHUD(HUDControllerBase):
         if pill is not None and pill._visible and not pill._closing:
             if not pill.win.get_visible():
                 pill.win.show_all()
-            if not getattr(pill, "_pending_reveal", False):
+            if not getattr(pill, "_pending_reveal", False) and float(getattr(pill, "_visible_opacity", 0.0)) < 0.999:
                 self.Gtk.Widget.set_opacity(pill.win, 1.0)
+                pill._visible_opacity = 1.0
             pw_gdk = pill.win.get_window()
             if pw_gdk:
                 pw_gdk.raise_()
@@ -3261,12 +3277,33 @@ class FloatingHUD(HUDControllerBase):
             pass
         return self.last_game_rect
 
+    def _start_async_game_rect_query(self) -> None:
+        """后台轻量刷新游戏窗口几何坐标，避免每数秒在 GTK 主线程同步 fork xwininfo 阻塞渲染。"""
+        if getattr(self, "_closing", False) or getattr(self, "_rect_query_inflight", False):
+            return
+        self._rect_query_inflight = True
+
+        def _worker():
+            try:
+                res = self._query_game_rect()
+                self._async_rect_result = res
+                self._async_rect_ready = True
+            except Exception:
+                pass
+            finally:
+                self._rect_query_inflight = False
+
+        threading.Thread(target=_worker, daemon=True, name="hud-rect-query").start()
+
     def sync_position_and_raise(self, force=False, sync_badges: Optional[bool] = None):
         if getattr(self, "_closing", False):
             return False
         self._in_sync_position_and_raise = True
         try:
             self._sync_live_scan_overlay(force=force, raise_badge=False)
+            now_mono = time.monotonic()
+            last_raise_ts = float(getattr(self, "_last_topmost_raise_ts", 0.0) or 0.0)
+            raise_due = bool(force or (now_mono - last_raise_ts >= 2.5))
             # 400ms 守护自愈：若底层 state 真实视图模式与当前 HUD 缓存模式/显隐失步（如跨行批次切换后），立即自动重刷对齐
             if (
                 not force
@@ -3296,19 +3333,34 @@ class FloatingHUD(HUDControllerBase):
                     clear_specs=False,
                     hide_live_scan=hide_scan,
                 )
-                if not hide_scan:
+                if not hide_scan and raise_due:
                     self._raise_live_scan_badge_if_needed()
+                    self._last_topmost_raise_ts = now_mono
                 return True
             drag_ctrl = getattr(self, "_drag_ctrl", None)
             if self.drag_active or (drag_ctrl is not None and (drag_ctrl.is_arming() or drag_ctrl.is_unlocked())):
-                self._raise_live_scan_badge_if_needed()
+                if raise_due:
+                    self._raise_live_scan_badge_if_needed()
+                    self._last_topmost_raise_ts = now_mono
                 return True
             now = time.time()
             prev_rect = self.last_game_rect
-            rect_ttl = 2.0 if (force and self.last_game_rect is not None) else 1.2
-            if self.last_game_rect is None or (now - self._last_rect_query_ts >= rect_ttl):
+            if getattr(self, "_async_rect_ready", False):
+                self._async_rect_ready = False
+                if self._async_rect_result is not None:
+                    self.last_game_rect = self._async_rect_result
+            rect_ttl = 2.0 if (force and self.last_game_rect is not None) else 2.5
+            if self.last_game_rect is None:
                 self._last_rect_query_ts = now
                 rect = self._query_game_rect()
+            elif now - self._last_rect_query_ts >= rect_ttl:
+                self._last_rect_query_ts = now
+                # 若单测覆写了实例方法则直接同步调用，否则走后台线程避免阻塞 GTK 主循环
+                if "_query_game_rect" in getattr(self, "__dict__", {}):
+                    rect = self._query_game_rect()
+                else:
+                    self._start_async_game_rect_query()
+                    rect = self.last_game_rect
             else:
                 rect = self.last_game_rect
             if self._is_pregame_card_mode():
@@ -3333,6 +3385,10 @@ class FloatingHUD(HUDControllerBase):
                 self._gdk_display.error_trap_push()
             try:
                 trough_only_hidden = bool(self.diegetic_mode and getattr(self, "_trough_hidden", False))
+                need_geom = False
+                returning_from_offscreen = False
+                was_transparent = False
+                should_sync_badges = False
                 if trough_only_hidden:
                     if rect:
                         self.last_game_rect = rect
@@ -3467,22 +3523,40 @@ class FloatingHUD(HUDControllerBase):
                     else:
                         self.win.move(1980, 40)
 
+                need_topmost_raise = bool(
+                    raise_due
+                    or returning_from_offscreen
+                    or need_geom
+                    or was_transparent
+                    or should_sync_badges
+                )
+                did_x11_change = bool(need_geom or returning_from_offscreen or should_sync_badges)
+
                 if not trough_only_hidden:
                     if not self.win.get_visible():
                         self.win.show()
-                    if not getattr(self, "_main_pending_reveal", False):
+                        need_topmost_raise = True
+                        did_x11_change = True
+                    if not getattr(self, "_main_pending_reveal", False) and float(getattr(self, "_main_visible_opacity", 0.0)) < 0.999:
                         self.Gtk.Widget.set_opacity(self.win, 1.0)
                         self._main_visible_opacity = 1.0
+                        did_x11_change = True
                     gdk_win = self.win.get_window()
                     if gdk_win:
                         if hasattr(gdk_win, "is_viewable") and not gdk_win.is_viewable():
                             self.win.show()
-                        gdk_win.raise_()
+                            need_topmost_raise = True
+                            did_x11_change = True
+                        if need_topmost_raise:
+                            gdk_win.raise_()
+                            did_x11_change = True
                 if self.diegetic_mode:
                     for pill in self.badge_pool[: len(self._active_badge_specs)]:
                         if pill._visible and not pill._closing:
+                            pill_recovered = False
                             if not pill.win.get_visible():
                                 pill.win.show_all()
+                                pill_recovered = True
                             px, py = pill.win.get_position()
                             if (px <= -4000 or py <= -4000) and pill._last_pos and pill._last_pos[0] > -4000:
                                 tx_p, ty_p = pill._last_pos
@@ -3493,16 +3567,25 @@ class FloatingHUD(HUDControllerBase):
                                 pill.win.move(tx_p, ty_p)
                                 pill.canvas.queue_draw()
                                 pill.win.queue_draw()
-                            if not getattr(pill, "_pending_reveal", False):
+                                pill_recovered = True
+                            if not getattr(pill, "_pending_reveal", False) and float(getattr(pill, "_visible_opacity", 0.0)) < 0.999:
                                 self.Gtk.Widget.set_opacity(pill.win, 1.0)
+                                pill._visible_opacity = 1.0
+                                did_x11_change = True
                             pw_gdk = pill.win.get_window()
                             if pw_gdk:
                                 if hasattr(pw_gdk, "is_viewable") and not pw_gdk.is_viewable():
                                     pill.win.show_all()
-                                pw_gdk.raise_()
+                                    pill_recovered = True
+                                if need_topmost_raise or pill_recovered:
+                                    pw_gdk.raise_()
+                                    did_x11_change = True
                 # 统一在主窗与贴身角标之后再保活独立跟拍/更新胶囊 Z 序，杜绝与选人配装卡互抢置顶狂闪
-                self._raise_live_scan_badge_if_needed()
-                if self._gdk_display:
+                if need_topmost_raise:
+                    self._raise_live_scan_badge_if_needed()
+                    self._last_topmost_raise_ts = now_mono
+                    did_x11_change = True
+                if did_x11_change and self._gdk_display:
                     self._gdk_display.flush()
             finally:
                 if self._gdk_display:
@@ -4269,6 +4352,30 @@ def hydrate_startup_state(state: dict, logs: list[str], tail_text: str) -> dict:
     }
 
 
+def _list_logs_chronologically(log_dir: str) -> list[str]:
+    """按文件修改时间升序（st_mtime_ns，同秒回退文件名）列出游戏日志，避免跨年时 12_31 字典序压过 01_01。"""
+    if not log_dir or not os.path.isdir(log_dir):
+        return []
+    files = glob.glob(os.path.join(log_dir, "*.txt"))
+    if not files:
+        return []
+
+    def _sort_key(p: str) -> tuple[int, str]:
+        try:
+            mt_ns = int(os.stat(p).st_mtime_ns)
+        except OSError:
+            mt_ns = -1
+        return (mt_ns, os.path.basename(p))
+
+    return sorted(files, key=_sort_key)
+
+
+def _find_latest_log_in_dir(log_dir: str) -> Optional[str]:
+    """按文件修改时间（st_mtime_ns，同秒回退文件名）定位最新游戏日志，避免跨年时 12_31 字典序压过 01_01。"""
+    logs = _list_logs_chronologically(log_dir)
+    return logs[-1] if logs else None
+
+
 def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     if not IS_WINDOWS:
         try:
@@ -4348,7 +4455,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     hud_cfg_mtime = os.path.getmtime(get_effective_hud_config_file()) if os.path.exists(get_effective_hud_config_file()) else 0.0
 
     active_log_dir = get_effective_log_dir(interactive_on_missing=True)
-    logs = sorted(glob.glob(os.path.join(active_log_dir, "*.txt")))
+    logs = _list_logs_chronologically(active_log_dir)
     if not logs:
         print(f"未找到游戏日志（当前查找目录: {active_log_dir}）。请先启动游戏或检查 config/local_paths.json。")
         return
@@ -5377,9 +5484,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             if cur_dir_mtime != last_dir_mtime or (now_mono - last_dir_scan_ts) >= 1.5:
                 last_dir_mtime = cur_dir_mtime
                 last_dir_scan_ts = now_mono
-                newest_logs = sorted(glob.glob(os.path.join(active_log_dir, "*.txt")))
-                if newest_logs and newest_logs[-1] != latest_log:
-                    latest_log = newest_logs[-1]
+                newest_log = _find_latest_log_in_dir(active_log_dir)
+                if newest_log and newest_log != latest_log:
+                    latest_log = newest_log
                     print(f"\n🔄 检测到新开启的游戏日志：{os.path.basename(latest_log)}，已自动切换监听！")
                     f.close()
                     f = open(latest_log, "rb")
@@ -5617,8 +5724,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         print(f"[商店OCR未命中] {' '.join(parts_st)} ({ms_st_f:.0f}ms)")
 
             new_lines, partial_line = read_complete_log_lines(f, partial_line)
-            pending_wk_render = None
-            pending_wd_render = None
+            pending_wk_eval = None
+            pending_wd_eval = None
             deferred_terminal_prints: list = []
 
             def _snap_state_for_terminal_print(st_src: dict) -> dict:
@@ -5867,8 +5974,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         if hasattr(hud, "refresh_scene_overlay"):
                             hud.refresh_scene_overlay(state)
                         ui_mode_dirty = False
-                        pending_wk_render = None
-                        pending_wd_render = None
+                        pending_wk_eval = None
+                        pending_wd_eval = None
 
                 if "dispatch:" in line and "education.sc_education_result" in line:
                     state["_in_edu_result_block"] = True
@@ -5967,8 +6074,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     if hud:
                         hud.render_story_choice(state, adv)
                         ui_mode_dirty = False
-                        pending_wk_render = None
-                        pending_wd_render = None
+                        pending_wk_eval = None
+                        pending_wd_eval = None
                     _sync_linux_story_auto_capture()
 
                 tok = extract_complete_edu_model_token(buf, line) if buf else None
@@ -6004,56 +6111,13 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         )
                         and "train_cmds" not in tok
                     ):
-                        is_sp_gasha_wd = is_in_weekday_special_gasha(state)
-                        scored_for_wd = (
-                            score_training_turn(state, last_train_cmds, strategy)
-                            if (
-                                not is_sp_gasha_wd
-                                and state.get("round_type", 1) == 1
-                                and last_train_cmds
-                                and len(last_train_cmds) == 6
-                            )
-                            else None
-                        )
-                        wk_adv = evaluate_weekend_and_shop(
-                            state,
-                            strategy,
-                            weekday_train_scored=scored_for_wd,
-                        )
-                        title_p = (
-                            f"🎰 【扭蛋连抽第{wk_adv.get('gasha_continue_step', 2)}颗 · 实时重算】"
-                            if wk_adv.get("is_gasha_continue")
-                            else (
-                                "🎁 【经理特惠扭蛋三选一】"
-                                if wk_adv.get("is_special_event_gasha")
-                                else (
-                                    "🌴 【野上额外出行 · 实时参谋】"
-                                    if wk_adv.get("is_weekday_outing")
-                                    else (
-                                        "🛒 【周末商店购买后 · 实时重算参谋】"
-                                        if "edu_store_info" in tok and not re.search(r"\bteam_building_list\s*=", tok)
-                                        else (
-                                            ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
-                                            if wk_adv.get("has_weekend_train")
-                                            else "🌴 【周末出行 & 商店全局参谋】"
-                                        )
-                                    )
-                                )
-                            )
-                        )
                         invalidate_http_scorer()
-                        if hud:
-                            pending_wk_render = (wk_adv, scored_for_wd)
-                            pending_wd_render = None
-                            deferred_terminal_prints.append(
-                                (
-                                    print_weekend_advice,
-                                    (_snap_state_for_terminal_print(state), wk_adv),
-                                    {"title_prefix": title_p},
-                                )
+                        pending_wk_eval = {
+                            "is_store_only_tok": bool(
+                                "edu_store_info" in tok and not re.search(r"\bteam_building_list\s*=", tok)
                             )
-                        else:
-                            print_weekend_advice(state, wk_adv, title_prefix=title_p)
+                        }
+                        pending_wd_eval = None
 
                     has_wd_train_cmds = (
                         state.get("round_type", 1) == 1
@@ -6073,75 +6137,124 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         if len(cmds) == 6:
                             last_train_cmds = cmds
                             is_shop_refresh = "edu_store_info" in tok and "round_type" not in tok
-                            scored = score_training_turn(state, cmds, strategy)
-                            wk_wd_turn = (
-                                evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored)
-                                if has_weekday_outing(state)
-                                else None
-                            )
-                            is_diegetic_hud = bool(hud and getattr(hud, "diegetic_mode", False))
-                            if is_diegetic_hud:
-                                # 贴身模式先零阻塞渲染 HUD 与角标（顺带预热 weekday_shop 缓存），
-                                # 把 format_weekday_shop_tip 与大段终端日志延后到低优 idle 异步输出
-                                shop_tip_for_hud = ""
-                                deferred_terminal_prints.append(
-                                    (
-                                        _emit_weekday_terminal_print,
-                                        (
-                                            _snap_state_for_terminal_print(state),
-                                            scored,
-                                            None,
-                                            wk_wd_turn,
-                                            is_shop_refresh,
-                                            strategy,
-                                        ),
-                                        {},
-                                    )
-                                )
-                            else:
-                                shop_tip_for_hud = format_weekday_shop_tip(
-                                    state, best_ev=scored[0]["score"], strategy=strategy, scored_cmds=scored
-                                )
-                                if hud:
-                                    deferred_terminal_prints.append(
-                                        (
-                                            _emit_weekday_terminal_print,
-                                            (
-                                                _snap_state_for_terminal_print(state),
-                                                scored,
-                                                shop_tip_for_hud,
-                                                wk_wd_turn,
-                                                is_shop_refresh,
-                                                strategy,
-                                            ),
-                                            {},
-                                        )
-                                    )
-                                else:
-                                    _emit_weekday_terminal_print(
-                                        state, scored, shop_tip_for_hud, wk_wd_turn, is_shop_refresh, strategy
-                                    )
-
-                            pending_wd_render = (cmds, scored, shop_tip_for_hud, wk_wd_turn)
-                            pending_wk_render = None
+                            pending_wd_eval = {
+                                "cmds": cmds,
+                                "is_shop_refresh": bool(is_shop_refresh),
+                            }
+                            pending_wk_eval = None
 
                 # 若当前正卡在一个写了一半的 [EDU_MODEL] 多行块上（例如 keep_store_open 后紧跟的 edu_store_info），
-                # 零等待顺手再追读最多 2 次，避免拆半包白等下一拍 8ms 或先闪 1 帧旧角标
+                # 零等待顺手再追读最多 2 次，避免拆半包白等下一拍或先闪 1 帧旧角标
                 if line_cursor >= len(line_queue) and buf and extra_drain_passes < 2:
                     more_lines, partial_line = read_complete_log_lines(f, partial_line)
                     extra_drain_passes += 1
                     if more_lines:
                         line_queue.extend(more_lines)
 
-            if pending_wk_render is not None:
-                wk_adv_p, scored_for_wd_p = pending_wk_render
+            # 同批次多条 EDU_MODEL 日志合并到批末统一算一次 EV，避免商店连买或切回合瞬间在主线程重复重算
+            if pending_wk_eval is not None:
+                is_sp_gasha_wd = is_in_weekday_special_gasha(state)
+                scored_for_wd = (
+                    score_training_turn(state, last_train_cmds, strategy)
+                    if (
+                        not is_sp_gasha_wd
+                        and state.get("round_type", 1) == 1
+                        and last_train_cmds
+                        and len(last_train_cmds) == 6
+                    )
+                    else None
+                )
+                wk_adv = evaluate_weekend_and_shop(
+                    state,
+                    strategy,
+                    weekday_train_scored=scored_for_wd,
+                )
+                title_p = (
+                    f"🎰 【扭蛋连抽第{wk_adv.get('gasha_continue_step', 2)}颗 · 实时重算】"
+                    if wk_adv.get("is_gasha_continue")
+                    else (
+                        "🎁 【经理特惠扭蛋三选一】"
+                        if wk_adv.get("is_special_event_gasha")
+                        else (
+                            "🌴 【野上额外出行 · 实时参谋】"
+                            if wk_adv.get("is_weekday_outing")
+                            else (
+                                "🛒 【周末商店购买后 · 实时重算参谋】"
+                                if pending_wk_eval.get("is_store_only_tok")
+                                else (
+                                    ("⚡ 【周日加训 / 外出 & 商店全局参谋】" if int(state.get("weekend_day", 1) or 1) == 2 else "⚡ 【周六加训 / 外出 & 商店全局参谋】")
+                                    if wk_adv.get("has_weekend_train")
+                                    else "🌴 【周末出行 & 商店全局参谋】"
+                                )
+                            )
+                        )
+                    )
+                )
                 if hud:
-                    if scored_for_wd_p and hasattr(hud, "_last_turn_scored"):
-                        hud._last_turn_scored = scored_for_wd_p
-                    hud.render_weekend_advice(state, wk_adv_p)
+                    if scored_for_wd and hasattr(hud, "_last_turn_scored"):
+                        hud._last_turn_scored = scored_for_wd
+                    hud.render_weekend_advice(state, wk_adv)
                     ui_mode_dirty = False
-            elif pending_wd_render is not None:
-                cmds_p, scored_p, shop_tip_p, wk_wd_turn_p = pending_wd_render
+                    deferred_terminal_prints.append(
+                        (
+                            print_weekend_advice,
+                            (_snap_state_for_terminal_print(state), wk_adv),
+                            {"title_prefix": title_p},
+                        )
+                    )
+                else:
+                    print_weekend_advice(state, wk_adv, title_prefix=title_p)
+            elif pending_wd_eval is not None:
+                cmds_p = pending_wd_eval["cmds"]
+                is_shop_refresh_p = bool(pending_wd_eval.get("is_shop_refresh"))
+                scored_p = score_training_turn(state, cmds_p, strategy)
+                wk_wd_turn_p = (
+                    evaluate_weekend_and_shop(state, strategy, weekday_train_scored=scored_p)
+                    if has_weekday_outing(state)
+                    else None
+                )
+                is_diegetic_hud = bool(hud and getattr(hud, "diegetic_mode", False))
+                if is_diegetic_hud:
+                    # 贴身模式先零阻塞渲染 HUD 与角标（顺带预热 weekday_shop 缓存），
+                    # 把 format_weekday_shop_tip 与大段终端日志延后到低优 idle 异步输出
+                    shop_tip_p = ""
+                    deferred_terminal_prints.append(
+                        (
+                            _emit_weekday_terminal_print,
+                            (
+                                _snap_state_for_terminal_print(state),
+                                scored_p,
+                                None,
+                                wk_wd_turn_p,
+                                is_shop_refresh_p,
+                                strategy,
+                            ),
+                            {},
+                        )
+                    )
+                else:
+                    shop_tip_p = format_weekday_shop_tip(
+                        state, best_ev=scored_p[0]["score"], strategy=strategy, scored_cmds=scored_p
+                    )
+                    if hud:
+                        deferred_terminal_prints.append(
+                            (
+                                _emit_weekday_terminal_print,
+                                (
+                                    _snap_state_for_terminal_print(state),
+                                    scored_p,
+                                    shop_tip_p,
+                                    wk_wd_turn_p,
+                                    is_shop_refresh_p,
+                                    strategy,
+                                ),
+                                {},
+                            )
+                        )
+                    else:
+                        _emit_weekday_terminal_print(
+                            state, scored_p, shop_tip_p, wk_wd_turn_p, is_shop_refresh_p, strategy
+                        )
                 render_weekday_turn_with_http_cache(
                     state, cmds_p, scored_p, shop_tip_p, weekday_outing_wk=wk_wd_turn_p
                 )
@@ -6256,7 +6369,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 except Exception:
                     pass
 
-        hud.GLib.timeout_add(8, poll_log)
+        hud.GLib.timeout_add(16, poll_log)
         try:
             if bool(hud_cfg.get("crowd_dict_pull_enabled", True)):
                 hud.GLib.timeout_add(2200, _start_crowd_overlay_refresh_async)

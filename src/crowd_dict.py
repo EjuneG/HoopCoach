@@ -94,7 +94,25 @@ KNOWN_SHIRAKAMI_STORE_IDS: frozenset[int] = frozenset(
 APPROX_GASHA_OCR_REASONS: frozenset[str] = frozenset({
     "generic_rand_stat_fallback",
     "recommended_two_stats_approx",
+    "blizzard_rec1_range_approx",
+    "train_enhance_perm_approx",
+    "all_stat_1_2_3_approx",
+    "stat_direct_blue_30_approx",
+    "stat_direct_purple_48_approx",
+    "stat_direct_gold_72_approx",
+    "stat_direct_rainbow_100_approx",
 })
+# 雪原专属新蛋族 ID 区间（30301..30312 原版 + 30313..30324 增强 + 30325..30336 超增强）：
+# 严禁纯 OCR 将此区间新蛋自动映射到老扭蛋 ID (<30000)，防止同构 OCR 误匹配经多设备复读形成伪共识污染。
+BLIZZARD_EXCLUSIVE_GASHA_ID_MIN = 30301
+BLIZZARD_EXCLUSIVE_GASHA_ID_MAX = 30336
+
+
+def is_blizzard_exclusive_gasha_id(cid: Any) -> bool:
+    """判断 cfg_id 是否落入雪原专属新蛋族区间 `30301..30336`（含 +12/+24 升阶）。"""
+    if isinstance(cid, bool) or not isinstance(cid, int):
+        return False
+    return BLIZZARD_EXCLUSIVE_GASHA_ID_MIN <= cid <= BLIZZARD_EXCLUSIVE_GASHA_ID_MAX
 APPROX_STORE_OCR_REASONS: frozenset[str] = frozenset({
     "compound_effect_approx",
     "unparsed_side_effect_approx",
@@ -426,6 +444,9 @@ _BLIZZARD_GASHA_BUCKET_BY_BASE_ID: dict[int, int] = {
     10144: 3,
     10151: 3,
     30057: 3,
+    30303: 3,
+    30307: 2,
+    30901: 4,
 }
 
 # =====================================================================
@@ -3498,6 +3519,9 @@ class CrowdDictObserver:
         if fam == "blizzard" and 30000 <= cid <= 39999:
             st_base, _ = cc.resolve_blizzard_gashapon_base_and_tier(cid, trans_id_list=trans_list)
             if st_base is not None:
+                return []
+            # 雪原专属新蛋族 (30301..30336) 硬隔离：严禁纯 OCR 上报映射到任何老扭蛋 ID (<30000)
+            if is_blizzard_exclusive_gasha_id(cid) and int(base_id) < 30000:
                 return []
 
         payload: dict[str, Any] = {

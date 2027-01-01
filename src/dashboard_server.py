@@ -317,6 +317,15 @@ def _file_mtime(path: str) -> float:
         return 0.0
 
 
+def _log_mtime_ns_key(path: str) -> tuple[int, str]:
+    """按修改时间 (st_mtime_ns, basename) 排序游戏日志，避免跨年 12_31 压过 01_01。"""
+    try:
+        mt_ns = int(os.stat(path).st_mtime_ns)
+    except OSError:
+        mt_ns = 0
+    return (mt_ns, os.path.basename(path))
+
+
 def _file_fingerprint(path: str) -> tuple[str, int, int]:
     """返回文件路径与 (mtime_ns, size) 指纹，供进程内只读聚合缓存感知磁盘变更或测试路径替换。"""
     p = str(path or "")
@@ -2676,7 +2685,9 @@ class DashboardEngine:
                 phase_state = "scanning"
                 phase_hint = f"正在跟拍（{active_view_label or '笔记页'} · {tier_summary}）：往下滑至露出{cutoff_lbl}即自动完成，或随时点「停止并保存」。{ocr_lang_tip}"
         else:
-            if commit_res and commit_res.get("ok") and (total_cards > 0 or int(snap.get("detail_updates_count") or 0) > 0):
+            if commit_res and commit_res.get("ok") and (
+                total_cards > 0 or bool(green_buckets) or int(snap.get("detail_updates_count") or 0) > 0
+            ):
                 phase_state = "done"
                 done_txt = f"（核验完整：{'/'.join(green_buckets)}）" if green_buckets else "（安全增量入库）"
                 if auto_stop_reason == "timeout":
@@ -2963,7 +2974,11 @@ class DashboardEngine:
             commit_res = None
             has_data = bool(
                 sess is not None
-                and (any(len(b.cards) > 0 for b in sess.buckets.values()) or len(sess.detail_updates) > 0)
+                and (
+                    any(len(b.cards) > 0 for b in sess.buckets.values())
+                    or any(sess.is_bucket_authoritative(bname) for bname in sess.buckets)
+                    or len(sess.detail_updates) > 0
+                )
             )
             if commit and sess is not None and not already_committed and has_data:
                 try:
@@ -6684,7 +6699,7 @@ def _find_latest_game_log_path(
 
     log_dir_use = (getattr(live_monitor, "log_dir", None) if live_monitor is not None else None) or engine.log_dir or ""
     if log_dir_use and os.path.isdir(log_dir_use):
-        log_files = sorted(glob.glob(os.path.join(log_dir_use, "*.txt")), key=_file_mtime, reverse=True)
+        log_files = sorted(glob.glob(os.path.join(log_dir_use, "*.txt")), key=_log_mtime_ns_key, reverse=True)
         if log_files:
             return log_files[0]
     return ""
@@ -6806,7 +6821,9 @@ def submit_dashboard_feedback(
     )
 
     state_snapshot: Optional[dict[str, Any]] = None
+    scan_diag: Optional[dict[str, Any]] = None
     log_path = ""
+    log_dir_use = ""
     if include_diag:
         dash_ctx = {
             "dashboard_view": dashboard_view,
@@ -6816,15 +6833,38 @@ def submit_dashboard_feedback(
             "latest_run_main": str(latest_run.get("main_name") or "") if latest_run else "",
             "latest_run_rank": int(latest_run.get("final_rank") or 0) if latest_run else 0,
         }
+        crowd_status = None
+        try:
+            import crowd_dict as _cd_mod
+
+            crowd_status = _cd_mod.get_overlay_status()
+        except Exception:
+            crowd_status = None
         if tailer_state:
             tailer_cmds = getattr(tailer, "last_train_cmds", None) if tailer is not None else None
             snap_extra: dict[str, Any] = {"dashboard_context": dash_ctx}
             if tailer_cmds:
                 snap_extra["last_train_cmds"] = list(tailer_cmds)
+            if isinstance(crowd_status, dict) and crowd_status:
+                snap_extra["crowd_dict_overlay"] = crowd_status
             state_snapshot = ir.build_state_snapshot(tailer_state, extra=snap_extra)
         else:
             state_snapshot = ir.sanitize_recursive({"dashboard_context": dash_ctx})
         log_path = _find_latest_game_log_path(engine, live_monitor)
+        log_dir_use = (
+            str(getattr(live_monitor, "log_dir", None) or "")
+            or str(engine.log_dir or "")
+            or (os.path.dirname(log_path) if log_path else "")
+        )
+        if category != "feature":
+            try:
+                scan_diag = ir.build_scan_and_pool_diagnostic(
+                    log_dir=log_dir_use,
+                    hud_config=hud_cfg,
+                    crowd_dict_status=crowd_status,
+                )
+            except Exception:
+                scan_diag = None
 
     shot_b64 = ""
     shot_mime = ""
@@ -6861,6 +6901,9 @@ def submit_dashboard_feedback(
             screenshot_b64=shot_b64,
             screenshot_mime=shot_mime,
             source="dashboard",
+            scan_diag=scan_diag,
+            hud_config=(hud_cfg if include_diag else None),
+            log_dir=log_dir_use,
         )
     except Exception as exc:
         ok = False
@@ -6922,9 +6965,48 @@ def build_dashboard_diagnostic_zip_bytes(
     buf = io.BytesIO()
     diag_env = ir.collect_diagnostic_info({"active_view_mode": "dashboard"})
     runs = engine._get_runs_enriched()
+    hud_cfg: dict[str, Any] = {}
+    try:
+        loaded_cfg = engine.get_hud_config()
+        if isinstance(loaded_cfg, dict):
+            hud_cfg = loaded_cfg
+    except Exception:
+        hud_cfg = {}
+
+    log_dir_use = getattr(live_monitor, "log_dir", None) or engine.log_dir or ""
+    if not log_dir_use:
+        try:
+            _, log_dir_use = platform_compat.resolve_game_dirs(interactive_on_missing=False)
+        except Exception:
+            log_dir_use = ""
 
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("diagnostic_env.json", json.dumps(diag_env, indent=2, ensure_ascii=False) + "\n")
+        if hud_cfg:
+            zf.writestr(
+                "hud_config_sanitized.json",
+                json.dumps(ir.sanitize_hud_config(hud_cfg, include_positions=True), indent=2, ensure_ascii=False) + "\n",
+            )
+        try:
+            crowd_status = None
+            try:
+                import crowd_dict as _cd_mod
+
+                crowd_status = _cd_mod.get_overlay_status()
+            except Exception:
+                crowd_status = None
+            scan_diag = ir.build_scan_and_pool_diagnostic(
+                log_dir=log_dir_use,
+                hud_config=hud_cfg,
+                crowd_dict_status=crowd_status,
+            )
+            if scan_diag:
+                zf.writestr(
+                    "scan_and_pool_diag.json",
+                    json.dumps(scan_diag, indent=2, ensure_ascii=False) + "\n",
+                )
+        except Exception:
+            pass
         # 脱敏战绩摘要表（不含个人路径）
         safe_runs = ir.sanitize_recursive(runs)
         zf.writestr("detailed_runs_sanitized.json", json.dumps(safe_runs, indent=2, ensure_ascii=False) + "\n")
@@ -6957,14 +7039,8 @@ def build_dashboard_diagnostic_zip_bytes(
                 )
 
         # 提取最新 2 份日志中所有 new_rank 周围协议上下文（快速核对是否混入非育成协议）
-        log_dir_use = getattr(live_monitor, "log_dir", None) or ""
-        if not log_dir_use:
-            try:
-                _, log_dir_use = platform_compat.resolve_game_dirs(interactive_on_missing=False)
-            except Exception:
-                log_dir_use = ""
         if log_dir_use and os.path.isdir(log_dir_use):
-            log_files = sorted(glob.glob(os.path.join(log_dir_use, "*.txt")), key=os.path.getmtime, reverse=True)[:2]
+            log_files = sorted(glob.glob(os.path.join(log_dir_use, "*.txt")), key=_log_mtime_ns_key, reverse=True)[:2]
             rank_snips: list[str] = []
             for lp in log_files:
                 bn = os.path.basename(lp)
@@ -6983,7 +7059,7 @@ def build_dashboard_diagnostic_zip_bytes(
                 zf.writestr("recent_rank_protocols_sanitized.txt", "\n---\n".join(rank_snips) + "\n")
 
             if log_files:
-                compact = ir.extract_compact_run_log(log_files[0], max_chars=24000)
+                compact = ir.extract_compact_run_log(log_files[0], max_chars=24000, category_key="recognition")
                 if compact:
                     zf.writestr("latest_run_compact_log.txt", compact)
 

@@ -1015,14 +1015,61 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         import crowd_dict as cd
         import edu_state_machine as esm
 
-        # 1) 经典双推（冰湖冬钓）保持精确 recommended_two_stats 且 conf >= 0.85
+        # 1) 经典双推（推荐属性++）保持精确 recommended_two_stats 且 conf >= 0.85
         r_classic = gvp.match_gacha_card_from_text(
-            ["冰湖冬钓++", "两项推荐属性各+36", "100"],
+            ["推荐属性++", "两项推荐属性各+36", "100"],
             tier_color="gold",
         )
         self.assertEqual(r_classic["base_cfg_id"], 1127)
         self.assertEqual(r_classic["reason"], "recommended_two_stats")
         self.assertGreaterEqual(r_classic["confidence"], cd.MIN_GASHA_OCR_CONFIDENCE)
+
+        # 1b) 冰湖冬钓++ 实机原文「随机获得1项推荐属性 +36 ~ 128 (+43)」必须精准解析为单推区间蛋 30303，绝不误映双推 1127
+        r_ice_gold = gvp.match_gacha_card_from_text(
+            ["冰湖冬钓++", "随机获得1项推荐属性 +36 ~ 128 (+43)，队友属性大幅提升", "50"],
+            tier_color="gold",
+        )
+        self.assertTrue(r_ice_gold["matched"])
+        self.assertEqual(r_ice_gold["base_cfg_id"], 30303)
+        self.assertEqual(r_ice_gold["reason"], "blizzard_ice_fishing_30303")
+        ovr_ice = r_ice_gold.get("visual_override") or {}
+        self.assertTrue(ovr_ice.get("rec_one_stat"))
+        self.assertEqual(ovr_ice.get("gain_min"), 36)
+        self.assertEqual(ovr_ice.get("gain_max"), 128)
+        self.assertEqual(ovr_ice.get("gain"), 82)
+
+        # 1c) 紫/蓝冰湖冬钓未静态建档：本地按实读区间精准估算，但 reason 必须为 *_approx（conf=0.65 禁报 gold）
+        r_ice_purp = gvp.match_gacha_card_from_text(
+            ["冰湖冬钓+", "随机获得1项推荐属性 +24 ~ 88 (+29)，队友属性中幅提升", "80"],
+            tier_color="purple",
+        )
+        self.assertTrue(r_ice_purp["matched"])
+        self.assertEqual(r_ice_purp["reason"], "blizzard_rec1_range_approx")
+        self.assertLess(r_ice_purp["confidence"], cd.MIN_GASHA_OCR_CONFIDENCE)
+        self.assertEqual((r_ice_purp.get("visual_override") or {}).get("gain_min"), 24)
+        self.assertEqual((r_ice_purp.get("visual_override") or {}).get("gain_max"), 88)
+
+        # 1d) 非老蛋标准标题（风雪强训 / 苦寒训练 / 未知单维卡）命中老规则 15/10/16 时强制降级 *_approx 禁报 gold
+        r_wind = gvp.match_gacha_card_from_text(
+            ["风雪强训", "全属性+10，队友属性大幅提升", "100"],
+            tier_color="gold",
+        )
+        self.assertEqual(r_wind["reason"], "all_stat_1_2_3_approx")
+        self.assertLess(r_wind["confidence"], cd.MIN_GASHA_OCR_CONFIDENCE)
+
+        r_bitter = gvp.match_gacha_card_from_text(
+            ["苦寒训练", "每次训练主属性+3", "80"],
+            tier_color="purple",
+        )
+        self.assertEqual(r_bitter["reason"], "train_enhance_perm_approx")
+        self.assertLess(r_bitter["confidence"], cd.MIN_GASHA_OCR_CONFIDENCE)
+
+        r_unk_stat = gvp.match_gacha_card_from_text(
+            ["寒冰淬炼", "体能属性+48，队友属性中幅提升", "80"],
+            tier_color="purple",
+        )
+        self.assertEqual(r_unk_stat["reason"], "stat_direct_purple_48_approx")
+        self.assertLess(r_unk_stat["confidence"], cd.MIN_GASHA_OCR_CONFIDENCE)
 
         # 2) 《极寒苦行》《极光献祭》落入 recommended_two_stats_approx（本地保留近似估值，但 conf=0.65 禁报 gold）
         r_kuxing = gvp.match_gacha_card_from_text(

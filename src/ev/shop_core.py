@@ -49,6 +49,8 @@ from .primitives import (
     get_weekday_supply_vps_scale,
     has_doumeki_in_lineup,
     has_pending_blizzard_shop_ppa_growth,
+    is_final_clearance_round,
+    is_fixed_shop_refresh_weekday,
     is_match_day_round,
     is_non_crit_equip,
     is_shop_refresh_eve,
@@ -267,9 +269,7 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
     exp_r = infer_exp_round(st)
     round_type = int(st.get("round_type", 1) or 1)
     cid = int(st.get("chapter_cfg_id", 7) or 7)
-    if exp_r in (9, 44):
-        return False
-    if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
+    if is_fixed_shop_refresh_weekday(exp_r) or is_final_clearance_round(st, exp_r):
         return False
     # W2~W6 周日 (exp_r=14/21/28/35/42 或 weekend_day==2) 为刷店前最后窗口立刻放开；
     # W1 周末 (R06/R07) 跨周不刷新延至 R09；W2~W6 周六 (weekend_day==1) 跨日不刷店，统一延至周日一趟清完
@@ -407,8 +407,9 @@ def get_arashiyama_restock_profile(state: Optional[dict]) -> dict:
         }
     has_hk2 = _has_hk(1041, 2)
     has_hk1 = has_hk2 or _has_hk(1041, 1)
-    # 兜底：若协议 team_mate_map 漏下发 5 位心结，但货架已出现实时 restock_effect_pct，直接反推星级
-    max_obs_pct = 0
+    # 兜底：若协议 team_mate_map 漏下发 5 位心结，结合本局已观测的跨刷店高水位与当前货架 restock_effect_pct 反推星级，
+    # 防止跨期刷出新货架（如 R45 终店尚未购买时货架全为 0%）导致 1★/2★ 岚山瞬间失忆退化为 0★
+    max_obs_pct = max(0, int(state.get("arashiyama_max_obs_restock_pct", 0) or 0))
     for it in (state.get("store_items") or []):
         if isinstance(it, dict):
             pct = max(0, int(it.get("restock_effect_pct", 0) or 0))
@@ -548,22 +549,72 @@ def _sim_arashiyama_restock_step_evs(
     strategy: Optional[dict] = None,
     cur_props: Optional[dict] = None,
     is_final: bool = False,
+    obs_pct: int = 0,
+    cur_unit_ev: Optional[float] = None,
 ) -> list[float]:
     """
     估算岚山连补未来 1..max_steps 份的单份期望 EV：
+    - 雪原 `uses_store_ppa` 商品的岚山补货加成（1★ +15%、2★ +25%/+50%/+75%）与 `store_ppa + eff66`
+      严格按整数加算（`calc_blizzard_store_boosted`），直接按真实加算倍率缩放，避免将已补货商品
+      按乘算误除导致单槽 EV 虚低、刚补完就被未补同款反超踢飞；
     - 若全涉及维度在吃满货架库存 + 全部未来补货后仍远未进入近顶区 (<91% 上限)，
-      走 O(1) 快速路径直接返回原线性公式，对常规局/单测绝对 0.000 零漂移；
+      走 O(1) 快速路径直接返回缩放结果；
     - 一旦可能逼近 92% 近顶衰减区或撞穿 prop_max，逐份推进 sim_p 并以
       `cap_keep_ratio = step_phys / uncapped_phys` 精确扣除撞顶溢出与近顶衰减，
       防止把 2★ 岚山补货槽浪费给买完 1~2 本就会顶穿上限的维度。
     """
-    linear_evs = [
-        raw_base_ev * (1.0 + arashiyama_restock_bonus_pct(cur_r + s, prof) / 100.0)
-        for s in range(1, max_steps + 1)
-    ]
+    meta = get_store_item_meta(int(iid), state) if isinstance(state, dict) else None
+    base_ppa_pct, eff66_pct = (0, 0)
+    base_gain = 0
+    uses_additive_blz = False
+    if isinstance(meta, dict):
+        raw_g_m = meta.get("gain")
+        per_s_m = meta.get("per_stat")
+        if raw_g_m is not None or per_s_m is not None:
+            mode = str(meta.get("mode") or "single")
+            base_gain = int(
+                per_s_m
+                if (mode in ("all_6", "rec_2", "dual_observed") and per_s_m is not None)
+                else (raw_g_m if raw_g_m is not None else (per_s_m or 20))
+            )
+        if isinstance(state, dict) and is_blizzard_chapter(state) and meta.get("uses_store_ppa"):
+            ppa_bucket = int(meta.get("ppa_bucket", 2) or 2)
+            base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, ppa_bucket)
+            if base_gain > 0 and cur_unit_ev is not None and float(cur_unit_ev) > 0.0:
+                uses_additive_blz = True
+
+    if uses_additive_blz:
+        cur_boosted = calc_blizzard_store_boosted(
+            base_gain, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=max(0, int(obs_pct or 0))
+        )
+        if cur_boosted > 0:
+            linear_evs = [
+                float(cur_unit_ev)
+                * (
+                    float(
+                        calc_blizzard_store_boosted(
+                            base_gain,
+                            base_ppa_pct,
+                            eff66_pct=eff66_pct,
+                            extra_pct=arashiyama_restock_bonus_pct(cur_r + s, prof),
+                        )
+                    )
+                    / float(cur_boosted)
+                )
+                for s in range(1, max_steps + 1)
+            ]
+        else:
+            linear_evs = [
+                raw_base_ev * (1.0 + arashiyama_restock_bonus_pct(cur_r + s, prof) / 100.0)
+                for s in range(1, max_steps + 1)
+            ]
+    else:
+        linear_evs = [
+            raw_base_ev * (1.0 + arashiyama_restock_bonus_pct(cur_r + s, prof) / 100.0)
+            for s in range(1, max_steps + 1)
+        ]
     if max_steps <= 0 or raw_base_ev <= 0.0 or not isinstance(state, dict):
         return linear_evs
-    meta = get_store_item_meta(int(iid), state)
     dims = _resolve_shop_stat_dims(meta, state)
     if not dims:
         return linear_evs
@@ -571,17 +622,9 @@ def _sim_arashiyama_restock_step_evs(
     prop_max = state.get("prop_max") or {}
     if not props_in or not prop_max:
         return linear_evs
-
-    raw_g_m = meta.get("gain")
-    per_s_m = meta.get("per_stat")
-    if raw_g_m is None and per_s_m is None:
+    if base_gain <= 0:
         return linear_evs
-    mode = str(meta.get("mode") or "single")
-    base_gain = int(per_s_m if (mode in ("all_6", "rec_2", "dual_observed") and per_s_m is not None) else (raw_g_m if raw_g_m is not None else (per_s_m or 20)))
-    base_ppa_pct, eff66_pct = (0, 0)
-    if is_blizzard_chapter(state) and meta.get("uses_store_ppa"):
-        ppa_bucket = int(meta.get("ppa_bucket", 2) or 2)
-        base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, ppa_bucket)
+
     max_b_pct = arashiyama_restock_bonus_pct(cur_r + max_steps, prof)
     tot_max_pct = base_ppa_pct + eff66_pct + max_b_pct
     max_step_gain = (
@@ -940,6 +983,8 @@ def calc_arashiyama_item_chain_metrics(
             strategy=strategy,
             cur_props=cur_props,
             is_final=is_final,
+            obs_pct=obs_pct,
+            cur_unit_ev=base_unit_ev,
         )
     surv_prob = 1.0
     exp_buys = 0.0
@@ -2628,6 +2673,9 @@ def calc_shop_stat_item_ev(
     rem_trains_override: Optional[int] = None,
     restock_pct_override: Optional[int] = None,
     prop_max_override: Optional[dict] = None,
+    round_num_override: Optional[int] = None,
+    rec_stats_override: Optional[tuple] = None,
+    store_mult_by_tier: Optional[dict] = None,
 ) -> dict:
     """
     计算平日/周末商店纯属性道具 (cat=='stat') 的动态有效属性 EV（复用 calc_stat_gain_ev、商店流物理乘区与雪原 store_ppa）。
@@ -2639,9 +2687,9 @@ def calc_shop_stat_item_ev(
     strat_eff = strategy if strategy is not None else get_default_strategy()
     props_in = dict(cur_props if cur_props is not None else (state.get("props") or {}))
     prop_max = prop_max_override if prop_max_override is not None else (state.get("prop_max") or {})
-    round_num = int(state.get("round", 1) or 1)
+    round_num = int(state.get("round", 1) or 1) if round_num_override is None else int(round_num_override)
     rem_trains_now = get_remaining_trains(state) if rem_trains_override is None else int(rem_trains_override)
-    rec_stats = get_char_rec_stats(state)
+    rec_stats = get_char_rec_stats(state) if rec_stats_override is None else rec_stats_override
 
     mode = meta.get("mode", "single")
     st_id = int(meta.get("stat", 0) or 0)
@@ -2759,13 +2807,18 @@ def calc_shop_stat_item_ev(
         item_tier_st = classify_store_stat_tier(meta)
         # 实机铁证：全能饮料+(1022/31008, +6/项) 触发 1011 羽田/1023 清水升阶为全能饮料++(+10/项)，真实跳幅 +66.7%
         up_jump_ov = 0.67 if (item_tier_st == "mid" and mode == "all_6" and per_stat == 6) else None
-        tot_ev *= calc_store_lineup_mult(
-            state,
-            strat_eff,
-            item_tier_st,
-            is_state_item=False,
-            upgrade_jump_override=up_jump_ov,
-        )
+        if store_mult_by_tier is not None and up_jump_ov is None and item_tier_st in store_mult_by_tier:
+            tot_ev *= store_mult_by_tier[item_tier_st]
+        elif store_mult_by_tier is not None and up_jump_ov is not None and "mid_all6_6" in store_mult_by_tier:
+            tot_ev *= store_mult_by_tier["mid_all6_6"]
+        else:
+            tot_ev *= calc_store_lineup_mult(
+                state,
+                strat_eff,
+                item_tier_st,
+                is_state_item=False,
+                upgrade_jump_override=up_jump_ov,
+            )
 
     ps_cap_delta = int(meta.get("ps_cap_delta", 0) or 0)
     cap_ev_delta, cap_penalty_ev = calc_shop_ps_cap_delta_adjustment(
@@ -2783,18 +2836,41 @@ def calc_shop_stat_item_ev(
     ppa_sfx = f"·加成+{ppa_pct}%" if (ppa_pct > 0 and has_real_ppa_boost) else ""
     if mode == "all_6":
         p_tot = eff_per_stat * max(1, cnt)
-        tag = f"全属性+{p_tot}·实+{real_disp}{ppa_sfx}" if real_disp < raw_tot else f"全属性+{p_tot}·共+{raw_tot}{ppa_sfx}"
+        if real_disp <= 0:
+            tag = f"全属性+{p_tot}·⚠️已满+0"
+        elif real_disp < raw_tot:
+            tag = f"全属性+{p_tot}·实+{real_disp}{ppa_sfx}"
+        else:
+            tag = f"全属性+{p_tot}·共+{raw_tot}{ppa_sfx}"
     elif mode == "rec_1":
-        rec_s = "/".join(STAT_NAMES.get(k, str(k)) for k in rec_stats)
-        tag = f"随机推+{raw_tot}·实均+{real_disp}" if real_disp < raw_tot else f"随机推+{raw_tot}·{rec_s}"
+        full_recs = [STAT_NAMES.get(k, str(k)) for k in rec_stats if props_in.get(k, 200) >= prop_max.get(k, 1600)]
+        if real_disp <= 0:
+            tag = f"随机推+{raw_tot}·⚠️双推已满+0"
+        elif full_recs:
+            tag = f"随机推+{raw_tot}·⚠️{full_recs[0]}满·实均+{real_disp}"
+        elif real_disp < raw_tot:
+            tag = f"随机推+{raw_tot}·实均+{real_disp}"
+        else:
+            rec_s = "/".join(STAT_NAMES.get(k, str(k)) for k in rec_stats)
+            tag = f"随机推+{raw_tot}·{rec_s}"
     elif mode in ("rec_2", "dual_observed"):
         lbl_d = "双推" if mode == "rec_2" else "双维"
-        tag = f"{lbl_d}+{raw_tot}·实+{real_disp}{ppa_sfx}" if real_disp < raw_tot else f"{lbl_d}+{raw_tot}{ppa_sfx}"
+        if real_disp <= 0:
+            tag = f"{lbl_d}+{raw_tot}·⚠️已满+0"
+        elif real_disp < raw_tot:
+            tag = f"{lbl_d}+{raw_tot}·实+{real_disp}{ppa_sfx}"
+        else:
+            tag = f"{lbl_d}+{raw_tot}{ppa_sfx}"
     elif mode == "rand_1":
         tag = f"随机+{raw_tot}·实均+{real_disp}{ppa_sfx}" if real_disp < raw_tot else f"随机+{raw_tot}{ppa_sfx}"
     else:
         st_nm = STAT_NAMES.get(st_id, "属性")
-        tag = f"+{raw_tot}{st_nm}·实+{real_disp}{ppa_sfx}" if real_disp < raw_tot else f"+{raw_tot}{st_nm}{ppa_sfx}"
+        if real_disp <= 0:
+            tag = f"+{raw_tot}{st_nm}·⚠️已满+0"
+        elif real_disp < raw_tot:
+            tag = f"+{raw_tot}{st_nm}·实+{real_disp}{ppa_sfx}"
+        else:
+            tag = f"+{raw_tot}{st_nm}{ppa_sfx}"
 
     if ps_cap_delta != 0:
         cap_tot = ps_cap_delta * max(1, cnt)

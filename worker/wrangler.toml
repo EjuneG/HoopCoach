@@ -8,7 +8,7 @@ GITHUB_REPO = "EjuneG/HoopCoach"
 # （可选）若需开启零隐私日活与官网访客统计，请先执行：
 #   npx wrangler d1 create hoopcoach-stats
 #   npx wrangler d1 execute hoopcoach-stats --remote --file=schema.sql
-# 然后将下方绑定取消注释并填入你的 database_id（或放入本地 wrangler.local.toml）：
+# 然后复制本模板为 wrangler.toml（已加入 .gitignore），取消下方绑定注释并填入你的 database_id：
 # [[d1_databases]]
 # binding = "STATS_DB"
 # database_name = "hoopcoach-stats"

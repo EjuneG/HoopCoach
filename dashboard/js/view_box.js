@@ -1,4 +1,4 @@
-import { POS_ORDER, POS_LABEL, state, hooks } from "./state.js";
+import { state, hooks } from "./state.js";
 import { $, esc, avatarHtml, equipIcoHtml, formatEquipTier, isSnowNote, renderScenarioFactorBadge, stripLeadingFactorFromHighlights, noteTierName, noteTierBadgeHtml, noteTierTextColor, showNoteUndoToast, swapContentSmoothly, bindImeSafeInput, showInlineConfirm } from "./utils.js";
 import { loadCoreData } from "./api.js";
 import {
@@ -441,61 +441,6 @@ function _renderBoxSubTabContent() {
     snowBtn.setAttribute("aria-pressed", state.boxOnlySnow ? "true" : "false");
   }
 
-  if (tab === "gap") {
-    const hasOwnedAny = box.characters.some((c) => c.owned);
-    const visibleChars = box.characters.filter((c) => {
-      if (hasOwnedAny && !c.owned) return false;
-      if (!kw) return true;
-      const compatChar = hooks.getCompatChar?.(c.id);
-      if (compatChar && hooks.charMatchesQuery?.(compatChar, kw)) return true;
-      return `${c.short_name} ${c.show_name} ${c.pos}`.toLowerCase().includes(kw);
-    });
-    if (!visibleChars.length) {
-      host.innerHTML = '<div class="empty-state">未找到匹配的角色</div>';
-      return;
-    }
-    const headHint = !hasOwnedAny
-      ? '<div class="panel-sub" style="margin-bottom:10px">◆ 暂未同步个人角色与笔记池，以下展示全图鉴角色；点击任意角色即可在上方查看通用笔记与毕业器材配装</div>'
-      : "";
-    host.innerHTML = headHint + POS_ORDER.map((pos) => {
-      const items = visibleChars.filter((c) => c.pos === pos).sort((a, b) => b.best_rank - a.best_rank);
-      if (!items.length) return "";
-      return `
-        <div class="gap-pos-group">
-          <div class="gap-pos-label">${POS_LABEL[pos]}（${hasOwnedAny ? `${items.filter((x) => x.has_rainbow_note).length}/${items.length} 有彩笔记` : `共 ${items.length} 人`}）</div>
-          <div class="gap-grid">
-            ${items.map((c) => `
-              <div class="gap-card ${c.has_rainbow_note ? "has-rainbow" : c.own_note_count ? "" : "no-note"} ${Number(c.id) === Number(state.plannerCharId) ? "is-active" : ""}" data-cid="${c.id}">
-                ${avatarHtml(c.head, c.short_name)}
-                <div style="min-width:0;flex:1">
-                  <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-                    <span>${esc(c.short_name)}</span>
-                  </div>
-                  <div style="font-size:11px;color:var(--text-muted)">
-                    ${c.has_rainbow_note ? `<span style="color:${noteTierTextColor(7)};font-weight:700">彩 ${c.best_own_note_score}</span>` :
-                      c.best_own_note_rank ? `<span style="color:${noteTierTextColor(c.best_own_note_rank)};font-weight:600">${esc(noteTierName(c.best_own_note_rank))} ${c.best_own_note_score}</span>` : "点击查通用配装"}
-                  </div>
-                  <div style="font-size:11px;color:var(--text-dim)">最高分 ${c.best_rank || "—"}</div>
-                </div>
-              </div>
-            `).join("")}
-          </div>
-        </div>
-      `;
-    }).join("");
-
-    host.querySelectorAll(".gap-card[data-cid]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const cid = Number(el.dataset.cid);
-        if (el.classList.contains("has-rainbow")) {
-          flashHoloElement(el, false);
-        }
-        if (cid) hooks.openPlannerForChar?.(cid, { manual: true, scrollTop: true });
-      });
-    });
-    return;
-  }
-
   if (tab === "own_notes" || tab === "bor_notes") {
     const src = tab === "own_notes" ? box.own_notes : box.borrowed_notes;
     const filtered = src
@@ -729,37 +674,46 @@ function _renderBoxSubTabContent() {
       const hasF = srcs.includes("friend");
       const hasG = srcs.includes("guild");
       const srcTag = hasF && hasG ? "好友/协会" : (hasG ? "协会" : (hasF ? "好友" : ""));
-      const srcCls = hasG && !hasF ? "badge badge-borrow-guild" : "badge";
       const rawFr = String(n.friend || "").trim();
       const isFp = rawFr.startsWith("v_nick_");
       const dispFr = isFp ? `待识名#${rawFr.slice(7, 11)}` : (rawFr || "好友");
       const tipAttr = isFp
         ? ` title="${esc(`视觉指纹槽位 (${rawFr})：当前环境未识出昵称文本，重扫或借卡上场一次后自动替换为真名`)}"`
         : "";
-      return `<span class="badge ${isFp ? "badge-muted" : "badge-gold"}"${tipAttr}>${esc(dispFr)}</span>${srcTag ? ` <span class="${srcCls}">${esc(srcTag)}</span>` : ""}`;
+      return `<span class="box-borrow-cell">${srcTag ? `<span class="box-borrow-src">${esc(srcTag)}</span>` : ""}<span class="box-borrow-friend${isFp ? " is-fp" : ""}"${tipAttr}>${esc(dispFr)}</span></span>`;
+    };
+    const renderTableHighlightChips = (n) => {
+      const factorBadge = renderScenarioFactorBadge(n.sp_kind, n.sp_star, { compact: true });
+      const cleanHl = stripLeadingFactorFromHighlights(n.highlights, n.sp_kind);
+      const tokens = String(cleanHl || "").split(/\s*[·|]\s*/).filter(Boolean);
+      if (!factorBadge && !tokens.length) {
+        return '<span class="box-hl-empty">—</span>';
+      }
+      const chipsHtml = tokens.map((tok) => {
+        const isSnowTok = tok.includes("雪原");
+        const cleanTok = tok.replace(/^✨\s*/, "");
+        return `<span class="note-clause-chip${isSnowTok ? " is-snow" : ""}">${esc(cleanTok)}</span>`;
+      }).join("");
+      return `<div class="box-note-clauses">${factorBadge}${chipsHtml}</div>`;
     };
     const archiveTip = tab === "bor_notes" ? "标记好友已换下并归档" : "标记已分解/不再使用并归档";
     host.innerHTML = noteToolbarHtml + `
       <div class="table-wrap">
-        <table class="data-table">
+        <table class="data-table box-notes-table">
           <thead>
-            <tr><th>球员</th><th>品质</th><th>总分</th>${tab === "bor_notes" ? "<th>好友</th>" : ""}<th>词条亮点</th><th>来源</th><th>操作</th></tr>
+            <tr><th>球员</th><th>品质</th><th>总分</th>${tab === "bor_notes" ? "<th>助战来源</th>" : ""}<th>词条亮点</th><th>来源</th><th>操作</th></tr>
           </thead>
           <tbody>
             ${filtered.slice(0, 60).map((n) => {
               const isRainbow = Number(n.rank || 0) >= 7;
-              const factorBadge = renderScenarioFactorBadge(n.sp_kind, n.sp_star, { compact: true });
-              const cleanHl = stripLeadingFactorFromHighlights(n.highlights, n.sp_kind);
-              const hlCellHtml = factorBadge
-                ? `<span style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">${factorBadge}${cleanHl ? `<span>${esc(cleanHl)}</span>` : ""}</span>`
-                : esc(n.highlights || "—");
+              const hlCellHtml = renderTableHighlightChips(n);
               return `
               <tr class="${isRainbow ? "note-row-rainbow" : ""}" data-note-id="${esc(n.note_id)}" data-aid="${Number(n.actor_id || 0)}">
                 <td style="display:flex;align-items:center;gap:8px">${avatarHtml(n.head, n.actor_name, "avatar-sm")}<strong>${esc(n.actor_name)}</strong> <span style="color:var(--text-dim)">${esc(n.pos)}</span></td>
-                <td class="${isRainbow ? "note-tier-holo-cell" : ""}">${noteTierBadgeHtml(n.rank) || '<span class="badge badge-muted">—</span>'}</td>
-                <td style="font-weight:700">${n.score}</td>
+                <td class="box-note-tier-cell${isRainbow ? " note-tier-holo-cell" : ""}">${noteTierBadgeHtml(n.rank) || '<span class="box-hl-empty">—</span>'}</td>
+                <td class="box-note-score-cell">${n.score}</td>
                 ${tab === "bor_notes" ? `<td>${formatBorrowFriendCell(n)}</td>` : ""}
-                <td style="color:var(--text-muted);font-size:12px">${hlCellHtml}</td>
+                <td>${hlCellHtml}</td>
                 <td>${formatOriginCell(n)}</td>
                 <td>
                   <span class="note-row-ops">
@@ -1028,11 +982,11 @@ function _renderBoxSubTabContent() {
     const listHtml = !allEq.length
       ? '<div class="empty-state">暂未同步个人器材池；可点上方「跟拍对齐」或「＋ 补录/纠偏」快速入库</div>'
       : `
-      <div class="equip-loadout-list">
+      <div class="equip-loadout-list box-equips-list">
         ${allEq.map((e) => {
-          const statusText = e.is_borrow
-            ? (e.borrow_friend ? `常用借卡 · ${e.borrow_friend}` : "常用借卡")
-            : (e.rarity && e.rarity !== "SSR" ? `自有 ${e.rarity}` : "自有");
+          const awakeNum = Number(e.awake_level || 0);
+          const borrowLabel = e.borrow_friend ? `常用借卡 · ${e.borrow_friend}` : "常用借卡";
+          const rarityPrefix = (!e.is_borrow && e.rarity && e.rarity !== "SSR") ? `${e.rarity} · ` : "";
           const tierLabel = formatEquipTier(e.community_tier, e.stat_tier);
           const opsHtml = state.online ? (
             e.is_borrow
@@ -1058,22 +1012,29 @@ function _renderBoxSubTabContent() {
           const isLamp = Number(e.cfg_id) === 11010;
           const isLegacy = Number(e.cfg_id) === 11004;
           const seasonBadge = isLamp
-            ? '<span class="badge badge-ice" title="雪原剧本T0核心协助卡：3★解锁3/6/9建筑九宫格馈赠">❄️ 雪原核心</span>'
-            : (isLegacy ? '<span class="badge badge-legacy-sp" title="东部老剧本专属协助卡，雪原育成请改带薪火之灯">旧赛季</span>' : "");
+            ? '<span class="badge badge-ice badge-compact" title="雪原剧本T0核心协助卡：3★解锁3/6/9建筑九宫格馈赠">❄️ 雪原核心</span>'
+            : (isLegacy ? '<span class="equip-quiet-tag" title="东部老剧本专属协助卡，雪原育成请改带薪火之灯">旧赛季</span>' : "");
+          const progressHtml = e.is_borrow
+            ? `<span class="badge badge-equip-borrow badge-compact">${esc(borrowLabel)}</span><span class="equip-stat-meta">Lv.${e.level} · ${e.break_level}破 · ${awakeNum}觉</span>`
+            : `<span class="equip-stat-meta">${esc(rarityPrefix)}Lv.${e.level} · ${e.break_level}破</span><span class="equip-awake-tag${awakeNum >= 3 ? " is-high" : ""}">${awakeNum}觉</span>`;
+          const rawSummary = String(e.skill_summary || "").replace(/[\(（]cfg_id=\d+[\)）]/gi, "").trim();
+          const skillLine = e.skill_name
+            ? (rawSummary ? `${e.skill_name}：${rawSummary}` : e.skill_name)
+            : "";
           return `
             <div class="equip-row-card ${e.is_borrow ? "borrow" : ""} ${e.manual_override ? "is-manual" : ""} ${isLamp ? "is-lamp-core" : ""} ${isLegacy ? "is-legacy-equip" : ""}">
               ${equipIcoHtml(e.icon, e.name, "", e.cfg_id)}
               <div class="equip-row-info">
                 <div class="equip-row-title">
                   <span>${esc(e.name)}</span>
-                  ${e.preferred_training ? `<span class="badge">${esc(e.preferred_training)}</span>` : ""}
+                  ${e.preferred_training ? `<span class="equip-type-text">${esc(e.preferred_training)}</span>` : ""}
                   ${seasonBadge}
-                  <span class="badge ${e.is_borrow ? "badge-gold" : "badge-blue"}">${esc(statusText)} · Lv.${e.level} · ${e.break_level}破 · ${e.awake_level}觉</span>
-                  ${tierLabel && !isLegacy ? `<span class="badge">${esc(tierLabel)}</span>` : ""}
-                  ${e.needs_verify ? `<span class="badge" style="opacity:.82" title="${esc(e.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>` : ""}
-                  ${e.manual_override ? '<span class="badge badge-purple">手动纠偏</span>' : ""}
+                  ${progressHtml}
+                  ${tierLabel && !isLegacy ? `<span class="equip-quiet-tag">${esc(tierLabel)}</span>` : ""}
+                  ${e.needs_verify ? `<span class="equip-quiet-tag" title="${esc(e.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>` : ""}
+                  ${e.manual_override ? '<span class="equip-quiet-tag is-manual-tag" title="已手动调整练度或归属">手动纠偏</span>' : ""}
                 </div>
-                ${e.skill_name ? `<div class="equip-row-sub">${esc(e.skill_name)}：${esc(e.skill_summary)}</div>` : ""}
+                ${skillLine ? `<div class="equip-row-sub" title="${esc(skillLine)}">${esc(skillLine)}</div>` : ""}
               </div>
               ${opsHtml}
             </div>
@@ -1092,8 +1053,8 @@ function _renderBoxSubTabContent() {
               <div class="equip-row-info">
                 <div class="equip-row-title">
                   <span>${esc(e.name)}</span>
-                  ${e.preferred_training ? `<span class="badge">${esc(e.preferred_training)}</span>` : ""}
-                  <span class="badge">未拥有（手动排除）</span>
+                  ${e.preferred_training ? `<span class="equip-type-text">${esc(e.preferred_training)}</span>` : ""}
+                  <span class="equip-quiet-tag">未拥有 · 手动排除</span>
                 </div>
               </div>
               ${state.online ? `

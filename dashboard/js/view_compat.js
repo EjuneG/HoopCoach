@@ -396,8 +396,27 @@ function _renderCompatLoadingState(msgHtml) {
   if (brEl) brEl.innerHTML = msgHtml;
 }
 
+function _reconcileCompatSlotsWithPool() {
+  if (!state.compat) return;
+  for (const key of ["compatSlotA", "compatSlotB"]) {
+    const sl = state[key];
+    if (sl && sl.mode === "note" && sl.note && sl.note.note_id) {
+      const fresh = findCompatNoteById(sl.note.note_id);
+      if (fresh) {
+        sl.note = fresh;
+      } else {
+        state[key] = null;
+      }
+    }
+  }
+  if (state.compatRevType === "note" && state.compatRevNoteId && !findCompatNoteById(state.compatRevNoteId)) {
+    state.compatRevNoteId = "";
+  }
+}
+
 function _finishEnsureCompatReady() {
   if (!state.compat) return;
+  _reconcileCompatSlotsWithPool();
   if (_pendingCompatCombo && Number(_pendingCompatCombo.charId) === Number(state.compatCoreId)) {
     const pending = _pendingCompatCombo;
     _pendingCompatCombo = null;

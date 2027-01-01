@@ -293,6 +293,16 @@ function sanitizeText(text) {
   out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "<REDACTED_TOKEN>");
   out = out.replace(/\bsk-[A-Za-z0-9_\-]{16,}\b/g, "<REDACTED_KEY>");
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._\-]{16,}/gi, "$1<REDACTED>");
+  out = out.replace(/\bob_[A-Za-z0-9_.\-]{4,64}\b/g, "ob_<UID>");
+  out = out.replace(/\bv_nick_[0-9a-fA-F]{6,}\b/g, "v_nick_<REDACTED>");
+  out = out.replace(
+    /((?:\\?["'])?(?:passphrase|account_uid_override|account_uid|auth_token|api_key|x-api-key|crowd_dict_install_salt|feedback_app_key|role_name|friend_name|nick_name|nickname)(?:\\?["'])?\s*[:=]\s*\\?["'])([^"'\\\r\n]+)(\\?["'])/gi,
+    "$1<REDACTED_SECRET>$3"
+  );
+  out = out.replace(
+    /((?:\\?["'])?(?:passphrase|account_uid_override|account_uid|auth_token|api_key|x-api-key|crowd_dict_install_salt|feedback_app_key|role_name|friend_name|nick_name|nickname)(?:\\?["'])?\s*[:=]\s*)([^\s"'\\\r\n,}]+)/gi,
+    "$1<REDACTED_SECRET>"
+  );
   return out;
 }
 
@@ -831,8 +841,9 @@ function extractClientVersionFromUserAgent(userAgent) {
 function buildIssueBody(payload, catMeta, { imageUrl = "", userAgent = "" } = {}) {
   const desc = clipText(payload.description, 4000) || "（未填写详细描述）";
   const envMd = clipText(payload.env_markdown, 4000);
-  const stateSnap = clipText(payload.state_snapshot, 10000);
-  const compactLog = clipText(payload.compact_log, 30000);
+  const stateSnap = clipText(payload.state_snapshot, 14000);
+  const scanDiag = clipText(payload.scan_diag, 8500);
+  let compactLog = clipText(payload.compact_log, 30000);
   const runtimeErr = clipText(payload.runtime_error, 6000);
   const contact = clipText(payload.reporter_note, 120);
   const sourceLabel = formatFeedbackSource(payload.source);
@@ -859,12 +870,27 @@ function buildIssueBody(payload, catMeta, { imageUrl = "", userAgent = "" } = {}
       `<details>\n<summary>🧠 实时内存状态快照 (state_snapshot.json)</summary>\n\n\`\`\`json\n${stateSnap}\n\`\`\`\n</details>`
     );
   }
+  if (scanDiag) {
+    sections.push(
+      `<details>\n<summary>🔍 扫描 / 资产池 / 词典脱敏体检 (scan_diag.json)</summary>\n\n\`\`\`json\n${scanDiag}\n\`\`\`\n</details>`
+    );
+  }
   if (runtimeErr) {
     sections.push(
       `<details>\n<summary>⚠️ 客户端运行异常日志 (runtime_error.log)</summary>\n\n\`\`\`text\n${runtimeErr}\n\`\`\`\n</details>`
     );
   }
   if (compactLog) {
+    // 优先在精简日志块内按总预算优雅收窄（保留头 25% + 尾 75%），避免总正文截断破坏上方 JSON 与 <details> 闭合
+    const prefixBody = sections.join("\n\n");
+    const logWrapperOverhead = 140;
+    const availForLog = MAX_BODY_CHARS - prefixBody.length - logWrapperOverhead;
+    if (availForLog >= 1200 && compactLog.length > availForLog) {
+      const headLen = Math.max(300, Math.floor(availForLog * 0.25));
+      const tailLen = Math.max(600, availForLog - headLen - 80);
+      const omitted = Math.max(1, compactLog.length - headLen - tailLen);
+      compactLog = `${compactLog.slice(0, headLen)}\n... [Worker按总预算省略中间 ${omitted} 字符] ...\n${compactLog.slice(-tailLen)}`;
+    }
     sections.push(
       `<details>\n<summary>📜 本局精简脱敏日志 (已剥离 Unity 堆栈)</summary>\n\n\`\`\`text\n${compactLog}\n\`\`\`\n</details>`
     );

@@ -473,6 +473,48 @@ class TestSkillAdvisorV2DualMode(unittest.TestCase):
         self.assertEqual(m_masaki_blk[210400]["offense_fit"], "mismatch")
         self.assertIn("矮个盖帽慎选", m_masaki_blk[210400]["reason"])
 
+    def test_jiying_suofang_catalog_and_baishin_zone_mismatch(self):
+        # 2027-01-01 实机详情截图 + 上游 skills.json：13004 黑星瑜伽垫上位金技 210465 疾影锁防入库
+        # 1) 词条与上下位覆盖链：210464 快速锁防 <-> 210465 疾影锁防
+        e464 = sa.get_base_skill_entry(210464)
+        e465 = sa.get_base_skill_entry(210465)
+        self.assertIsNotNone(e464)
+        self.assertIsNotNone(e465)
+        self.assertEqual(e465.get("name"), "疾影锁防")
+        self.assertEqual(e465.get("rarity"), "金")
+        self.assertEqual(e465.get("quality"), 2)
+        self.assertEqual(e465.get("skill_group"), 210464)
+        self.assertEqual(e465.get("replaces_skill_ids"), [210464])
+        self.assertEqual(e465.get("net_score_delta_on_upgrade"), 25)
+        self.assertEqual(e464.get("replaced_by_skill_ids"), [210465])
+        self.assertEqual(e465.get("preferred_roles"), ["防守者"])
+        self.assertEqual(e465.get("preferred_style"), "速度")
+
+        # 2) 外线纯 PG 白神(1045) 面对 [后段稳固 210418, 疾影锁防 210465, 看破擅长(白) 210376]：
+        #    双模式下疾影锁防均不得靠「契合速度流」反超稳定通用金 后段稳固；
+        #    combat 标 mismatch「外线内防空转」；score 模式跨品质仍压白技保 +50 总评。
+        m_combat = self._eval_map(1045, [210418, 210465, 210376], skill_mode="combat")
+        self.assertEqual(m_combat[210465]["offense_fit"], "mismatch")
+        self.assertIn("外线内防空转", m_combat[210465]["reason"])
+        self.assertNotIn("契合速度流", m_combat[210465]["reason"])
+        self.assertGreater(m_combat[210418]["score"], m_combat[210465]["score"])
+
+        m_score = self._eval_map(1045, [210418, 210465, 210376], skill_mode="score")
+        self.assertIn("内防偏窄", m_score[210465]["reason"])
+        self.assertGreater(m_score[210418]["score"], m_score[210465]["score"])
+        self.assertGreater(m_score[210465]["score"], m_score[210376]["score"])
+
+        # 3) 已学 210464 快速锁防时，210465 疾影锁防正确识别覆盖下位（净评 +25）
+        res_upg = sa.evaluate_skill_choices(
+            1045,
+            [{"skill_id": 210465}, {"skill_id": 210418}, {"skill_id": 210376}],
+            learned_skills={210464},
+            skill_mode="combat",
+        )
+        by_id = {r["skill_id"]: r for r in res_upg}
+        self.assertTrue(by_id[210465]["upgrades_learned"])
+        self.assertIn("覆盖下位(净评+25)", by_id[210465]["reason"])
+
     def test_shando_style_card_and_dual_restricted_stance_invariants(self):
         # 2026-12-01 实机截图复现 & 79 场回放校准：
         # 1) 闪堂(1007 速度型) 面对 [速度强势 210325, 千锤百炼 210427, 转体上篮 210396]：双模式均为 速度强势 稳居第 1

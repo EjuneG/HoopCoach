@@ -45,7 +45,7 @@ from .shop_core import (
     calc_hinata_buy3_rebate,
     calc_recommended_free_store_qty,
     calc_shop_bond_item_ev,
-    calc_shop_ps_cap_delta_adjustment,
+    calc_shop_stat_item_ev,
     calc_shop_stat_tie_score,
     can_item_consume_arashiyama_slot,
     estimate_potion_stat_ev,
@@ -225,10 +225,13 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
         {
             "low": calc_store_lineup_mult(state, strategy, item_tier="low", is_state_item=False),
             "mid": calc_store_lineup_mult(state, strategy, item_tier="mid", is_state_item=False),
+            "mid_all6_6": calc_store_lineup_mult(
+                state, strategy, item_tier="mid", is_state_item=False, upgrade_jump_override=0.67
+            ),
             "high": calc_store_lineup_mult(state, strategy, item_tier="high", is_state_item=False),
         }
         if arch_key_shop == "store"
-        else {"low": 1.0, "mid": 1.0, "high": 1.0}
+        else {"low": 1.0, "mid": 1.0, "mid_all6_6": 1.0, "high": 1.0}
     )
     # 纯属性直购书/饮料无跨周复利，延后至 W6/R48 清仓收益等价且保留全周期流动性期权（防 W1~W5 提前烧钱击穿 #82 彩蛋底仓或平日药/Buff 预算）；
     # 仅在 W6 溢出清仓期、商店流 (arch_shop_stat_buy) 或 W4~W5 持有周六 +80/+110 印钞机时纳入常规周末商店投资候选（仍受非线性 keep_gold_ev 严格把关）。
@@ -248,197 +251,21 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
 
     def eval_shop_stat_item(iid: int, cnt: int, cur_props: dict) -> dict:
         """
-        基于当前六维属性 cur_props 与上限 prop_max，计算购买 cnt 件商店属性道具 iid 的：
-        - 真实入账属性点 real_gain（雪原先乘 store_ppa + store_extra_effect_pct 再扣除 >=1200 折半与触顶归零）
-        - 动态有效属性当量 ev
-        - 购买后的递推属性字典 next_props
-        - 精确展示标签 tag
+        基于当前六维属性 cur_props 与上限 prop_max，单源委托 calc_shop_stat_item_ev 计算购买 cnt 件商店属性道具 iid 的：
+        真实入账属性点 real_gain、动态有效属性当量 ev、递推属性字典 next_props 与精确展示标签 tag。
         """
-        meta = get_store_item_meta(iid, state)
-        if not meta:
-            return {"ev": 0.0, "real_gain": 0.0, "raw_gain": 0, "next_props": dict(cur_props), "tag": ""}
-        mode = meta.get("mode", "single")
-        st_id = int(meta.get("stat", 0) or 0)
-        raw_gain_val = meta.get("gain")
-        raw_per_stat_val = meta.get("per_stat")
-        if raw_gain_val is None and raw_per_stat_val is None:
-            return {"ev": 0.0, "real_gain": 0.0, "raw_gain": 0, "next_props": dict(cur_props), "tag": "数值待核验"}
-        raw_per = int(raw_gain_val if raw_gain_val is not None else (raw_per_stat_val or 20))
-        per_stat = int(raw_per_stat_val if raw_per_stat_val is not None else raw_per)
-        base_ppa_pct, eff66_pct = (0, 0)
-        if is_bliz_shop and meta.get("uses_store_ppa"):
-            ppa_bucket = int(meta.get("ppa_bucket", 2) or 2)
-            base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, ppa_bucket)
-        ppa_pct = base_ppa_pct + eff66_pct
-        restock_pct = get_shelf_item_restock_effect_pct(int(iid), state)
-        eff_ppa_tot = base_ppa_pct + eff66_pct + restock_pct
-        eff_raw_per = (
-            calc_blizzard_store_boosted(raw_per, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=restock_pct)
-            if eff_ppa_tot > 0
-            else raw_per
+        return calc_shop_stat_item_ev(
+            iid,
+            state,
+            strategy,
+            cur_props=cur_props,
+            cnt=cnt,
+            rem_trains_override=rem_trains_now,
+            prop_max_override=prop_max,
+            round_num_override=round_num,
+            rec_stats_override=rec_stats,
+            store_mult_by_tier=store_mult_by_tier,
         )
-        eff_per_stat = (
-            calc_blizzard_store_boosted(per_stat, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=restock_pct)
-            if eff_ppa_tot > 0
-            else per_stat
-        )
-        sim_p = dict(cur_props)
-        tot_ev = 0.0
-        tot_real = 0.0
-
-        for _ in range(max(1, cnt)):
-            if mode == "all_6":
-                for k in range(101, 107):
-                    ev_k, real_k = calc_stat_gain_ev(
-                        k, eff_per_stat, sim_p, prop_max, strategy, round_num, True, rem_trains_now
-                    )
-                    if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(
-                            per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
-                            eff66_pct=eff66_pct, extra_pct=restock_pct,
-                        )
-                    tot_ev += ev_k
-                    tot_real += real_k
-                    sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
-            elif mode == "rec_2":
-                for k in rec_stats:
-                    ev_k, real_k = calc_stat_gain_ev(
-                        k, eff_per_stat, sim_p, prop_max, strategy, round_num, True, rem_trains_now
-                    )
-                    if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(
-                            per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
-                            eff66_pct=eff66_pct, extra_pct=restock_pct,
-                        )
-                    tot_ev += ev_k
-                    tot_real += real_k
-                    sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
-            elif mode == "dual_observed":
-                obs_dims = tuple(int(x) for x in (meta.get("observed_stats") or rec_stats[:2]))
-                for k in obs_dims:
-                    ev_k, real_k = calc_stat_gain_ev(
-                        k, eff_per_stat, sim_p, prop_max, strategy, round_num, True, rem_trains_now
-                    )
-                    if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(
-                            per_stat, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
-                            eff66_pct=eff66_pct, extra_pct=restock_pct,
-                        )
-                    tot_ev += ev_k
-                    tot_real += real_k
-                    sim_p[k] = min(prop_max.get(k, 1600), sim_p.get(k, 200) + real_k)
-            elif mode == "rec_1":
-                ev_sum = 0.0
-                real_sum = 0.0
-                step_reals = {}
-                for k in rec_stats:
-                    ev_k, real_k = calc_stat_gain_ev(
-                        k, eff_raw_per, sim_p, prop_max, strategy, round_num, True, rem_trains_now
-                    )
-                    if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(
-                            raw_per, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
-                            eff66_pct=eff66_pct, extra_pct=restock_pct,
-                        )
-                    ev_sum += 0.5 * ev_k
-                    real_sum += 0.5 * real_k
-                    step_reals[k] = real_k
-                tot_ev += ev_sum
-                tot_real += real_sum
-                for k, rk in step_reals.items():
-                    sim_p[k] = min(prop_max.get(k, 1600), int(round(sim_p.get(k, 200) + 0.5 * rk)))
-            elif mode == "rand_1":
-                ev_sum = 0.0
-                real_sum = 0.0
-                for k in range(101, 107):
-                    ev_k, real_k = calc_stat_gain_ev(
-                        k, eff_raw_per, sim_p, prop_max, strategy, round_num, True, rem_trains_now
-                    )
-                    if is_bliz_shop and eff_ppa_tot > 0:
-                        real_k = apply_blizzard_ppa(
-                            raw_per, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
-                            eff66_pct=eff66_pct, extra_pct=restock_pct,
-                        )
-                    ev_sum += ev_k / 6.0
-                    real_sum += real_k / 6.0
-                tot_ev += ev_sum
-                tot_real += real_sum
-            else:
-                ev_k, real_k = calc_stat_gain_ev(
-                    st_id, eff_raw_per, sim_p, prop_max, strategy, round_num, True, rem_trains_now
-                )
-                if is_bliz_shop and eff_ppa_tot > 0:
-                    real_k = apply_blizzard_ppa(
-                        raw_per, base_ppa_pct, sim_p.get(st_id, 200), prop_cap=prop_max.get(st_id, 1600),
-                        eff66_pct=eff66_pct, extra_pct=restock_pct,
-                    )
-                tot_ev += ev_k
-                tot_real += real_k
-                sim_p[st_id] = min(prop_max.get(st_id, 1600), sim_p.get(st_id, 200) + real_k)
-
-        if arch_key_shop == "store":
-            item_tier_s = classify_store_stat_tier(meta)
-            tot_ev *= store_mult_by_tier[item_tier_s]
-
-        ps_cap_delta = int(meta.get("ps_cap_delta", 0) or 0)
-        cap_ev_delta, cap_penalty_ev = calc_shop_ps_cap_delta_adjustment(
-            ps_cap_delta, cnt, state, strategy, rem_trains_now
-        )
-        tot_ev += cap_ev_delta
-
-        raw_tot = (eff_per_stat * 6 if mode == "all_6" else (eff_per_stat * 2 if mode in ("rec_2", "dual_observed") else eff_raw_per)) * max(1, cnt)
-        real_disp = int(round(tot_real)) if abs(tot_real - round(tot_real)) < 0.05 else round(tot_real, 1)
-        ppa_sfx = f"·加成+{ppa_pct}%" if ppa_pct > 0 else ""
-        if mode == "all_6":
-            p_tot = eff_per_stat * max(1, cnt)
-            if real_disp <= 0:
-                tag = f"全属性+{p_tot}·⚠️已满+0"
-            elif real_disp < raw_tot:
-                tag = f"全属性+{p_tot}·实+{real_disp}{ppa_sfx}"
-            else:
-                tag = f"全属性+{p_tot}·共+{raw_tot}{ppa_sfx}"
-        elif mode == "rec_1":
-            full_recs = [STAT_NAMES.get(k, str(k)) for k in rec_stats if cur_props.get(k, 200) >= prop_max.get(k, 1600)]
-            if real_disp <= 0:
-                tag = f"随机推+{raw_tot}·⚠️双推已满+0"
-            elif full_recs:
-                tag = f"随机推+{raw_tot}·⚠️{full_recs[0]}满·实均+{real_disp}"
-            elif real_disp < raw_tot:
-                tag = f"随机推+{raw_tot}·实均+{real_disp}"
-            else:
-                rec_s = "/".join(STAT_NAMES.get(k, str(k)) for k in rec_stats)
-                tag = f"随机推+{raw_tot}·{rec_s}"
-        elif mode in ("rec_2", "dual_observed"):
-            lbl_d = "双推" if mode == "rec_2" else "双维"
-            if real_disp <= 0:
-                tag = f"{lbl_d}+{raw_tot}·⚠️已满+0"
-            elif real_disp < raw_tot:
-                tag = f"{lbl_d}+{raw_tot}·实+{real_disp}{ppa_sfx}"
-            else:
-                tag = f"{lbl_d}+{raw_tot}{ppa_sfx}"
-        elif mode == "rand_1":
-            tag = f"随机+{raw_tot}·实均+{real_disp}{ppa_sfx}" if real_disp < raw_tot else f"随机+{raw_tot}{ppa_sfx}"
-        else:
-            st_nm = STAT_NAMES.get(st_id, "属性")
-            if real_disp <= 0:
-                tag = f"+{raw_tot}{st_nm}·⚠️已满+0"
-            elif real_disp < raw_tot:
-                tag = f"+{raw_tot}{st_nm}·实+{real_disp}{ppa_sfx}"
-            else:
-                tag = f"+{raw_tot}{st_nm}{ppa_sfx}"
-
-        if ps_cap_delta != 0:
-            cap_tot = ps_cap_delta * max(1, cnt)
-            tag += f"·上限{cap_tot:+d}"
-
-        return {
-            "ev": round(tot_ev, 1),
-            "real_gain": tot_real,
-            "raw_gain": raw_tot,
-            "next_props": sim_p,
-            "tag": tag,
-            "ps_cap_penalty": round(cap_penalty_ev, 1),
-        }
 
     exp_r_shop = infer_exp_round(state)
     _wk_day_shop = int(ctx.get("wk_day", state.get("weekend_day", 1)) or 1)
@@ -1996,6 +1823,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
     return {
         "keep_gold_ev": keep_gold_ev,
         "v_ps_delta": v_ps_delta,
+        "eval_shop_stat_item": eval_shop_stat_item,
         "w_mates": w_mates,
         "sels": sels,
         "gashapons": gashapons,

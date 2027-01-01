@@ -1117,6 +1117,60 @@ class TestDashboardCompatibility(unittest.TestCase):
             self.assertEqual(len(eng.get_overview()["runs"]), 1)
             self.assertTrue(os.path.isfile(snap_js))
 
+    def test_guild_empty_sweep_refreshes_compat_and_frontend_guards(self) -> None:
+        """Issue #70：0 达标卡权威核销同步刷新 /api/compatibility，且前端指纹含 borrow_sources、compat 重载会清理已删槽位。"""
+        import note_advisor as na
+
+        with isolated_dashboard_env(prefix="hc_guild_empty_sweep_") as env:
+            with open(env.note_pool_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "owned_actors": [1002, 1007],
+                        "own_notes": {},
+                        "borrowed_notes": {
+                            "990001": {
+                                "note_id": 990001, "actor_id": 1007, "actor_name": "闪堂",
+                                "rank": 7, "score": 650, "friend": "旧协会佬",
+                                "borrow_sources": ["guild"], "precision_layer": "log_gt",
+                            },
+                            "990002": {
+                                "note_id": 990002, "actor_id": 1002, "actor_name": "希雅",
+                                "rank": 7, "score": 640, "friend": "双栖佬",
+                                "borrow_sources": ["friend", "guild"], "precision_layer": "log_gt",
+                            },
+                        },
+                        "archived_ids": [],
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            eng = ds.DashboardEngine()
+            before = eng.get_compatibility_data()
+            self.assertEqual(len(before["borrowed_notes"]), 2)
+
+            res = na.merge_visual_note_scan(
+                [],
+                bucket="guild",
+                authoritative_sweep=True,
+                allow_empty_sweep=True,
+                pool_file=env.note_pool_path,
+                sweep_date="2027-01-01",
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["authoritative_sweep"])
+            eng.invalidate_caches()
+            after = eng.get_compatibility_data()
+            self.assertEqual(len(after["borrowed_notes"]), 1)
+            self.assertEqual(after["borrowed_notes"][0]["note_id"], "990002")
+            self.assertEqual(after["borrowed_notes"][0]["borrow_sources"], ["friend"])
+
+        with open(os.path.join(ROOT_DIR, "dashboard", "js", "api.js"), "r", encoding="utf-8") as f:
+            api_js = f.read()
+        self.assertIn("borrow_sources", api_js)
+        with open(os.path.join(ROOT_DIR, "dashboard", "js", "view_compat.js"), "r", encoding="utf-8") as f:
+            compat_js = f.read()
+        self.assertIn("_reconcileCompatSlotsWithPool", compat_js)
+
     def test_snow_exp_note_advisor_dual_track_and_hud_pill(self) -> None:
         """雪原的历练：同档计价 + kind='snow_exp' 双轨标签 + 混搭/纯雪原 HUD 贴纸渲染零异常。"""
         import note_advisor as na

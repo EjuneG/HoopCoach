@@ -35,9 +35,11 @@ from .primitives import (
     has_doumeki_in_lineup,
     has_doumeki_star2,
     is_non_crit_equip,
+    is_regular_w1_w5_friday,
     is_store_item_buyable,
 )
 from .strategy import (
+    build_turn_context,
     calc_lineup_ps_passive_turn_ev,
     calc_lineup_teammate_ev,
     fast_strategy_archetype,
@@ -610,19 +612,14 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
         else 0
     )
     cur_ps = state.get("ps", 130)
-    bliz_cid_tr = int(state.get("chapter_cfg_id", 5) or 5) if is_bliz else 5
+    ev_tctx = build_turn_context(state, strategy, is_sat_train=is_sat_train, exp_round=exp_r_now)
     is_last_train = (
         blizzard_is_final_train(state, exp_r_now, round_num)
         if is_bliz
         else ((exp_r_now >= 48) if has_dm else (exp_r_now >= 46 if exp_r_now > 0 else round_num >= 28))
     )
-    _fri_set_dm = (5, 12, 19, 26, 33, 40) if (is_bliz and bliz_cid_tr == 7) else (5, 12, 19, 26, 33, 40, 46)
-    is_fri_before_sat_dm = (not is_sat_train) and has_dm and (exp_r_now in _fri_set_dm)
-    is_week_last_train = True if is_sat_train else (
-        ((exp_r_now == 40) if (is_bliz and bliz_cid_tr == 7) else (exp_r_now == 46))
-        if has_dm
-        else (exp_r_now in _fri_set_dm)
-    )
+    is_fri_before_sat_dm = ev_tctx.is_fri_before_sat_dm
+    is_week_last_train = ev_tctx.is_week_last_train
     ps_passive_info = calc_lineup_ps_passive_turn_ev(state, strategy)
     lineup_ps_thresh = ps_passive_info["thresh"]
     thresh_label = ps_passive_info["label"]
@@ -965,7 +962,7 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
         if (
             fri_floor > 0
             and not is_sat_train
-            and exp_r_now in (5, 12, 19, 26, 33)
+            and is_regular_w1_w5_friday(exp_r_now)
             and sat_ps_est < 50
         ):
             arch_key_tr, _, _ = fast_strategy_archetype(strategy)
@@ -1123,8 +1120,10 @@ def score_weekday_rest_candidate(
     effective_cap = max(65, ps_cap_rest - int(next_heal * 0.75) - fri_camp_heal_r)
     eff_ps = min(exp_gain, max(0, effective_cap - ps))
     over_ps = max(0, exp_gain - eff_ps)
-    bliz_cid_r = int(state.get("chapter_cfg_id", 5) or 5) if is_bliz else 5
-    is_week_last_r = exp_r_now in ((5, 12, 19, 26, 33, 40) if (is_bliz and bliz_cid_r == 7) else (5, 12, 19, 26, 33, 40, 46))
+    ev_tctx_r = build_turn_context(state, strategy, exp_round=exp_r_now)
+    # 刻意不按 has_dm 放开周五：百目鬼周五已由训练侧 sat_risk_ev 统一计入次日周六加训低体风险，
+    # 休息侧若再叠 rest_passive_rescue 会造成双计（下方 has_dm 仅在周一～周四计入周六剩余连训天数）。
+    is_week_last_r = ev_tctx_r.is_week_last_weekday
     # 雪原下取消 6 号意识 0% 失败率写死（实测 ps=28 出现 13%、ps=22 出现 22%）
     high_fail_cnt = sum(1 for c in cmds if (is_bliz or c["idx"] != 6) and c["fail_rate"] >= 15)
     is_bliz_choice_rescue = False

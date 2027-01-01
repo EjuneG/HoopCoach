@@ -440,28 +440,31 @@ def win32_find_game_hwnd(window_title: str = "篮球少女：飞跃巅峰") -> i
         return 0
 
 
-def win32_query_game_rect(window_title: str = "篮球少女：飞跃巅峰") -> Optional[tuple[int, int, int, int]]:
+def win32_query_game_rect(
+    window_title: str = "篮球少女：飞跃巅峰",
+    hwnd: Optional[int] = None,
+) -> Optional[tuple[int, int, int, int]]:
     """返回游戏窗口客户区（不含系统标题栏）的屏幕坐标 (x, y, w, h)；若未运行或最小化返回 None。"""
     if not IS_WINDOWS:
         return None
     try:
         user32 = ctypes.windll.user32
-        hwnd = win32_find_game_hwnd(window_title)
-        if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        target_hwnd = int(hwnd) if hwnd else win32_find_game_hwnd(window_title)
+        if not target_hwnd or not user32.IsWindowVisible(target_hwnd) or user32.IsIconic(target_hwnd):
             return None
 
         # 优先使用客户区坐标，窗口模式也能精准贴合游戏画面右上角，不盖住 Windows 标题栏
         crect = _RECT()
-        if user32.GetClientRect(hwnd, ctypes.byref(crect)):
+        if user32.GetClientRect(target_hwnd, ctypes.byref(crect)):
             cw = crect.right - crect.left
             ch = crect.bottom - crect.top
             if cw > 100 and ch > 100:
                 pt = _POINT(0, 0)
-                if user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+                if user32.ClientToScreen(target_hwnd, ctypes.byref(pt)):
                     return (int(pt.x), int(pt.y), int(cw), int(ch))
 
         rect = _RECT()
-        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        if user32.GetWindowRect(target_hwnd, ctypes.byref(rect)):
             w = rect.right - rect.left
             h = rect.bottom - rect.top
             if w > 100 and h > 100:

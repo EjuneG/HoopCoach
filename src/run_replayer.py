@@ -678,14 +678,30 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
         yield ("run", cur_run_idx, "".join(chunks))
 
 
+def _list_logs_chronologically(log_dir: str) -> list[str]:
+    """按修改时间升序（st_mtime_ns，同刻回退文件名）列出日志文件，避免跨年时 12_31 字典序排在 01_01 之后。"""
+    if not log_dir or not os.path.isdir(log_dir):
+        return []
+    files = glob.glob(os.path.join(log_dir, "*.txt"))
+
+    def _sort_key(p: str) -> tuple[int, str]:
+        try:
+            mt_ns = int(os.stat(p).st_mtime_ns)
+        except OSError:
+            mt_ns = -1
+        return (mt_ns, os.path.basename(p))
+
+    return sorted(files, key=_sort_key)
+
+
 def extract_stitched_run_segments(log_dir: str = LOG_DIR) -> list[dict]:
     """
     按时间顺序流式扫描全部日志文件，以 cs_start_education 为新局起点，
     并将跨日志文件通过 cs_restore_education 续玩的半局自动拼接到上一局未结算的轨迹中。
     """
-    if not log_dir or not os.path.isdir(log_dir):
+    logs = _list_logs_chronologically(log_dir)
+    if not logs:
         return []
-    logs = sorted(glob.glob(os.path.join(log_dir, "*.txt")))
     stitched = []
 
     for lp in logs:
@@ -727,9 +743,7 @@ def extract_recent_stitched_run_segments(
     避免 `--replay-latest` 在数百 MB 历史日志目录中全量读入所有旧日志导致高内存与卡顿。
     返回按时间升序排列的已拼接对局列表（末尾即为最新局）。
     """
-    if not log_dir or not os.path.isdir(log_dir):
-        return []
-    logs = sorted(glob.glob(os.path.join(log_dir, "*.txt")))
+    logs = _list_logs_chronologically(log_dir)
     if not logs:
         return []
     target_n = max(1, int(need_runs))

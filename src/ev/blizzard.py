@@ -1430,37 +1430,83 @@ def calc_blizzard_building_material_ev(
                     disc = 0.24
                 total_bldg_ev += lv3_lookahead_pool * (float(used_pre_lv2) / float(rem_to_lv3)) * disc
 
-        # 3B) 3★ 薪火之灯非小灯喂养「营舍 Lv.7->8->9」门控期权传导（严格限定 lamp_3star、mk_i==21、cur_lv==7、exp_r>=22）：
-        #     仅针对消耗在 Lv.7->8 的材料 used_pre_lv8（与溢出进入 Lv.8->9 的 rem_gain 严格互斥零双计），
-        #     自动读取实时降耗表（enh>=140 时 Lv8=46/Lv9=56 总仅 102 材），避免 Lv.8 单级近视错失 Lv.9 全六维+30（+180属）巨奖。
-        if lamp_3star and mk_i == 21 and cur_lv == 7 and exp_r >= 22:
-            c_lv8 = blizzard_next_building_cost(cid, 7, mat_key=21, state=state)
-            c_lv9 = blizzard_next_building_cost(cid, 8, mat_key=21, state=state)
-            if c_lv8 and c_lv9 and c_lv8 > 0 and c_lv9 > 0:
-                c_lv8_i, c_lv9_i = int(c_lv8), int(c_lv9)
-                gap_lv8 = max(0, c_lv8_i - cur_stock)
-                used_pre_lv8 = min(int(gain_m), gap_lv8)
-                tot_to_lv9 = gap_lv8 + c_lv9_i
-                if used_pre_lv8 > 0 and tot_to_lv9 > 0:
-                    bd_lv9 = _eval_single_level_up_breakdown(21, 9)
-                    lv9_pool = bd_lv9["onetime"] + bd_lv9["long_passive"]
-                    if lv9_pool > 0.0:
-                        rem_after_lv9 = max(0, tot_to_lv9 - int(gain_m) - storm_tot_mat)
-                        tot_skip_lv9 = max(0, tot_to_lv9 - storm_tot_mat)
-                        p_chase = 0.74
-                        p_reach_9 = (
-                            1.0 if rem_after_lv9 <= 0 else blizzard_material_reach_prob(
-                                rem_wd_after, rem_after_lv9, avg_gain=mat_avg_gain, base_p=p_chase
+        # 3B) 通用多级建筑「低谷穿透」上包络前瞻（cur_lv >= 6, exp_r >= 22，向后扫 4 级覆盖 Lv.9 / Lv.10 / Lv.11 / Lv.12）：
+        #     - 根治单级近视：如餐车 Lv.7->8 (0% PPA 深坑) 后紧接 Lv.9 (+270金+紫金彩+5%PPA) / Lv.10 (全桶+8%PPA) / Lv.11~12、
+        #       球场 Lv.7->8 后紧接 Lv.9 (商店+5%PPA+3★暴击+10%)、3★ 营舍 Lv.7->8 后紧接 Lv.9 (全六维+180)；
+        #     - 上包络守恒：仅针对消耗在 cur_lv->cur_lv+1 的材料 used_pre（与溢出进入后续级的 rem_gain 严格互斥零双计），
+        #       当且仅当「含后续可达高峰的摊薄单材率 > 本级既有单材率」时补齐差额，对高收益高峰级零通胀；
+        #     - 终局末班车 (rem_wd_after <= 6) 对 used_pre 区间采用严格伸缩 ΔP = P(gap - used_pre) - P(gap)，与溢出段零重叠。
+        if cur_lv >= 6 and exp_r >= 22:
+            c_l1 = blizzard_next_building_cost(cid, cur_lv, mat_key=mk_i, state=state)
+            if c_l1 and c_l1 > 0:
+                c_l1_i = int(c_l1)
+                gap_l1 = max(0, c_l1_i - cur_stock)
+                used_pre = min(int(gain_m), gap_l1)
+                if used_pre > 0:
+                    bd_l1 = _eval_single_level_up_breakdown(mk_i, cur_lv + 1)
+                    v_l1_guar = _compress_guaranteed_static(
+                        bd_l1["onetime"], bd_l1["long_passive"],
+                        mk_i=mk_i, target_lv=cur_lv + 1, cost_mats=c_l1_i,
+                    )
+                    if int(gain_m) >= gap_l1:
+                        w_l1 = 1.0
+                    else:
+                        end_gap_l1 = max(0, gap_l1 - int(gain_m) - storm_tot_mat)
+                        p_fin_l1 = (
+                            1.0 if end_gap_l1 <= 0
+                            else blizzard_material_reach_prob(rem_wd_after, end_gap_l1, avg_gain=mat_avg_gain)
+                        )
+                        w_l1 = 0.90 * p_fin_l1
+                    base_rate_l1 = (w_l1 * v_l1_guar) / float(c_l1_i)
+                    cum_cost = c_l1_i
+                    cum_gap = gap_l1
+                    cum_val = w_l1 * v_l1_guar
+                    best_bundle_rate = base_rate_l1
+                    dp_endgame_uplift = 0.0
+                    p_chase = 0.74
+                    for step_k in range(2, 6):
+                        lv_j = cur_lv + step_k
+                        c_j = blizzard_next_building_cost(cid, lv_j - 1, mat_key=mk_i, state=state)
+                        if not c_j or c_j <= 0:
+                            break
+                        c_j_i = int(c_j)
+                        cum_cost += c_j_i
+                        cum_gap += c_j_i
+                        bd_j = _eval_single_level_up_breakdown(mk_i, lv_j)
+                        v_j_full = bd_j["onetime"] + bd_j["long_passive"]
+                        v_j_guar = _compress_guaranteed_static(
+                            bd_j["onetime"], bd_j["long_passive"],
+                            mk_i=mk_i, target_lv=lv_j, cost_mats=c_j_i,
+                        )
+                        if v_j_full <= 0.0 and v_j_guar <= 0.0:
+                            continue
+                        rem_after_pre_j = max(0, cum_gap - used_pre - storm_tot_mat)
+                        rem_skip_j = max(0, cum_gap - storm_tot_mat)
+                        p_after_pre_j = (
+                            1.0 if rem_after_pre_j <= 0 else blizzard_material_reach_prob(
+                                rem_wd_after, rem_after_pre_j, avg_gain=mat_avg_gain, base_p=p_chase
                             )
                         )
-                        p_skip_9 = (
-                            1.0 if tot_skip_lv9 <= 0 else blizzard_material_reach_prob(
-                                rem_wd_after, tot_skip_lv9, avg_gain=mat_avg_gain, base_p=p_chase
+                        if p_after_pre_j <= 1e-4:
+                            break
+                        step_disc = 0.80 ** (step_k - 1)
+                        cum_val += step_disc * p_after_pre_j * v_j_guar
+                        bundle_rate = cum_val / float(cum_cost)
+                        if bundle_rate > best_bundle_rate:
+                            best_bundle_rate = bundle_rate
+                        if rem_wd_after <= 6 and v_j_full > 0.0:
+                            p_skip_j = (
+                                1.0 if rem_skip_j <= 0 else blizzard_material_reach_prob(
+                                    rem_wd_after, rem_skip_j, avg_gain=mat_avg_gain, base_p=p_chase
+                                )
                             )
-                        )
-                        share_9 = (float(used_pre_lv8) / float(c_lv8_i + c_lv9_i)) * (0.75 * p_reach_9) * lv9_pool
-                        dp_9 = max(0.0, p_reach_9 - p_skip_9) * (0.95 * lv9_pool) if rem_wd_after <= 6 else 0.0
-                        total_bldg_ev += max(share_9, dp_9)
+                            dp_pre_j = max(0.0, p_after_pre_j - p_skip_j)
+                            if dp_pre_j > 0.0:
+                                dp_endgame_uplift += dp_pre_j * (0.95 * (0.85 ** (step_k - 2)) * v_j_full)
+                    amort_uplift = max(0.0, best_bundle_rate - base_rate_l1) * float(used_pre)
+                    uplift_3b = max(amort_uplift, dp_endgame_uplift)
+                    if uplift_3b > 0.0:
+                        total_bldg_ev += uplift_3b
 
     # 小灯同框 + 器材同框（npc_currency_tbl 已全额计入上面材料估值；区分「小灯+薪火之灯同框 +13~18 材」与「小灯单站 +3 材」，扭蛋流强化营舍与同框建材节奏）
     has_xd = bool(cmd.get("has_xiaodeng"))

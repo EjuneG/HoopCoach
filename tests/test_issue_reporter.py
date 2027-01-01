@@ -287,5 +287,329 @@ class TestSubmitFeedbackDedupCache(unittest.TestCase):
             self.assertEqual(attempts, 4)
 
 
+class TestDiagnosticUpgradeAndPrivacyGuards(unittest.TestCase):
+    def setUp(self):
+        ir.clear_recent_feedback_cache()
+
+    def test_sanitize_hud_config_whitelist_strips_salt_and_unknown_keys(self):
+        raw_cfg = {
+            "schema_version": 4,
+            "diegetic_mode": True,
+            "strategy_name": "blizzard_store",
+            "skill_mode": "manual",
+            "note_scan_min_rank": 6,
+            "follow_game_focus": True,
+            "crowd_dict_enabled": True,
+            "crowd_dict_pull_enabled": True,
+            "crowd_dict_install_salt": "SECRET_SALT_ABCDEF1234",
+            "hud_positions": {"badge": [10, 20]},
+            "recommendations": {"shop": True},
+            "focus": {"stat": 101, "bonus": 1.15},
+            "unexpected_private_key": "should_not_export",
+        }
+        safe_full = ir.sanitize_hud_config(raw_cfg, include_positions=True)
+        self.assertEqual(safe_full["strategy_name"], "blizzard_store")
+        self.assertEqual(safe_full["skill_mode"], "manual")
+        self.assertEqual(safe_full["note_scan_min_rank"], 6)
+        self.assertIn("hud_positions", safe_full)
+        self.assertNotIn("crowd_dict_install_salt", safe_full)
+        self.assertNotIn("unexpected_private_key", safe_full)
+        self.assertNotIn("SECRET_SALT_ABCDEF1234", json.dumps(safe_full))
+
+        safe_compact = ir.sanitize_hud_config(raw_cfg, include_positions=False)
+        self.assertNotIn("hud_positions", safe_compact)
+
+    def test_sanitize_text_and_recursive_block_new_secrets_and_escaped_quotes(self):
+        import tempfile
+        import platform_compat as pc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = os.path.join(tmp, "config")
+            os.makedirs(cfg_dir, exist_ok=True)
+            with open(os.path.join(cfg_dir, "app_meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"feedback_app_key": "APPKEY_LIVE_99887766"}, f)
+
+            raw = (
+                'key=APPKEY_LIVE_99887766 v_nick_deadbeef0123 '
+                'role_name=\\"GuildLeader\\" friend_name="BestBuddy" '
+                'crowd_dict_install_salt=my_salt_xyz123'
+            )
+            with mock.patch.object(pc, "CONFIG_DIR", cfg_dir):
+                cleaned = ir.sanitize_text(raw)
+            for forbidden in (
+                "APPKEY_LIVE_99887766",
+                "v_nick_deadbeef0123",
+                "GuildLeader",
+                "BestBuddy",
+                "my_salt_xyz123",
+            ):
+                self.assertNotIn(forbidden, cleaned)
+            self.assertIn("<REDACTED_APP_KEY>", cleaned)
+            self.assertIn("v_nick_<REDACTED>", cleaned)
+
+        nested = ir.sanitize_recursive({
+            "role_id": "100998877",
+            "primary_role_id": "100998877",
+            "role_name": "CaptainA",
+            "friend": "FriendB",
+            "friend_eid": "eid_999",
+            "borrow_lenders": ["LenderC"],
+            "nickname_bindings": {"v_nick_11223344": "RealNameD"},
+            "crowd_dict_install_salt": "salt_secret",
+            "feedback_app_key": "app_key_secret",
+            "safe_count": 42,
+        })
+        dump = json.dumps(nested, ensure_ascii=False)
+        for forbidden in ("100998877", "CaptainA", "FriendB", "eid_999", "LenderC", "RealNameD", "salt_secret", "app_key_secret"):
+            self.assertNotIn(forbidden, dump)
+        self.assertEqual(nested["safe_count"], 42)
+
+    def test_snapshot_includes_new_ocr_dicts_and_crowd_dict_overlay(self):
+        state = {
+            "round": 15,
+            "exp_round": 24,
+            "props": {101: 800},
+            "_formation_main_char_ocr_diag": {
+                "seq": 3,
+                "ok": True,
+                "char_id": 1046,
+                "char_name": "夜上",
+                "prev_char_id": 1037,
+                "match_method": "exact",
+                "elapsed_ms": 48,
+                "role_name": "MustDropMe",
+            },
+            "_store_ocr_diag": {
+                31220: {
+                    "name": "苦荞茶",
+                    "cat": "stamina",
+                    "mode": "single",
+                    "confidence": 0.91234,
+                    "approx": False,
+                    "reason": "ocr_exact",
+                    "friend": "MustDropFriend",
+                }
+            },
+            "_gasha_blizzard_learned_diag": {
+                30309: {
+                    "orig_cfg_id": 30309,
+                    "base_cfg_id": 30009,
+                    "price": 120,
+                    "tier_color": "gold",
+                    "reason": "ocr_chain",
+                    "title": "极光护腕",
+                }
+            },
+        }
+        snap = ir.build_state_snapshot(
+            state,
+            extra={
+                "crowd_dict_overlay": {
+                    "dict_version": "2027.01.01",
+                    "source": "cache",
+                    "store_blizzard_count": 19,
+                    "store_ch5_count": 4,
+                    "gasha_count": 8,
+                    "ingest_paused": False,
+                    "last_refresh_result": "ok",
+                }
+            },
+        )
+        self.assertEqual(snap["formation_main_char_ocr_diag"]["char_id"], 1046)
+        self.assertEqual(snap["formation_main_char_ocr_diag"]["match_method"], "exact")
+        self.assertNotIn("MustDropMe", json.dumps(snap))
+        self.assertEqual(snap["store_ocr_diag"]["31220"]["name"], "苦荞茶")
+        self.assertEqual(snap["store_ocr_diag"]["31220"]["confidence"], 0.912)
+        self.assertNotIn("MustDropFriend", json.dumps(snap))
+        self.assertEqual(snap["gasha_blizzard_learned_diag"]["30309"]["base_cfg_id"], 30009)
+        self.assertIn("ocr_diag", snap)
+        for k in ("platform", "backend", "backend_failed", "language_unavailable", "persistent_worker_ready"):
+            self.assertIn(k, snap["ocr_diag"])
+        self.assertEqual(snap["crowd_dict_overlay"]["dict_version"], "2027.01.01")
+        self.assertEqual(snap["crowd_dict_overlay"]["store_blizzard_count"], 19)
+
+    def test_scan_and_pool_diagnostic_zero_privacy_leak_cross_year_and_corrupt_isolation(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = os.path.join(tmp, "data")
+            prof_dir = os.path.join(data_dir, "profiles")
+            logs_dir = os.path.join(tmp, "Logs")
+            os.makedirs(prof_dir, exist_ok=True)
+            os.makedirs(logs_dir, exist_ok=True)
+
+            with open(os.path.join(data_dir, "live_scan_hud_state.json"), "w", encoding="utf-8") as f:
+                json.dump({"kind": "note", "active": True, "phase_state": "scanning", "total_cards": 18, "secret_note": "drop"}, f)
+
+            with open(os.path.join(data_dir, "note_pool.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "owned_actors": [1012, 1037],
+                    "own_notes": {"n1": {"note_id": "n1"}, "n2": {"note_id": "n2"}},
+                    "borrowed_notes": {
+                        "b1": {"friend": "SecretGuildMate", "friend_eid": "eid_secret_1", "borrow_sources": ["guild"], "nickname_fingerprint": "v_nick_112233445566"},
+                        "b2": {"friend": "SecretFriendTwo", "friend_eid": "eid_secret_2", "borrow_sources": ["friend"]},
+                    },
+                    "min_kept_rank": 6,
+                    "archived_ids": [10],
+                    "scanned_logs": {"Log_12_31_23_50_00.txt": {"mtime": 1767196200, "size": 100}},
+                    "dirty_events": [{"event": "guild_switch", "label": "切换协会", "log": "/home/secretuser/Log.txt", "mtime": 1767200000}],
+                    "bucket_sweeps": {"guild": {"date": "2026-12-31", "mtime": 1767196200, "count": 12}},
+                    "nickname_bindings": {"v_nick_112233445566": "SecretRealNick"},
+                    "freshness": {"state": "stale", "dirty_count": 1, "dirty_reasons": ["切换协会"], "buckets": {"guild": {"state": "stale", "last_sweep_date": "2026-12-31", "last_sweep_mtime": 1767196200}}},
+                }, f)
+
+            with open(os.path.join(data_dir, "equip_pool.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "schema_version": 2,
+                    "owned_cards": {"16002": 5},
+                    "borrowed_cards": {"34003": 5},
+                    "borrow_lenders": {"34003": ["SecretLenderName"]},
+                    "unknown_cfg_ids": [99901],
+                    "scanned_logs": {"Log_01_01_00_10_00.txt": {"mtime": 1767226200}},
+                    "freshness": {"state": "fresh", "dirty_count": 0, "dirty_reasons": []},
+                }, f)
+
+            with open(os.path.join(data_dir, "roster_pool.json"), "w", encoding="utf-8") as f:
+                json.dump({"schema_version": 1, "active_roster": [{"id": 1}], "archived_roster": [], "dirty": True, "dirty_reasons": [{"reason": "new_run", "ts": 100}]}, f)
+
+            with open(os.path.join(prof_dir, "profiles.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "schema_version": 1,
+                    "primary_role_id": "ROLE_SECRET_001",
+                    "active_profile_id": "ROLE_SECRET_002",
+                    "auto_switch_on_login": True,
+                    "profiles": {
+                        "ROLE_SECRET_001": {"role_id": "ROLE_SECRET_001", "role_name": "MainSecretNick"},
+                        "ROLE_SECRET_002": {"role_id": "ROLE_SECRET_002", "role_name": "AltSecretNick"},
+                    },
+                }, f)
+
+            # 跨年日志：文件名 12_31 字典序 > 01_01，但 01_01 的 mtime_ns 更新
+            old_log = os.path.join(logs_dir, "Log_12_31_23_50_00.txt")
+            new_log = os.path.join(logs_dir, "Log_01_01_00_10_00.txt")
+            with open(old_log, "w", encoding="utf-8") as f:
+                f.write("old")
+            with open(new_log, "w", encoding="utf-8") as f:
+                f.write("new")
+            os.utime(old_log, ns=(1767196200_000_000_000, 1767196200_000_000_000))
+            os.utime(new_log, ns=(1767226200_000_000_000, 1767226200_000_000_000))
+
+            diag = ir.build_scan_and_pool_diagnostic(
+                base_dir=tmp,
+                log_dir=logs_dir,
+                hud_config={"strategy_name": "gasha_flow", "crowd_dict_install_salt": "SALT_LEAK_XYZ"},
+            )
+            dumped = json.dumps(diag, ensure_ascii=False)
+            for forbidden in (
+                "SecretGuildMate",
+                "SecretFriendTwo",
+                "eid_secret_1",
+                "SecretRealNick",
+                "SecretLenderName",
+                "ROLE_SECRET_001",
+                "ROLE_SECRET_002",
+                "MainSecretNick",
+                "AltSecretNick",
+                "SALT_LEAK_XYZ",
+                "secretuser",
+                "secret_note",
+            ):
+                self.assertNotIn(forbidden, dumped, f"scan_diag 意外泄露隐私字段: {forbidden}")
+
+            self.assertEqual(diag["note_pool"]["own_count"], 2)
+            self.assertEqual(diag["note_pool"]["borrowed_by_channel"]["guild"], 1)
+            self.assertEqual(diag["note_pool"]["borrowed_by_channel"]["friend"], 1)
+            self.assertEqual(diag["equip_pool"]["unknown_cfg_ids"], [99901])
+            self.assertEqual(diag["profiles"]["profile_count"], 2)
+            self.assertFalse(diag["profiles"]["is_active_primary"])
+            self.assertTrue(diag["log_files_meta"]["lex_vs_mtime_mismatch"])
+            self.assertEqual(diag["log_files_meta"]["recent_logs"][0]["name"], "Log_01_01_00_10_00.txt")
+            self.assertFalse(diag["log_files_meta"]["recent_logs"][0]["in_note_scanned"])
+            self.assertTrue(diag["log_files_meta"]["recent_logs"][0]["in_equip_scanned"])
+
+            # 单文件损坏隔离：损坏 note_pool.json 不应影响其他子块
+            with open(os.path.join(data_dir, "note_pool.json"), "w", encoding="utf-8") as f:
+                f.write("{broken json")
+            diag_broken = ir.build_scan_and_pool_diagnostic(base_dir=tmp, log_dir=logs_dir)
+            self.assertIn("_err", diag_broken["note_pool"])
+            self.assertEqual(diag_broken["equip_pool"]["unknown_cfg_ids"], [99901])
+
+    def test_extract_compact_run_log_recognition_and_budget_json_and_turn_debug_diag(self):
+        import tempfile
+        import zipfile
+        sys.path.insert(0, os.path.join(ROOT_DIR, "scripts"))
+        import turn_debug
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_fp = os.path.join(tmp, "Log_01_01_01_00_00.txt")
+            with open(log_fp, "w", encoding="utf-8") as f:
+                f.write(
+                    "UnityEngine.Debug:Log()\n"
+                    "[UIManager]OpenUIView formation_train_note_select_view\n"
+                    'request_call:    note.cs_compound_note    {note_id = 123, friend_name = "LeakFriend"}\n'
+                    'borrow_note_info = { role_name = "LeakGuildLeader", is_friend = false }\n'
+                    "dispatch:    card.cs_supactor_upgrade    {cfg_id = 16002}\n"
+                    "request_call:    guild_war.cs_guild_war_get_info    {}\n"
+                )
+            compact_rec = ir.extract_compact_run_log(log_fp, max_chars=8000, category_key="recognition")
+            self.assertIn("formation_train_note_select_view", compact_rec)
+            self.assertIn("note.cs_compound_note", compact_rec)
+            self.assertIn("borrow_note_info", compact_rec)
+            self.assertIn("card.cs_supactor_upgrade", compact_rec)
+            self.assertIn("guild_war.cs_guild_war_get_info", compact_rec)
+            self.assertNotIn("LeakFriend", compact_rec)
+            self.assertNotIn("LeakGuildLeader", compact_rec)
+
+            # 预算序列化绝不产生非法 JSON
+            huge_snap = {
+                "round": 20,
+                "active_ui_views": [f"ui.view.panel_{i}" for i in range(400)],
+                "store_ocr_diag": {str(i): {"name": "N" * 40, "reason": "R" * 40} for i in range(50)},
+            }
+            budgeted = ir._compact_json_for_budget(huge_snap, 1800)
+            self.assertLessEqual(len(budgeted), 1800)
+            parsed = json.loads(budgeted)
+            self.assertTrue(parsed.get("_budget_trimmed"))
+
+            # 识别类空育成态自动瘦身，保留 dashboard_context 与 ocr_diag
+            idle_snap = ir.build_state_snapshot({"round": 1, "props": {101: 200}}, extra={"dashboard_context": {"dashboard_view": "compat"}})
+            trimmed_idle = ir._trim_state_snapshot_for_category(idle_snap, "recognition")
+            self.assertNotIn("props", trimmed_idle)
+            self.assertTrue(trimmed_idle.get("_idle_edu_fields_omitted"))
+            self.assertEqual(trimmed_idle["dashboard_context"]["dashboard_view"], "compat")
+            self.assertIn("ocr_diag", trimmed_idle)
+
+            # 导出带主动截图与 scan_diag 的 zip，并验证 turn_debug --diag 消费新体检段
+            zpath = ir.export_diagnostic_zip(
+                {"version": "v0.35.1", "strategy": "training_flow", "active_view_mode": "dashboard:compat"},
+                log_path=log_fp,
+                out_dir=tmp,
+                hud_config={"strategy_name": "training_flow", "skill_mode": "manual", "note_scan_min_rank": 6, "crowd_dict_install_salt": "NEVER_EXPORT"},
+                state_snapshot=ir.build_state_snapshot({"round": 1, "_formation_main_char_ocr_diag": {"ok": True, "char_id": 1046, "char_name": "夜上", "match_method": "exact"}}),
+                scan_diag={
+                    "note_pool": {"own_count": 5, "borrowed_count": 10, "borrowed_by_channel": {"guild": 4, "friend": 6}, "freshness": {"state": "stale"}},
+                    "equip_pool": {"owned_count": 12, "borrowed_count": 3, "unknown_cfg_ids": [99901]},
+                    "crowd_dict": {"dict_version": "2027.01.01", "source": "cache", "store_blizzard_count": 19, "gasha_count": 8, "ingest_paused": False, "last_refresh_result": "ok"},
+                    "log_files_meta": {"total_txt_count": 3, "lex_vs_mtime_mismatch": True, "recent_logs": [{"name": "Log_01_01.txt", "in_note_scanned": False, "in_equip_scanned": True}]},
+                },
+                category_key="recognition",
+                screenshot_bytes=b"\xff\xd8\xff\xe0MOCKJPEG",
+                screenshot_mime="image/jpeg",
+            )
+            with zipfile.ZipFile(zpath, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("scan_and_pool_diag.json", names)
+                self.assertIn("hud_config_sanitized.json", names)
+                self.assertIn("screenshot.jpg", names)
+                self.assertNotIn("NEVER_EXPORT", zf.read("hud_config_sanitized.json").decode("utf-8"))
+
+            report, _, _ = turn_debug.debug_diag_zip(zpath)
+            self.assertIn("配置摘要", report)
+            self.assertIn("子模块OCR", report)
+            self.assertIn("众包词典", report)
+            self.assertIn("扫描/池子", report)
+            self.assertIn("跨年/mtime与字典序不一致", report)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1058,6 +1058,8 @@ _DEF_PASSIVE_ACTION_MAP = {
 _DEF_ZONE_PASSIVE_MAP = {
     "内线防守": "near",
     "固若金汤": "near",
+    "快速锁防": "near",
+    "疾影锁防": "near",
     "外线防守": "far",
     "外线扫荡": "far",
 }
@@ -1355,6 +1357,11 @@ def _score_single_card(
             mode,
             is_offense_only_passive=is_offense_only_style_passive,
         )
+        # 防守区域限定 + 单色双限技（如快速锁防/疾影锁防）一旦站位区域本身空转（外线PG/SG拿近距防技），
+        # 不再给色卡正向契合加分，避免 +8.0/+4.5 速度流加分抵消空转惩罚、反超同品质稳定通用技。
+        if skill_name in _DEF_ZONE_PASSIVE_MAP and offense_delta < 0.0 and style_delta > 0.0:
+            style_delta = 0.0
+            style_note = ""
         if style_delta != 0.0:
             synergy_bonus += style_delta
         if style_mismatch and offense_fit != "mismatch":

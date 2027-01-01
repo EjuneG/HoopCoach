@@ -170,14 +170,12 @@
 }
 
 /* 7 阶彩笔记：实体集换卡斜向虹光（Holo Foil Sweep） */
-.gap-card.has-rainbow,
 .char-banner,
 .roster-detail-drawer {
   position: relative;
   overflow: hidden;
 }
 
-.gap-card.has-rainbow::after,
 .char-banner.is-holo-flash::after,
 .roster-detail-drawer.is-holo-flash::after {
   content: "";
@@ -198,12 +196,6 @@
   opacity: 0;
 }
 
-.gap-card.has-rainbow:hover::after {
-  opacity: 1;
-  animation: holo-card-sweep 820ms var(--ease-snappy) forwards;
-}
-
-.gap-card.has-rainbow.is-holo-flash::after,
 .char-banner.is-holo-flash::after,
 .roster-detail-drawer.is-holo-flash::after {
   opacity: 1;

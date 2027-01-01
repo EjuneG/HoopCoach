@@ -152,7 +152,7 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31080: {"name": "投射教科书", "cat": "facility", "orig_price": 100, "ps": 0},
     31081: {"name": "投射教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
     31083: {"name": "摇摆专属饮料", "cat": "stat", "orig_price": 60},
-    31084: {"name": "双维特调饮+", "cat": "stat", "orig_price": 100},
+    31084: {"name": "摇摆专属饮料+", "cat": "stat", "orig_price": 100},
     31085: {"name": "双维特调饮++", "cat": "stat", "orig_price": 130},
     31087: {"name": "弹跳教科书", "cat": "facility", "orig_price": 100, "ps": 0},
     31088: {"name": "弹跳教科书+", "cat": "facility", "orig_price": 150, "ps": 0},
@@ -2111,6 +2111,21 @@ def _extract_current_step_compact(bc: str) -> str:
     return step.strip()
 
 
+def _detect_weekend_deferred_shop_label(wk: Optional[dict]) -> str:
+    """当周末当前步主推把购物延后到跨日未刷新的同一家商店（'+ 决赛前🛒' / '+ 下周一🛒'）且当场无必买时，返回明确短标签替代笼统的「暂无必买」。"""
+    if not isinstance(wk, dict):
+        return ""
+    bc = str(wk.get("best_compact") or "")
+    if not bc:
+        return ""
+    cur_step = re.split(r"\s*[➔→]\s*②", bc, maxsplit=1)[0]
+    if re.search(r"\+\s*决赛前🛒", cur_step):
+        return "留决赛前买"
+    if re.search(r"\+\s*下周一🛒", cur_step):
+        return "留周一买"
+    return ""
+
+
 def _extract_free_tip_names(free_t: str) -> tuple[bool, list[str]]:
     """从周末 hud_free_tip 抽取 (是否刷店前加急, 干净商品名列表)，兼容新格式 '0金：X / Y' 与旧格式 '【X】'。"""
     clean_f = strip_markup_to_clean_text(free_t or "")
@@ -2322,7 +2337,8 @@ def _build_weekend_stacked_side_specs(
             grouped.append(("0金·速领" if free_urgent else "0金", " / ".join(free_items), "shop"))
 
         if not (pot_items or shop_items or free_items):
-            grouped.append(("商店", "暂无必买", "muted"))
+            defer_lbl = _detect_weekend_deferred_shop_label(wk)
+            grouped.append(("商店", defer_lbl or "暂无必买", "muted"))
 
     out_specs: list[dict] = []
     for idx, (lbl, txt, sty) in enumerate(grouped):
@@ -5220,6 +5236,7 @@ def _order_store_checklist_items(
     can_restock_now = bool(summary.get("show_restock")) and int(summary.get("restock_total", 0) or 0) < 6
     restockable_set = {int(x) for x in (summary.get("restockable_ids") or ()) if x is not None}
     has_engine_arashi_prio = can_restock_now and any(bool(it.get("arashiyama_restock_prio")) for it in items)
+    has_inline_finish_prio = any(bool(it.get("inline_finish_prio")) for it in items)
 
     indexed = list(enumerate(items))
 
@@ -5246,6 +5263,20 @@ def _order_store_checklist_items(
             if is_disc_zero:
                 return (8, 0, orig_idx)
             return (kind_rank.get(k, 6) + 1, 0 if in_restock else 1, orig_idx)
+
+        if has_inline_finish_prio:
+            # 6/6 补货槽刚满时的零损原地收尾：真免费/大乐透/赌体药之后，优先让手头刚补出的商品收尾，不被折0金小件或普通药水插队
+            if k in ("free_urgent", "free") and not is_disc_zero:
+                return (0 if k == "free_urgent" else 1, 0, orig_idx)
+            if k == "gold_arb":
+                return (1, 1, orig_idx)
+            if k == "gamble_pot":
+                return (2, 0, orig_idx)
+            if bool(it.get("inline_finish_prio")):
+                return (2, 1, orig_idx)
+            if is_disc_zero:
+                return (8, 0, orig_idx)
+            return (kind_rank.get(k, 6) + 1, 0, orig_idx)
 
         if can_restock_now and is_disc_zero:
             return (8, 0, orig_idx)
@@ -5437,6 +5468,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
         *,
         final_gold: Optional[int] = None,
         final_cost: Optional[int] = None,
+        deferred_shop_label: str = "",
     ) -> tuple[list[dict], str]:
         is_final = (final_gold is not None)
         ordered_items = _order_store_checklist_items(
@@ -5475,6 +5507,8 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             return all_specs, f"商店｜{first_verb}{first_nm}"
         if blz_summary.get("has_deferred_gift"):
             return all_specs, str(blz_summary.get("deferred_gift_badge") or "商店｜赠礼留刷店前领")
+        if deferred_shop_label:
+            return all_specs, f"商店｜{deferred_shop_label}"
         return all_specs, "商店｜暂无必买"
 
     # 1. 终局决赛清仓（走精确背包求解，只展示当前预算下唯一最优购买组合）
@@ -5543,6 +5577,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                     unit_p = int(meta.get("orig_price") or 0)
                 unit_p = max(0, int(unit_p or 0))
                 arashi_flag = bool(b.get("arashiyama_restock_prio"))
+                inline_flag = bool(b.get("inline_finish_prio"))
                 if cat == "free":
                     is_disc_zero_w = bool(b.get("is_discounted_zero") or (iid in restockable_set_w))
                     entry_f = {
@@ -5552,6 +5587,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                         "count": cnt,
                         "price": 0,
                         "arashiyama_restock_prio": arashi_flag,
+                        "inline_finish_prio": inline_flag,
                         "is_discounted_zero": is_disc_zero_w,
                     }
                     free_b.append(entry_f)
@@ -5565,6 +5601,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                         "count": cnt,
                         "price": unit_p,
                         "arashiyama_restock_prio": arashi_flag,
+                        "inline_finish_prio": inline_flag,
                     }
                     if b.get("gamble_work_option"):
                         entry_p["gamble_work_option"] = True
@@ -5580,6 +5617,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                         "count": cnt,
                         "price": unit_p,
                         "arashiyama_restock_prio": arashi_flag,
+                        "inline_finish_prio": inline_flag,
                     }
                     other_b.append(entry_o)
                     seq_items_w.append(entry_o)
@@ -5591,6 +5629,7 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                         "count": cnt,
                         "price": unit_p,
                         "arashiyama_restock_prio": arashi_flag,
+                        "inline_finish_prio": inline_flag,
                     }
                     other_b.append(entry_o)
                     seq_items_w.append(entry_o)
@@ -5602,12 +5641,13 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                         "count": cnt,
                         "price": unit_p,
                         "arashiyama_restock_prio": arashi_flag,
+                        "inline_finish_prio": inline_flag,
                     }
                     other_b.append(entry_o)
                     seq_items_w.append(entry_o)
 
             has_arashi_order_wk = (
-                any(bool(it.get("arashiyama_restock_prio")) for it in seq_items_w)
+                any(bool(it.get("arashiyama_restock_prio")) or bool(it.get("inline_finish_prio")) for it in seq_items_w)
                 or (
                     can_restock_wk
                     and any(
@@ -5627,7 +5667,8 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             shop_t = strip_markup_to_clean_text(last_wk_adv.get("hud_shop_tip") or "")
             if shop_t:
                 wk_items.extend(_parse_shop_badge_text_to_items(shop_t, state, catalog))
-        return _finish(wk_items)
+        defer_lbl_wk = _detect_weekend_deferred_shop_label(last_wk_adv) if not wk_items else ""
+        return _finish(wk_items, deferred_shop_label=defer_lbl_wk)
 
     # 3. 普通比赛日进店（与 match_ready 同源，屏蔽体力药与自然回合倒计时 Buff）
     if int(state.get("round_type", 1) or 1) == 3:

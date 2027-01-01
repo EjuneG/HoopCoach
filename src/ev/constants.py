@@ -25,6 +25,23 @@ BLIZZARD_SAT_ROUNDS_CH7 = (6, 13, 20, 27, 34, 41)
 BLIZZARD_SAT_ROUNDS_CH6 = (6, 13, 20, 27, 34, 41, 48)
 
 
+# W1~W5 常规周五（跨剧本通用，次日进入常规周末；不含 W6 雪灯祭周五 R40 与决赛周终训周五 R46）
+REGULAR_FRI_ROUNDS_W1_W5: tuple[int, ...] = (5, 12, 19, 26, 33)
+
+
+# 雪原大师 ch6 后接周末双打工的常规周五（含 W6 雪灯祭周五 R40；ch7 / 通用 W1~W5 用 REGULAR_FRI_ROUNDS_W1_W5）
+REGULAR_FRI_ROUNDS_CH6_WORK: tuple[int, ...] = (5, 12, 19, 26, 33, 40)
+
+
+# 本周最后常规平日训（次日无常规平日训：雪原普通 ch7 43R 制截到 R40，ch5/ch6 49R 制含决赛周五 R46）
+WEEK_LAST_WEEKDAY_ROUNDS_CH7: tuple[int, ...] = (5, 12, 19, 26, 33, 40)
+WEEK_LAST_WEEKDAY_ROUNDS_FULL: tuple[int, ...] = (5, 12, 19, 26, 33, 40, 46)
+
+
+# 跨剧本固定平日刷店前夜（W1 跨周首刷前夜 R09，决赛周次日刷店前夜 R44）
+FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS: tuple[int, ...] = (9, 44)
+
+
 BLIZZARD_CANON_TO_NATIVE_ACT = {
     (1, 13): (9, 102),
     (1, 14): (9, 103),

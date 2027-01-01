@@ -18,6 +18,7 @@ import html
 import os
 import re
 import sys
+import time
 from typing import Callable, Optional
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -651,10 +652,16 @@ class WindowsFloatingHUD(HUDControllerBase):
     def _hide_live_scan_badge(self) -> None:
         self._live_scan_badge.hide()
 
-    def _raise_live_scan_badge_if_needed(self) -> None:
+    def _raise_live_scan_badge_if_needed(self, force: bool = True) -> None:
         badge = getattr(self, "_live_scan_badge", None)
-        if badge is not None and getattr(badge, "_visible", False) and not getattr(badge, "_closing", False):
+        if badge is None or not getattr(badge, "_visible", False) or getattr(badge, "_closing", False):
+            self._last_scan_topmost_ts = 0.0
+            return
+        now_mono = time.monotonic()
+        last_scan_ts = float(getattr(self, "_last_scan_topmost_ts", 0.0) or 0.0)
+        if force or last_scan_ts <= 0.0 or (now_mono - last_scan_ts >= 1.8):
             badge.ensure_topmost()
+            self._last_scan_topmost_ts = now_mono
 
     def _on_note_selection_before_render(self, adv: dict, scan_badge: str, scan_status_line: str) -> bool:
         self._last_note_scan_badge = str(scan_badge or "")
@@ -1692,7 +1699,10 @@ class WindowsFloatingHUD(HUDControllerBase):
 
         game_hwnd = win32_find_game_hwnd() if IS_WINDOWS else 0
         self._cached_game_hwnd = game_hwnd
-        rect = win32_query_game_rect() if game_hwnd else None
+        rect = win32_query_game_rect(hwnd=game_hwnd) if game_hwnd else None
+        now_mono = time.monotonic()
+        last_topmost_ts = float(getattr(self, "_last_topmost_ts", 0.0) or 0.0)
+        topmost_due = bool(force or last_topmost_ts <= 0.0 or (now_mono - last_topmost_ts >= 1.8))
 
         # 独立同步游戏内顶部「跟拍 HUD 胶囊」（即使当前在笔记页/器材库等 _scene_hidden 画面也能实时提示！）
         # Z 序保活延后到本拍主窗/角标池置顶之后，避免 win32_ensure_topmost(header) 反向压盖跟拍胶囊
@@ -1726,7 +1736,9 @@ class WindowsFloatingHUD(HUDControllerBase):
         if not self.user_enabled or self._scene_hidden:
             self._set_windows_visible(False, False)
             if self.user_enabled:
-                self._raise_live_scan_badge_if_needed()
+                self._raise_live_scan_badge_if_needed(force=force)
+            else:
+                self._last_scan_topmost_ts = 0.0
             return True
 
         # 2. 仅游戏在前台时显示
@@ -1844,16 +1856,18 @@ class WindowsFloatingHUD(HUDControllerBase):
                 )
                 if need_reapply:
                     self.badge_pool.apply_specs(self._active_badge_specs, rect)
-                else:
-                    # 场景切换（如进入训练 ycjm02）时游戏窗口可能压盖分层角标，周期性保活 HWND_TOPMOST
+                    self._last_topmost_ts = now_mono
+                elif topmost_due or moved:
+                    # 场景切换（如进入训练 ycjm02）时游戏窗口可能压盖分层角标，按 1.8s 低频兜底保活 HWND_TOPMOST
                     self.badge_pool.ensure_topmost()
+                    self._last_topmost_ts = now_mono
             else:
                 self.badge_pool.hide_all()
         else:
             self.badge_pool.hide_all()
             if not self.collapsed and (force or moved):
                 self._sync_body_geometry(target_x, target_y)
-        self._raise_live_scan_badge_if_needed()
+        self._raise_live_scan_badge_if_needed(force=bool(force or moved or (not was_shown)))
         return True
 
     def _update_header(self, header_markup: str):

@@ -882,6 +882,54 @@ class TestCloudSyncNotePoolAuthoritativeSweep(unittest.TestCase):
         self.assertNotIn("800002", m_np["borrowed_notes"])
         self.assertIn("800002", m_np.get("soft_archived_borrowed") or {})
 
+    def test_merge_note_pool_explicit_empty_guild_sweep_evicts_remote_old_guild(self):
+        """换协会清旧/0达标核销将 guild 桶清为 count=0 后，云同步按更新水印淘汰远端旧协会残留而不复活。"""
+        local_bundle = {
+            "schema_version": 1,
+            "updated_at": 2500.0,
+            "note_pool": {
+                "owned_actors": [1030],
+                "own_notes": {},
+                "borrowed_notes": {
+                    "800001": {
+                        "note_id": 800001, "actor_id": 1007, "score": 650, "rank": 7,
+                        "friend": "双栖好友", "borrow_sources": ["friend"], "visual_seen_at": 2200.0,
+                    },
+                },
+                "bucket_sweeps": {
+                    "guild": {"mtime": 2500.0, "date": "2027-01-01", "count": 0},
+                },
+            },
+        }
+        remote_bundle = {
+            "schema_version": 1,
+            "updated_at": 1500.0,
+            "note_pool": {
+                "owned_actors": [1030],
+                "own_notes": {},
+                "borrowed_notes": {
+                    "800001": {
+                        "note_id": 800001, "actor_id": 1007, "score": 650, "rank": 7,
+                        "friend": "双栖好友", "borrow_sources": ["friend", "guild"], "visual_seen_at": 1200.0,
+                    },
+                    "v_borrow_old_g": {
+                        "note_id": "v_borrow_old_g", "actor_id": 1002, "score": 640, "rank": 7,
+                        "friend": "上个协会佬", "borrow_sources": ["guild"], "visual_seen_at": 1200.0,
+                    },
+                },
+                "bucket_sweeps": {
+                    "guild": {"mtime": 1200.0, "date": "2026-12-30", "count": 2},
+                },
+            },
+        }
+        merged = cs.merge_sync_bundle(local_bundle, remote_bundle)
+        m_np = merged["note_pool"]
+        self.assertNotIn("v_borrow_old_g", m_np["borrowed_notes"])
+        self.assertIn("v_borrow_old_g", m_np.get("soft_archived_borrowed") or {})
+        self.assertIn("800001", m_np["borrowed_notes"])
+        self.assertEqual(m_np["borrowed_notes"]["800001"]["borrow_sources"], ["friend"])
+        self.assertEqual(m_np["bucket_sweeps"]["guild"]["count"], 0)
+
 
 class TestCloudflareWorkerSyncESM(unittest.TestCase):
     def test_worker_sync_endpoints_with_real_node_esm(self):

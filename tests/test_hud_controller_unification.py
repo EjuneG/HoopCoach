@@ -1554,6 +1554,131 @@ class TestHudControllerUnification(unittest.TestCase):
         self.assertEqual(scheduled, [live_coach.FloatingHUD.HIDE_DEBOUNCE_MS])
         self.assertEqual(hidden_calls, [])
 
+    def test_weekday_shop_tip_and_items_share_single_plan_eval_and_cache(self):
+        """平日商店热路径回归：extract_weekday_shop_items / format_weekday_shop_tip / badge 同状态共享缓存，只跑 1 次付费规划与 1 次岚山重排。"""
+        from unittest import mock
+        from ev import weekday_shop as ws
+
+        ws._WEEKDAY_CASH_UNLOCK_CACHE.clear()
+        ws._WEEKDAY_SHOP_ITEMS_CACHE.clear()
+
+        state = live_coach.make_initial_state()
+        state["round"] = 6
+        state["exp_round"] = 8
+        state["round_type"] = 1
+        state["ps"] = 55
+        state["gold"] = 420
+        state["store_items"] = [
+            {"id": 1151, "price": 0, "num": 1},
+            {"id": 1001, "price": 60, "num": 1},
+            {"id": 1101, "price": 120, "num": 1},
+        ]
+        strat = live_coach.load_strategy("training_flow")
+        scored = [
+            {
+                "idx": 1,
+                "name": "投篮",
+                "score": 95.0,
+                "cmd": {"idx": 1, "ps": -25, "fail_rate": 15, "mate_count": 2, "mate_ids": []},
+            }
+        ]
+
+        orig_plan = ws.plan_weekday_paid_shop_items
+        orig_order = ws.order_items_for_arashiyama_restock
+        plan_calls = [0]
+        order_calls = [0]
+
+        def _counted_plan(*args, **kwargs):
+            plan_calls[0] += 1
+            return orig_plan(*args, **kwargs)
+
+        def _counted_order(*args, **kwargs):
+            order_calls[0] += 1
+            return orig_order(*args, **kwargs)
+
+        with mock.patch.object(ws, "plan_weekday_paid_shop_items", side_effect=_counted_plan), mock.patch.object(
+            ws, "order_items_for_arashiyama_restock", side_effect=_counted_order
+        ):
+            items1 = ws.extract_weekday_shop_items(state, scored_cmds=scored, strategy=strat)
+            tip1 = ws.format_weekday_shop_tip(state, best_ev=95.0, strategy=strat, scored_cmds=scored)
+            items2 = ws.extract_weekday_shop_items(state, scored_cmds=scored, strategy=strat)
+            badge1 = ws.extract_weekday_shop_badge(state, scored_cmds=scored, strategy=strat)
+
+        self.assertEqual(plan_calls[0], 1, f"同状态不应重复执行 plan_weekday_paid_shop_items: {plan_calls[0]}")
+        self.assertEqual(order_calls[0], 1, f"同状态不应重复执行 order_items_for_arashiyama_restock: {order_calls[0]}")
+        self.assertEqual(items1, items2)
+        self.assertIsInstance(tip1, str)
+        self.assertIsInstance(badge1, str)
+
+        # 清空缓存重算结果必须与缓存结果 100% 一致
+        ws._WEEKDAY_CASH_UNLOCK_CACHE.clear()
+        ws._WEEKDAY_SHOP_ITEMS_CACHE.clear()
+        self.assertEqual(ws.extract_weekday_shop_items(state, scored_cmds=scored, strategy=strat), items1)
+        self.assertEqual(ws.format_weekday_shop_tip(state, best_ev=95.0, strategy=strat, scored_cmds=scored), tip1)
+
+    def test_badge_pill_sync_reveal_zero_pending_delay_under_gtk(self):
+        """GTK3 贴身微窗隐藏后复显（含文案与尺寸变化）：走同步预绘当场显形，不再挂 14ms 延迟定时器。"""
+        if sys.platform == "win32":
+            self.skipTest("Linux GTK3 专属测试")
+        try:
+            import cairo
+            import gi
+
+            gi.require_version("Gtk", "3.0")
+            gi.require_version("Gdk", "3.0")
+            gi.require_version("Pango", "1.0")
+            from gi.repository import Gdk, Gtk, Pango
+
+            disp = Gdk.Display.get_default()
+            if disp is None:
+                self.skipTest("无可用 X11/Xvfb Display")
+        except Exception as exc:
+            self.skipTest(f"GTK3 环境不可用: {exc}")
+
+        from linux_diegetic_hud import BadgePillWindow
+
+        pill = BadgePillWindow(Gtk, Gdk, cairo, Pango, disp)
+        rect = (0, 0, 1920, 1080)
+        try:
+            pill.show_at(rect=rect, rx=0.30, ry=0.50, style_key="best", left_markup="1买", right_markup="旧商品")
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+
+            pill.hide_pill()
+            self.assertFalse(pill._visible)
+            self.assertEqual(Gtk.Widget.get_opacity(pill.win), 0.0)
+
+            # 改文案 + 改尺寸复显：应当场同步绘完并翻回 opacity=1.0，不进入 pending_reveal
+            pill.show_at(
+                rect=rect,
+                rx=0.35,
+                ry=0.52,
+                style_key="second",
+                left_markup="2买",
+                right_markup="岚山补货后更长的新商品×2",
+            )
+            self.assertFalse(pill._pending_reveal)
+            self.assertIsNone(pill._reveal_src_id)
+            self.assertEqual(pill._drawn_sig, pill._render_sig)
+            self.assertEqual(pill._drawn_size, pill._last_size)
+            self.assertEqual(round(Gtk.Widget.get_opacity(pill.win), 2), 1.0)
+
+            # 同内容再隐再显：保留 backing store，0 帧直接复显
+            pill.hide_pill()
+            pill.show_at(
+                rect=rect,
+                rx=0.35,
+                ry=0.52,
+                style_key="second",
+                left_markup="2买",
+                right_markup="岚山补货后更长的新商品×2",
+            )
+            self.assertFalse(pill._pending_reveal)
+            self.assertIsNone(pill._reveal_src_id)
+            self.assertEqual(round(Gtk.Widget.get_opacity(pill.win), 2), 1.0)
+        finally:
+            pill.destroy_cleanly()
+
 
 if __name__ == "__main__":
     unittest.main()

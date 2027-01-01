@@ -199,6 +199,38 @@ _COMPACT_LOG_KEEP_KEYWORDS = (
     "weekdays_activity_material",
     "temperature =",
     "is_burst =",
+    "cs_edu_initactor_record",
+)
+
+# 笔记 / 器材 / 阵容 / 协会 / 借用扫描协议关键词（供 recognition 分类与大厅无开局锚点日志提取）
+_COMPACT_LOG_SCAN_KEYWORDS = (
+    "note.cs_compound_note",
+    "note.cs_batch_compound_note",
+    "note.cs_batch_note_trans_finalactors",
+    "note.sc_note_decompose_info",
+    "dispatch:    note.",
+    "request_call:    note.",
+    "friend.cs_get_friend_tbl",
+    "borrow_note_info",
+    "edu_note_list",
+    "burn_state =",
+    "note_data =",
+    "card.cs_supactor_upgrade",
+    "card.cs_supactor_break_upgrade",
+    "card.sc_add_supactor",
+    "card.sc_remove_supactor",
+    "supactor_data =",
+    "guild_war.sc_guild_war_phase_change",
+    "guild_war.cs_guild_war_get_info",
+    "cs_edu_initactor_record",
+    "cs_get_showcase_finalactor_detail",
+    "cs_multi_finalactor_group",
+    "sc_add_finalactor",
+    "formation_train_note_select_view",
+    "train_note_main_view_v2",
+    "edu_end_note_breakdown_view",
+    "[UIManager]OpenUIView",
+    "[UIManager]CloseUIView",
 )
 
 # 亮/暗双色桌面反馈弹窗调色板（对齐 win_launcher.py 校园球馆战术板日/夜视觉体系）
@@ -404,19 +436,26 @@ def sanitize_text(text: str) -> str:
     for uname in sorted(candidates, key=len, reverse=True):
         out = re.sub(rf"(?<=[\\/:=\s\"']){re.escape(uname)}(?=[\\/:=\s\"']|$)", "<USER>", out)
 
-    # 4. 脱敏可能误入日志的凭据样式与云漫游口令 / 游戏账号 UID
+    # 4. 脱敏可能误入日志的凭据样式与云漫游口令 / 游戏账号 UID / 匿名指纹
     out = re.sub(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b", "<REDACTED_TOKEN>", out)
     out = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "<REDACTED_TOKEN>", out)
     out = re.sub(r"\bsk-[A-Za-z0-9_\-]{16,}\b", "<REDACTED_KEY>", out)
     out = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{6,}", r"\1<REDACTED>", out)
     out = re.sub(r"\bob_[A-Za-z0-9_.\-]{4,64}\b", "ob_<UID>", out)
+    out = re.sub(r"\bv_nick_[0-9a-fA-F]{6,}\b", "v_nick_<REDACTED>", out)
     out = re.sub(
-        r'(?i)("?(?:passphrase|account_uid_override|account_uid|auth_token|api_key|x-api-key)"?\s*[:=]\s*["\']?)([^"\'\r\n,}]+)(["\']?)',
+        r'(?i)((?:\\?["\'])?(?:passphrase|account_uid_override|account_uid|auth_token|api_key|x-api-key|crowd_dict_install_salt|feedback_app_key|role_name|friend_name|nick_name|nickname)(?:\\?["\'])?\s*[:=]\s*\\?["\'])([^"\'\\\r\n]+)(\\?["\'])',
         r"\1<REDACTED_SECRET>\3",
         out,
     )
+    out = re.sub(
+        r'(?i)((?:\\?["\'])?(?:passphrase|account_uid_override|account_uid|auth_token|api_key|x-api-key|crowd_dict_install_salt|feedback_app_key|role_name|friend_name|nick_name|nickname)(?:\\?["\'])?\s*[:=]\s*)([^\s"\'\\\r\n,}]+)',
+        r"\1<REDACTED_SECRET>",
+        out,
+    )
 
-    # 5. 若本机存在 config/cloud_sync.json 或 strategies/custom/*.json，精确脱敏其中配置的明文口令/UID/本机评分 auth_token
+    # 5. 若本机存在 config/cloud_sync.json、config/app_meta.json 或 strategies/custom/*.json，
+    #    精确脱敏其中配置的明文口令/UID/feedback_app_key/本机评分 auth_token
     try:
         cs_path = os.path.join(pc.CONFIG_DIR, "cloud_sync.json")
         if os.path.isfile(cs_path):
@@ -430,6 +469,17 @@ def sanitize_text(text: str) -> str:
                 if len(raw_uid) >= 4:
                     out = out.replace(f"ob_{raw_uid}", "ob_<UID>")
                     out = out.replace(raw_uid, "<REDACTED_UID>")
+    except Exception:
+        pass
+    try:
+        am_path = os.path.join(pc.CONFIG_DIR, "app_meta.json")
+        if os.path.isfile(am_path):
+            with open(am_path, "r", encoding="utf-8") as af:
+                am_cfg = json.load(af)
+            if isinstance(am_cfg, dict):
+                raw_app_key = str(am_cfg.get("feedback_app_key") or "").strip()
+                if len(raw_app_key) >= 6:
+                    out = out.replace(raw_app_key, "<REDACTED_APP_KEY>")
     except Exception:
         pass
     try:
@@ -474,7 +524,21 @@ _SENSITIVE_DIAG_KEYS: frozenset[str] = frozenset((
     "api_key",
     "x-api-key",
     "authorization",
+    "crowd_dict_install_salt",
+    "feedback_app_key",
+    "role_id",
+    "primary_role_id",
+    "active_profile_id",
+    "role_name",
+    "friend_eid",
+    "borrow_lenders",
+    "nickname_bindings",
+    "nickname_fingerprint",
+    "active_friend_id",
 ))
+
+# 仅在值为字符串（好友昵称）时脱敏，避免误伤 bucket_sweeps["friend"] / borrowed_by_channel["friend"] 等统计桶结构
+_SENSITIVE_STR_DIAG_KEYS: frozenset[str] = frozenset(("friend",))
 
 
 def sanitize_recursive(obj):
@@ -484,8 +548,13 @@ def sanitize_recursive(obj):
         cleaned = {}
         for k, v in obj.items():
             ks = str(k)
-            if ks.strip().lower() in _SENSITIVE_DIAG_KEYS:
+            k_low = ks.strip().lower()
+            if k_low in _SENSITIVE_DIAG_KEYS:
                 if v not in (None, ""):
+                    cleaned[ks] = "<REDACTED_SECRET>"
+                continue
+            if k_low in _SENSITIVE_STR_DIAG_KEYS and isinstance(v, str):
+                if v != "":
                     cleaned[ks] = "<REDACTED_SECRET>"
                 continue
             cleaned[ks] = sanitize_recursive(v)
@@ -952,7 +1021,11 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
 
         _od = _local_ocr.get_ocr_diagnostics()
         snap["ocr_diag"] = {
+            "platform": str(_od.get("platform") or ""),
             "backend": str(_od.get("backend") or ""),
+            "backend_failed": bool(_od.get("backend_failed", False)),
+            "language_unavailable": bool(_od.get("language_unavailable", False)),
+            "persistent_worker_ready": bool(_od.get("persistent_worker_ready", False)),
             "last_error": str(_od.get("last_error") or ""),
             "last_failure": str(_od.get("last_failure") or ""),
             "disabled_reason": str(_od.get("disabled_reason") or ""),
@@ -963,9 +1036,597 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
         }
     except Exception:
         pass
+
+    # 编队主角色 / 商店详情 / 雪原扭蛋链条 OCR 诊断（白名单紧凑提取，仅非空时写入）
+    raw_form_ocr = extra_dict.pop("formation_main_char_ocr_diag", state.get("_formation_main_char_ocr_diag"))
+    if isinstance(raw_form_ocr, dict) and raw_form_ocr:
+        f_out: dict = {}
+        for k in ("seq", "char_id", "prev_char_id", "elapsed_ms"):
+            val = raw_form_ocr.get(k)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    f_out[k] = int(val)
+                except (TypeError, ValueError):
+                    pass
+        if "ok" in raw_form_ocr and raw_form_ocr.get("ok") is not None:
+            f_out["ok"] = bool(raw_form_ocr.get("ok"))
+        for k in ("char_name", "match_method"):
+            val = raw_form_ocr.get(k)
+            if isinstance(val, str) and val.strip():
+                f_out[k] = val.strip()[:48]
+        if f_out:
+            snap["formation_main_char_ocr_diag"] = f_out
+
+    raw_store_ocr = extra_dict.pop("store_ocr_diag", state.get("_store_ocr_diag"))
+    if isinstance(raw_store_ocr, dict) and raw_store_ocr:
+        s_out: dict = {}
+        for item_id, entry in list(raw_store_ocr.items())[:12]:
+            if not isinstance(entry, dict):
+                continue
+            row: dict = {}
+            for k in ("name", "cat", "mode", "reason"):
+                val = entry.get(k)
+                if isinstance(val, str) and val.strip():
+                    row[k] = val.strip()[:64]
+            if "confidence" in entry and entry.get("confidence") is not None and not isinstance(entry.get("confidence"), bool):
+                try:
+                    row["confidence"] = round(float(entry["confidence"]), 3)
+                except (TypeError, ValueError):
+                    pass
+            if "approx" in entry and entry.get("approx") is not None:
+                row["approx"] = bool(entry.get("approx"))
+            if row:
+                s_out[str(item_id)] = row
+        if s_out:
+            snap["store_ocr_diag"] = s_out
+
+    raw_gasha_learned = extra_dict.pop("gasha_blizzard_learned_diag", state.get("_gasha_blizzard_learned_diag"))
+    if isinstance(raw_gasha_learned, dict) and raw_gasha_learned:
+        g_out: dict = {}
+        for cfg_k, entry in list(raw_gasha_learned.items())[:12]:
+            if not isinstance(entry, dict):
+                continue
+            row = {}
+            for k in ("orig_cfg_id", "base_cfg_id", "price"):
+                val = entry.get(k)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        row[k] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+            for k in ("tier_color", "reason", "title"):
+                val = entry.get(k)
+                if isinstance(val, str) and val.strip():
+                    row[k] = val.strip()[:64]
+            if row:
+                g_out[str(cfg_k)] = row
+        if g_out:
+            snap["gasha_blizzard_learned_diag"] = g_out
+
+    raw_cd = extra_dict.pop("crowd_dict_overlay", None)
+    cd_summary = _extract_crowd_dict_summary(raw_cd, base_dir=pc.BASE_DIR)
+    if cd_summary:
+        snap["crowd_dict_overlay"] = cd_summary
+
     if extra_dict:
         snap.update(extra_dict)
     return _sanitize_recursive(snap)
+
+
+def _extract_crowd_dict_summary(
+    crowd_dict_status: Optional[dict] = None,
+    *,
+    base_dir: Optional[str] = None,
+    hud_config: Optional[dict] = None,
+) -> dict:
+    """
+    提取众包词典叠加层摘要（严禁反向 import crowd_dict 以保持公开 src/ 严格 DAG 无环）：
+    - 优先消费上层注入的 `crowd_dict.get_overlay_status()`；
+    - 未注入时纯只读解析本地 `data/cache/community_dict_overlay.json` 兜底。
+    """
+    out: dict = {}
+    if isinstance(crowd_dict_status, dict) and crowd_dict_status:
+        out = {
+            "dict_version": str(crowd_dict_status.get("dict_version") or ""),
+            "source": str(crowd_dict_status.get("source") or ""),
+            "ingest_enabled": bool(crowd_dict_status.get("ingest_enabled", False)),
+            "ingest_paused": bool(crowd_dict_status.get("ingest_paused", False)),
+            "min_client_version": str(crowd_dict_status.get("min_client_version") or ""),
+            "published_at": str(crowd_dict_status.get("published_at") or ""),
+            "store_blizzard_count": int(crowd_dict_status.get("store_blizzard_count") or 0),
+            "store_ch5_count": int(crowd_dict_status.get("store_ch5_count") or 0),
+            "gasha_count": int(crowd_dict_status.get("gasha_count") or 0),
+            "last_refresh_ts": crowd_dict_status.get("last_refresh_ts"),
+            "last_refresh_result": str(crowd_dict_status.get("last_refresh_result") or ""),
+        }
+    else:
+        root = str(base_dir or pc.BASE_DIR or "")
+        ov_fp = os.path.join(root, "data", "cache", "community_dict_overlay.json") if root else ""
+        try:
+            ov = _read_json_bounded(ov_fp, 256 * 1024)
+            if isinstance(ov, dict) and "_skipped_too_large_bytes" not in ov:
+                si = ov.get("store_items") if isinstance(ov.get("store_items"), dict) else {}
+                blizz = si.get("blizzard") if isinstance(si.get("blizzard"), dict) else {}
+                ch5 = si.get("ch5") if isinstance(si.get("ch5"), dict) else {}
+                gasha = ov.get("blizzard_gashapon") if isinstance(ov.get("blizzard_gashapon"), dict) else {}
+                out = {
+                    "dict_version": str(ov.get("dict_version") or ""),
+                    "source": "cache_file",
+                    "ingest_enabled": bool(ov.get("ingest_enabled", False)),
+                    "ingest_paused": False,
+                    "min_client_version": str(ov.get("min_client_version") or ""),
+                    "published_at": str(ov.get("published_at") or ""),
+                    "store_blizzard_count": len(blizz),
+                    "store_ch5_count": len(ch5),
+                    "gasha_count": len(gasha),
+                    "last_refresh_ts": None,
+                    "last_refresh_result": "",
+                }
+        except Exception:
+            out = {}
+    if out and isinstance(hud_config, dict):
+        out["cfg_enabled"] = hud_config.get("crowd_dict_enabled")
+        out["cfg_pull_enabled"] = hud_config.get("crowd_dict_pull_enabled")
+    return out
+
+
+_HUD_CONFIG_SAFE_SCALARS: tuple[str, ...] = (
+    "schema_version",
+    "diegetic_mode",
+    "strategy_name",
+    "skill_mode",
+    "note_scan_min_rank",
+    "follow_game_focus",
+    "minimize_to_tray",
+    "auto_check_updates",
+    "show_changelog_after_update",
+    "last_seen_changelog_version",
+    "crowd_dict_enabled",
+    "crowd_dict_prompted",
+    "crowd_dict_pull_enabled",
+)
+
+
+def sanitize_hud_config(hud_config: Optional[dict], *, include_positions: bool = True) -> dict:
+    """按显式白名单脱敏导出 hud_config（绝不泄露 crowd_dict_install_salt 等私密键）。"""
+    if not isinstance(hud_config, dict):
+        return {}
+    safe_cfg: dict = {
+        "diegetic_mode": bool(hud_config.get("diegetic_mode", True)),
+        "recommendations": dict(hud_config.get("recommendations") or {}),
+        "focus": dict(hud_config.get("focus") or {}),
+    }
+    for k in _HUD_CONFIG_SAFE_SCALARS:
+        if k == "diegetic_mode":
+            continue
+        if k in hud_config:
+            safe_cfg[k] = hud_config[k]
+    if include_positions and isinstance(hud_config.get("hud_positions"), dict):
+        safe_cfg["hud_positions"] = dict(hud_config["hud_positions"])
+    return _sanitize_recursive(safe_cfg)
+
+
+_LIVE_SCAN_HUD_SAFE_KEYS: tuple[str, ...] = (
+    "kind",
+    "active",
+    "phase_state",
+    "active_view",
+    "active_tab",
+    "total_cards",
+    "rainbow_count",
+    "red_count",
+    "gold_count",
+    "min_rank",
+    "continuity_broken",
+    "mixed_order_detected",
+    "three_lights",
+    "ssr_count",
+    "new_count",
+    "reached_sr_boundary",
+    "cutoff_tier",
+    "min_score",
+    "card_count",
+    "in_team_count",
+    "cutoff_reached",
+    "bottom_reached",
+    "filter_active",
+    "updated_at",
+    "expires_at",
+)
+
+
+def _read_json_bounded(path: str, max_bytes: int) -> Optional[dict]:
+    if not path or not os.path.isfile(path):
+        return None
+    if os.path.getsize(path) > max_bytes:
+        return {"_skipped_too_large_bytes": int(os.path.getsize(path))}
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, dict) else None
+
+
+def build_scan_and_pool_diagnostic(
+    *,
+    base_dir: Optional[str] = None,
+    log_dir: str = "",
+    hud_config: Optional[dict] = None,
+    crowd_dict_status: Optional[dict] = None,
+) -> dict:
+    """
+    构建扫描/资产池/众包词典/日志排序的纯只读匿名诊断摘要：
+    - 严禁导出任何原始好友名、nickname_bindings、borrow_lenders、role_id、role_name 或本机路径；
+    - 严禁触碰 log_index.sqlite 或 data/battles/ 等重型目录；
+    - 每个子块独立 try/except 隔离，单个文件损坏绝不影响主反馈链路。
+    """
+    root = str(base_dir or pc.BASE_DIR or "")
+    data_dir = os.path.join(root, "data") if root else ""
+    out: dict = {}
+
+    note_scanned_names: set[str] = set()
+    equip_scanned_names: set[str] = set()
+
+    # 1. 实时扫描 HUD 状态（data/live_scan_hud_state.json）
+    try:
+        lsh_fp = os.path.join(data_dir, "live_scan_hud_state.json") if data_dir else ""
+        lsh = _read_json_bounded(lsh_fp, 64 * 1024)
+        if isinstance(lsh, dict):
+            if "_skipped_too_large_bytes" in lsh:
+                out["live_scan_hud"] = lsh
+            else:
+                compact_lsh = {k: lsh[k] for k in _LIVE_SCAN_HUD_SAFE_KEYS if k in lsh}
+                if compact_lsh:
+                    out["live_scan_hud"] = compact_lsh
+    except Exception as e:
+        out["live_scan_hud"] = {"_err": type(e).__name__}
+
+    # 2. 笔记池匿名结构摘要（data/note_pool.json，绝不泄露好友名/指纹/绑定表）
+    try:
+        np_fp = os.path.join(data_dir, "note_pool.json") if data_dir else ""
+        np_data = _read_json_bounded(np_fp, 6 * 1024 * 1024)
+        if isinstance(np_data, dict):
+            if "_skipped_too_large_bytes" in np_data:
+                out["note_pool"] = np_data
+            else:
+                own_notes = np_data.get("own_notes")
+                borrowed_notes = np_data.get("borrowed_notes")
+                own_iter = (
+                    own_notes.values()
+                    if isinstance(own_notes, dict)
+                    else (own_notes if isinstance(own_notes, list) else ())
+                )
+                borrowed_iter = (
+                    borrowed_notes.values()
+                    if isinstance(borrowed_notes, dict)
+                    else (borrowed_notes if isinstance(borrowed_notes, list) else ())
+                )
+                own_cnt = len(own_notes) if isinstance(own_notes, (dict, list)) else 0
+                borrowed_cnt = len(borrowed_notes) if isinstance(borrowed_notes, (dict, list)) else 0
+                ch_counts: dict[str, int] = {"guild": 0, "friend": 0, "both": 0, "unknown": 0}
+                for bn in borrowed_iter:
+                    if not isinstance(bn, dict):
+                        continue
+                    srcs = bn.get("borrow_sources")
+                    src_set = {str(s).strip().lower() for s in srcs} if isinstance(srcs, list) else set()
+                    has_g = "guild" in src_set
+                    has_f = "friend" in src_set
+                    if has_g and has_f:
+                        ch_counts["both"] += 1
+                    elif has_g:
+                        ch_counts["guild"] += 1
+                    elif has_f:
+                        ch_counts["friend"] += 1
+                    else:
+                        ch_counts["unknown"] += 1
+                _ = own_iter
+
+                scanned_logs = np_data.get("scanned_logs")
+                latest_np_mt = 0.0
+                if isinstance(scanned_logs, dict):
+                    note_scanned_names = {os.path.basename(str(k)) for k in scanned_logs.keys()}
+                    for meta_v in scanned_logs.values():
+                        if isinstance(meta_v, dict):
+                            try:
+                                latest_np_mt = max(latest_np_mt, float(meta_v.get("mtime") or 0))
+                            except (TypeError, ValueError):
+                                pass
+
+                sweeps_out: dict = {}
+                raw_sweeps = np_data.get("bucket_sweeps")
+                if isinstance(raw_sweeps, dict):
+                    for bk in ("own", "friend", "guild"):
+                        bv = raw_sweeps.get(bk)
+                        if isinstance(bv, dict):
+                            sweeps_out[bk] = {
+                                "date": str(bv.get("date") or ""),
+                                "mtime": bv.get("mtime"),
+                                "count": int(bv.get("count") or 0),
+                            }
+
+                fresh_out: dict = {}
+                raw_fresh = np_data.get("freshness")
+                if isinstance(raw_fresh, dict):
+                    fresh_out["state"] = str(raw_fresh.get("state") or "")
+                    fresh_out["dirty_count"] = int(raw_fresh.get("dirty_count") or 0)
+                    dr = raw_fresh.get("dirty_reasons")
+                    if isinstance(dr, list) and dr:
+                        fresh_out["dirty_reasons"] = [str(x)[:80] for x in dr[:5]]
+                    raw_fb = raw_fresh.get("buckets")
+                    if isinstance(raw_fb, dict):
+                        fb_out = {}
+                        for bk in ("own", "friend", "guild"):
+                            bv = raw_fb.get(bk)
+                            if isinstance(bv, dict):
+                                fb_out[bk] = {
+                                    "state": str(bv.get("state") or ""),
+                                    "last_sweep_date": str(bv.get("last_sweep_date") or ""),
+                                    "last_sweep_mtime": bv.get("last_sweep_mtime"),
+                                }
+                        if fb_out:
+                            fresh_out["buckets"] = fb_out
+
+                dirty_ev = np_data.get("dirty_events")
+                recent_dirty = []
+                if isinstance(dirty_ev, list):
+                    for ev in dirty_ev[-5:]:
+                        if isinstance(ev, dict):
+                            recent_dirty.append({
+                                "event": str(ev.get("event") or "")[:48],
+                                "label": str(ev.get("label") or "")[:64],
+                                "mtime": ev.get("mtime"),
+                            })
+
+                out["note_pool"] = {
+                    "own_count": own_cnt,
+                    "borrowed_count": borrowed_cnt,
+                    "borrowed_by_channel": ch_counts,
+                    "owned_actors_count": len(np_data.get("owned_actors") or []),
+                    "archived_count": len(np_data.get("archived_ids") or []),
+                    "soft_archived_own_count": len(np_data.get("soft_archived_own") or []),
+                    "soft_archived_borrowed_count": len(np_data.get("soft_archived_borrowed") or []),
+                    "min_kept_rank": np_data.get("min_kept_rank"),
+                    "scanned_logs_count": len(scanned_logs) if isinstance(scanned_logs, dict) else 0,
+                    "latest_scanned_mtime": round(latest_np_mt, 2) if latest_np_mt else 0,
+                    "last_authoritative_sweep_mtime": np_data.get("last_authoritative_sweep_mtime"),
+                    "settlement_auto_captured_mtime": np_data.get("settlement_auto_captured_mtime"),
+                    "bucket_sweeps": sweeps_out,
+                    "freshness": fresh_out,
+                    "dirty_events_count": len(dirty_ev) if isinstance(dirty_ev, list) else 0,
+                    "recent_dirty_events": recent_dirty,
+                }
+    except Exception as e:
+        out["note_pool"] = {"_err": type(e).__name__}
+
+    # 3. 器材池匿名结构摘要（data/equip_pool.json，绝不泄露 borrow_lenders）
+    try:
+        ep_fp = os.path.join(data_dir, "equip_pool.json") if data_dir else ""
+        ep_data = _read_json_bounded(ep_fp, 2 * 1024 * 1024)
+        if isinstance(ep_data, dict):
+            if "_skipped_too_large_bytes" in ep_data:
+                out["equip_pool"] = ep_data
+            else:
+                ep_scanned = ep_data.get("scanned_logs")
+                if isinstance(ep_scanned, dict):
+                    equip_scanned_names = {os.path.basename(str(k)) for k in ep_scanned.keys()}
+                raw_unk = ep_data.get("unknown_cfg_ids")
+                unk_ids = [int(x) for x in (raw_unk or [])[:30] if str(x).isdigit()] if isinstance(raw_unk, list) else []
+                mo = ep_data.get("manual_overrides") if isinstance(ep_data.get("manual_overrides"), dict) else {}
+                ep_fresh = ep_data.get("freshness") if isinstance(ep_data.get("freshness"), dict) else {}
+                out["equip_pool"] = {
+                    "schema_version": ep_data.get("schema_version"),
+                    "owned_count": len(ep_data.get("owned_cards") or {}),
+                    "borrowed_count": len(ep_data.get("borrowed_cards") or {}),
+                    "total_owned_card_ids_in_cache": ep_data.get("total_owned_card_ids_in_cache"),
+                    "scanned_logs_count": len(ep_scanned) if isinstance(ep_scanned, dict) else 0,
+                    "unknown_cfg_ids": unk_ids,
+                    "manual_override_counts": {
+                        "owned": len(mo.get("owned_cfg_ids") or []),
+                        "excluded": len(mo.get("excluded_cfg_ids") or []),
+                    },
+                    "dirty_events_count": len(ep_data.get("dirty_events") or []),
+                    "last_authoritative_sweep_mtime": ep_data.get("last_authoritative_sweep_mtime"),
+                    "freshness": {
+                        "state": str(ep_fresh.get("state") or ""),
+                        "dirty_count": int(ep_fresh.get("dirty_count") or 0),
+                        "dirty_reasons": [str(x)[:80] for x in (ep_fresh.get("dirty_reasons") or [])[:5]],
+                    },
+                }
+    except Exception as e:
+        out["equip_pool"] = {"_err": type(e).__name__}
+
+    # 4. 阵容成品卡池匿名摘要（data/roster_pool.json）
+    try:
+        rp_fp = os.path.join(data_dir, "roster_pool.json") if data_dir else ""
+        rp_data = _read_json_bounded(rp_fp, 2 * 1024 * 1024)
+        if isinstance(rp_data, dict):
+            if "_skipped_too_large_bytes" in rp_data:
+                out["roster_pool"] = rp_data
+            else:
+                dr_list = rp_data.get("dirty_reasons")
+                recent_rp_dirty = []
+                if isinstance(dr_list, list):
+                    for item in dr_list[-5:]:
+                        if isinstance(item, dict):
+                            recent_rp_dirty.append({
+                                "reason": str(item.get("reason") or "")[:64],
+                                "ts": item.get("ts"),
+                            })
+                        else:
+                            recent_rp_dirty.append({"reason": str(item)[:64]})
+                out["roster_pool"] = {
+                    "schema_version": rp_data.get("schema_version"),
+                    "updated_at": rp_data.get("updated_at"),
+                    "active_count": len(rp_data.get("active_roster") or []),
+                    "archived_count": len(rp_data.get("archived_roster") or []),
+                    "authoritative_sweep_ts": rp_data.get("authoritative_sweep_ts"),
+                    "authoritative_cutoff_tier": rp_data.get("authoritative_cutoff_tier"),
+                    "authoritative_min_score": rp_data.get("authoritative_min_score"),
+                    "dirty": bool(rp_data.get("dirty", False)),
+                    "dirty_reasons_count": len(dr_list) if isinstance(dr_list, list) else 0,
+                    "recent_dirty_reasons": recent_rp_dirty,
+                }
+    except Exception as e:
+        out["roster_pool"] = {"_err": type(e).__name__}
+
+    # 5. 多账号注册表匿名状态（data/profiles/profiles.json，绝不输出 role_id/role_name）
+    try:
+        pf_fp = os.path.join(data_dir, "profiles", "profiles.json") if data_dir else ""
+        pf_data = _read_json_bounded(pf_fp, 128 * 1024)
+        if isinstance(pf_data, dict) and "_skipped_too_large_bytes" not in pf_data:
+            raw_profiles = pf_data.get("profiles")
+            primary_id = str(pf_data.get("primary_role_id") or "").strip()
+            active_id = str(pf_data.get("active_profile_id") or "").strip()
+            out["profiles"] = {
+                "schema_version": pf_data.get("schema_version"),
+                "profile_count": len(raw_profiles) if isinstance(raw_profiles, dict) else 0,
+                "auto_switch_on_login": bool(pf_data.get("auto_switch_on_login", False)),
+                "has_primary": bool(primary_id),
+                "is_active_primary": bool(not active_id or (primary_id and active_id == primary_id)),
+            }
+    except Exception as e:
+        out["profiles"] = {"_err": type(e).__name__}
+
+    # 6. 众包公共词典本地叠加层状态（优先消费上层注入，兜底纯只读本地缓存，零循环依赖）
+    try:
+        cd_out = _extract_crowd_dict_summary(
+            crowd_dict_status,
+            base_dir=root,
+            hud_config=hud_config,
+        )
+        if cd_out:
+            out["crowd_dict"] = cd_out
+    except Exception as e:
+        out["crowd_dict"] = {"_err": type(e).__name__}
+
+    # 7. 游戏日志目录纯 stat 元数据体检（不读文件内容；检测跨年/mtime 排序差异）
+    try:
+        eff_log_dir = str(log_dir or "").strip()
+        if eff_log_dir and os.path.isdir(eff_log_dir):
+            entries: list[tuple[int, str, int]] = []
+            with os.scandir(eff_log_dir) as it:
+                for ent in it:
+                    if not ent.name.lower().endswith(".txt"):
+                        continue
+                    try:
+                        if not ent.is_file():
+                            continue
+                        st_f = ent.stat()
+                        entries.append((int(st_f.st_mtime_ns), ent.name, int(st_f.st_size)))
+                    except OSError:
+                        continue
+            if entries:
+                by_mtime = sorted(entries, key=lambda x: (x[0], x[1]), reverse=True)
+                by_lex = sorted(entries, key=lambda x: x[1], reverse=True)
+                recent_meta = []
+                for mt_ns, nm, sz in by_mtime[:5]:
+                    try:
+                        mt_iso = datetime.fromtimestamp(mt_ns / 1e9).strftime("%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        mt_iso = ""
+                    recent_meta.append({
+                        "name": nm,
+                        "size_bytes": sz,
+                        "mtime_iso": mt_iso,
+                        "in_note_scanned": nm in note_scanned_names,
+                        "in_equip_scanned": nm in equip_scanned_names,
+                    })
+                out["log_files_meta"] = {
+                    "total_txt_count": len(entries),
+                    "lex_vs_mtime_mismatch": bool(by_mtime[0][1] != by_lex[0][1]),
+                    "recent_logs": recent_meta,
+                }
+    except Exception as e:
+        out["log_files_meta"] = {"_err": type(e).__name__}
+
+    # 8. 脱敏核心配置摘要（不含 hud_positions 坐标表，省直投预算）
+    if isinstance(hud_config, dict) and hud_config:
+        out["hud_config"] = sanitize_hud_config(hud_config, include_positions=False)
+
+    return _sanitize_recursive(out)
+
+
+def _trim_state_snapshot_for_category(state_snapshot: dict, category_key: str) -> dict:
+    """识别类反馈在未开局默认空态下剔除零值育成占位字段，把预算留给扫描与 OCR 现场。"""
+    if not isinstance(state_snapshot, dict) or not state_snapshot:
+        return {}
+    if category_key != "recognition":
+        return dict(state_snapshot)
+    is_idle_edu = (
+        int(state_snapshot.get("round") or 0) <= 1
+        and not state_snapshot.get("last_train_cmds")
+        and state_snapshot.get("main_char_id") is None
+        and int(state_snapshot.get("gold") or 0) == 0
+        and not state_snapshot.get("store_items")
+    )
+    if not is_idle_edu:
+        return dict(state_snapshot)
+    drop_idle_keys = {
+        "props",
+        "prop_max",
+        "last_train_cmds",
+        "supactor_cfg_ids",
+        "supactor_trammel",
+        "focus_levels",
+        "train_counts",
+        "store_items",
+        "building_levels",
+        "building_materials",
+        "waka_refresh_used_weeks",
+        "gasha_dirty_slots",
+        "lamp_fired_events",
+        "active_states",
+    }
+    trimmed = {k: v for k, v in state_snapshot.items() if k not in drop_idle_keys}
+    trimmed["_idle_edu_fields_omitted"] = True
+    return trimmed
+
+
+def _compact_json_for_budget(obj: dict, max_chars: int) -> str:
+    """
+    在字符预算内序列化 JSON：超限时先切紧凑排版，再按优先级裁剪可丢弃大字段，
+    绝不从字符串中间硬切破坏 JSON 结构。
+    """
+    safe_obj = _sanitize_recursive(obj)
+    pretty = json.dumps(safe_obj, indent=2, ensure_ascii=False)
+    if len(pretty) <= max_chars:
+        return pretty
+
+    compact = json.dumps(safe_obj, ensure_ascii=False, separators=(",", ":"))
+    if len(compact) <= max_chars:
+        return compact
+
+    shrunk = dict(safe_obj)
+    # 逐级瘦身次要大块
+    if isinstance(shrunk.get("story_visual_ocr"), dict) and "options_debug" in shrunk["story_visual_ocr"]:
+        sv = dict(shrunk["story_visual_ocr"])
+        sv.pop("options_debug", None)
+        shrunk["story_visual_ocr"] = sv
+        shrunk["_budget_trimmed"] = True
+        compact = json.dumps(shrunk, ensure_ascii=False, separators=(",", ":"))
+        if len(compact) <= max_chars:
+            return compact
+
+    for big_k in ("store_ocr_diag", "gasha_blizzard_learned_diag", "active_ui_views", "last_train_cmds"):
+        val = shrunk.get(big_k)
+        if isinstance(val, list) and len(val) > 4:
+            shrunk[big_k] = val[:4]
+            shrunk["_budget_trimmed"] = True
+        elif isinstance(val, dict) and len(val) > 4:
+            shrunk[big_k] = dict(list(val.items())[:4])
+            shrunk["_budget_trimmed"] = True
+        compact = json.dumps(shrunk, ensure_ascii=False, separators=(",", ":"))
+        if len(compact) <= max_chars:
+            return compact
+
+    # 极端兜底：按序列化大小从大到小移除超额键，保证 JSON 语法 100% 有效
+    while len(compact) > max_chars and len(shrunk) > 2:
+        largest_k = max(
+            (k for k in shrunk.keys() if k != "_budget_trimmed"),
+            key=lambda k: len(json.dumps(shrunk[k], ensure_ascii=False, separators=(",", ":"))),
+        )
+        shrunk.pop(largest_k, None)
+        shrunk["_budget_trimmed"] = True
+        compact = json.dumps(shrunk, ensure_ascii=False, separators=(",", ":"))
+    return compact
 
 
 def collect_diagnostic_info(app_context: Optional[dict] = None) -> dict:
@@ -1050,10 +1711,12 @@ def _read_sanitized_log_tail(log_path: str, max_lines: int = 200) -> str:
         return f"# 读取日志片段失败: {sanitize_text(str(e))}\n"
 
 
-def extract_compact_run_log(log_path: str, max_chars: int = 24000) -> str:
+def extract_compact_run_log(log_path: str, max_chars: int = 24000, *, category_key: str = "") -> str:
     """
-    从最新游戏日志的最后一次开局锚点 (education.cs_start_education) 起，
-    剥离 Unity/XLua 堆栈与心跳噪声，浓缩为高密度脱敏协议日志（几十 MB -> 10~24 KB）。
+    从最新游戏日志提取高密度脱敏协议日志（几十 MB -> 10～24 KB）：
+    - 常规育成场景：从最后一次开局锚点 (education.cs_start_education) 起，剥离 Unity/XLua 堆栈与心跳噪声；
+    - `recognition` 识别/扫描分类或大厅无开局锚点日志：自动纳入笔记/协会/好友/器材/阵容扫描协议关键词，
+      避免再出现大厅反馈仅捞到几行无关日志的盲区。
     """
     if not log_path or not os.path.isfile(log_path):
         return ""
@@ -1066,13 +1729,25 @@ def extract_compact_run_log(log_path: str, max_chars: int = 24000) -> str:
             start_pos = fsize - scan_bytes
             f.seek(start_pos)
             chunk = f.read(scan_bytes)
+
+        is_recognition = str(category_key or "").strip().lower() == "recognition"
         idx = chunk.rfind(anchor)
-        if idx != -1:
+        if is_recognition:
+            # 识别/扫描类反馈可能发生在大厅或切回主界面，取尾部最多 2 MB 覆盖完整扫描过程
+            sub_bytes = chunk[-min(len(chunk), 2 * 1024 * 1024) :]
+        elif idx != -1:
             line_start = chunk.rfind(b"\n", 0, idx)
             sub_bytes = chunk[line_start + 1 if line_start != -1 else idx :]
         else:
-            # 无开局锚点时取尾部最多 512 KB
-            sub_bytes = chunk[-512 * 1024 :]
+            # 无开局锚点时取尾部最多 1 MB
+            sub_bytes = chunk[-min(len(chunk), 1024 * 1024) :]
+
+        include_scan_kw = is_recognition or (idx == -1)
+        active_keywords = (
+            _COMPACT_LOG_KEEP_KEYWORDS + _COMPACT_LOG_SCAN_KEYWORDS
+            if include_scan_kw
+            else _COMPACT_LOG_KEEP_KEYWORDS
+        )
 
         text = sub_bytes.decode("utf-8", errors="ignore")
         kept: list[str] = []
@@ -1102,7 +1777,7 @@ def extract_compact_run_log(log_path: str, max_chars: int = 24000) -> str:
                 if s == "}" or block_lines >= 20:
                     in_compact_block = False
                 continue
-            if any(kw in s for kw in _COMPACT_LOG_KEEP_KEYWORDS):
+            if any(kw in s for kw in active_keywords):
                 line_lim = 800 if ("skill_list" in s or "team_building" in s) else 240
                 kept.append(sanitize_text(s[:line_lim]))
 
@@ -1178,16 +1853,24 @@ def export_diagnostic_zip(
     runtime_error_path: str = "",
     include_screenshot: bool = False,
     game_rect: Optional[tuple[int, int, int, int]] = None,
+    scan_diag: Optional[dict] = None,
+    include_scan_diag: bool = True,
+    category_key: str = "",
+    log_dir: str = "",
+    screenshot_bytes: bytes = b"",
+    screenshot_mime: str = "",
+    crowd_dict_status: Optional[dict] = None,
 ) -> str:
     """
     一键导出超级脱敏诊断 zip 包：
     - diagnostic_env.json（脱敏环境与窗口信息）
     - state_snapshot.json（脱敏实时内存状态快照，如有）
+    - scan_and_pool_diag.json（脱敏扫描/资产池/词典/日志排序体检摘要，如有）
     - edu_log_compact.txt（本局剥离堆栈后的精简关键日志，如有）
     - log_tail_sanitized.txt（最新日志末尾 200 行脱敏片段，如有）
     - runtime_error_sanitized.log（客户端运行异常日志，如有）
-    - hud_config_sanitized.json（仅开关与偏科，无本机路径）
-    - screenshot.png（可选：当前游戏窗口截图）
+    - hud_config_sanitized.json（显式白名单脱敏配置，无本机路径与私密盐）
+    - screenshot.png / screenshot.jpg（可选：玩家主动附带或勾选的游戏窗口截图）
     """
     target_dir = out_dir
     if not target_dir:
@@ -1197,6 +1880,18 @@ def export_diagnostic_zip(
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     zip_path = os.path.join(target_dir, f"hoopcoach_diag_{ts}.zip")
+
+    eff_log_dir = str(log_dir or (os.path.dirname(log_path) if log_path else "")).strip()
+    eff_scan_diag = scan_diag
+    if eff_scan_diag is None and include_scan_diag:
+        try:
+            eff_scan_diag = build_scan_and_pool_diagnostic(
+                log_dir=eff_log_dir,
+                hud_config=hud_config,
+                crowd_dict_status=crowd_dict_status,
+            )
+        except Exception:
+            eff_scan_diag = None
 
     safe_diag = _sanitize_recursive(diag_info or {})
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1209,17 +1904,18 @@ def export_diagnostic_zip(
                 "state_snapshot.json",
                 json.dumps(_sanitize_recursive(state_snapshot), indent=2, ensure_ascii=False) + "\n",
             )
+        if isinstance(eff_scan_diag, dict) and eff_scan_diag:
+            zf.writestr(
+                "scan_and_pool_diag.json",
+                json.dumps(_sanitize_recursive(eff_scan_diag), indent=2, ensure_ascii=False) + "\n",
+            )
         if isinstance(hud_config, dict):
-            safe_cfg = {
-                "diegetic_mode": bool(hud_config.get("diegetic_mode", True)),
-                "recommendations": dict(hud_config.get("recommendations") or {}),
-                "focus": dict(hud_config.get("focus") or {}),
-            }
+            safe_cfg = sanitize_hud_config(hud_config, include_positions=True)
             zf.writestr(
                 "hud_config_sanitized.json",
-                json.dumps(_sanitize_recursive(safe_cfg), indent=2, ensure_ascii=False) + "\n",
+                json.dumps(safe_cfg, indent=2, ensure_ascii=False) + "\n",
             )
-        compact_txt = extract_compact_run_log(log_path, max_chars=28000)
+        compact_txt = extract_compact_run_log(log_path, max_chars=28000, category_key=category_key)
         if compact_txt:
             zf.writestr("edu_log_compact.txt", compact_txt)
         tail_txt = _read_sanitized_log_tail(log_path, max_lines=200)
@@ -1228,7 +1924,10 @@ def export_diagnostic_zip(
         err_txt = _read_sanitized_runtime_error_log(runtime_error_path, max_chars=8000)
         if err_txt:
             zf.writestr("runtime_error_sanitized.log", err_txt)
-        if include_screenshot and game_rect:
+        if screenshot_bytes:
+            shot_name = "screenshot.jpg" if str(screenshot_mime or "").lower() == "image/jpeg" else "screenshot.png"
+            zf.writestr(shot_name, bytes(screenshot_bytes))
+        elif include_screenshot and game_rect:
             png_bytes = capture_window_screenshot_png(game_rect)
             if png_bytes:
                 zf.writestr("screenshot.png", png_bytes)
@@ -1401,6 +2100,10 @@ def submit_feedback_via_worker(
     screenshot_b64: str = "",
     screenshot_mime: str = "",
     source: str = "desktop",
+    scan_diag: Optional[dict] = None,
+    hud_config: Optional[dict] = None,
+    log_dir: str = "",
+    crowd_dict_status: Optional[dict] = None,
 ) -> tuple[bool, dict]:
     """
     通过自建 Cloudflare Worker 免登一键提交结构化脱敏反馈至 GitHub Issue。
@@ -1449,8 +2152,22 @@ def submit_feedback_via_worker(
     if include_diag:
         payload["env_markdown"] = _format_env_lines(diag_info)
         if isinstance(state_snapshot, dict) and state_snapshot:
-            payload["state_snapshot"] = json.dumps(_sanitize_recursive(state_snapshot), indent=2, ensure_ascii=False)
-        compact_log = extract_compact_run_log(log_path, max_chars=24000)
+            trimmed_snap = _trim_state_snapshot_for_category(state_snapshot, category_key)
+            payload["state_snapshot"] = _compact_json_for_budget(trimmed_snap, 13500)
+        eff_scan_diag = scan_diag
+        if eff_scan_diag is None and str(category_key or "").strip().lower() != "feature":
+            eff_ld = str(log_dir or (os.path.dirname(log_path) if log_path else "")).strip()
+            try:
+                eff_scan_diag = build_scan_and_pool_diagnostic(
+                    log_dir=eff_ld,
+                    hud_config=hud_config,
+                    crowd_dict_status=crowd_dict_status,
+                )
+            except Exception:
+                eff_scan_diag = None
+        if isinstance(eff_scan_diag, dict) and eff_scan_diag:
+            payload["scan_diag"] = _compact_json_for_budget(eff_scan_diag, 7800)
+        compact_log = extract_compact_run_log(log_path, max_chars=24000, category_key=category_key)
         if compact_log:
             payload["compact_log"] = compact_log
         err_txt = _read_sanitized_runtime_error_log(runtime_error_path, max_chars=5000)
@@ -1901,8 +2618,11 @@ def open_feedback_dialog(
     ctx = get_context_fn() if callable(get_context_fn) else {}
     diag_info = collect_diagnostic_info(ctx)
     log_path = str(ctx.get("log_path") or "")
+    log_dir = str(ctx.get("log_dir") or (os.path.dirname(log_path) if log_path else ""))
     hud_config = ctx.get("hud_config") if isinstance(ctx.get("hud_config"), dict) else None
     state_snapshot = ctx.get("state_snapshot") if isinstance(ctx.get("state_snapshot"), dict) else None
+    scan_diag = ctx.get("scan_diag") if isinstance(ctx.get("scan_diag"), dict) else None
+    crowd_dict_status = ctx.get("crowd_dict_status") if isinstance(ctx.get("crowd_dict_status"), dict) else None
     game_rect = ctx.get("game_rect") if isinstance(ctx.get("game_rect"), (list, tuple)) else None
     runtime_error_path = str(ctx.get("runtime_error_path") or "")
     worker_url = str(meta.get("feedback_worker_url") or "").strip()
@@ -3210,14 +3930,22 @@ def open_feedback_dialog(
 
     def _on_export_zip() -> None:
         try:
+            inc_diag = bool(var_include_diag.get())
             zpath = export_diagnostic_zip(
                 diag_info,
                 log_path=log_path,
                 hud_config=hud_config,
-                state_snapshot=(state_snapshot if var_include_diag.get() else None),
-                runtime_error_path=(runtime_error_path if var_include_diag.get() else ""),
+                state_snapshot=(state_snapshot if inc_diag else None),
+                runtime_error_path=(runtime_error_path if inc_diag else ""),
                 include_screenshot=False,
                 game_rect=tuple(game_rect) if game_rect else None,
+                scan_diag=scan_diag,
+                include_scan_diag=True,
+                category_key=var_cat.get(),
+                log_dir=log_dir,
+                screenshot_bytes=(attached_shot["bytes"] if attached_shot.get("bytes") else b""),
+                screenshot_mime=(attached_shot["mime"] if attached_shot.get("bytes") else ""),
+                crowd_dict_status=crowd_dict_status,
             )
             exported_zip[0] = zpath
             var_status.set(f"✓ 已导出本地诊断包：{os.path.basename(zpath)}（可拖入 GitHub 或群聊）")
@@ -3309,6 +4037,10 @@ def open_feedback_dialog(
                 screenshot_b64=shot_b64,
                 screenshot_mime=shot_mime,
                 source="desktop",
+                scan_diag=(scan_diag if inc_diag else None),
+                hud_config=(hud_config if inc_diag else None),
+                log_dir=(log_dir if inc_diag else ""),
+                crowd_dict_status=(crowd_dict_status if inc_diag else None),
             )
             try:
                 dlg.after(0, lambda: _on_worker_done(ok, res, cur_sig, note_s, bool(shot_b64)))

@@ -46,12 +46,16 @@ from .primitives import (
     get_weekday_supply_vps_scale,
     has_doumeki_in_lineup,
     has_pending_blizzard_shop_ppa_growth,
+    is_bliz_shop_cycle_terminal_weekday,
+    is_final_clearance_round,
+    is_fixed_shop_refresh_weekday,
     is_match_day_round,
     is_non_crit_equip,
     is_store_item_buyable,
     trammel_comp_increment,
 )
 from .strategy import (
+    build_turn_context,
     fast_strategy_archetype,
     get_default_strategy,
     get_passive_sat_allowance,
@@ -102,7 +106,7 @@ def _remaining_shop_cycle_weekday_trains(state: Optional[dict]) -> int:
     if exp_r <= 0 or is_match_day_round(state, exp_r):
         return 0
     if is_blizzard_chapter(state):
-        if exp_r in (9, 44) or exp_r >= 45:
+        if is_bliz_shop_cycle_terminal_weekday(state, exp_r):
             return 0
         wd_rounds = blizzard_weekday_rounds_for_state(state)
         if exp_r not in wd_rounds:
@@ -324,8 +328,7 @@ def calc_arashiyama_bond_net_option_ev(
     b_cycle = _estimate_arashi_cycle_budget(state, store_items, p_eff)
 
     exp_r = infer_exp_round(state)
-    cid = int(state.get("chapter_cfg_id", 7) or 7)
-    is_clearance = bool((is_blizzard_chapter(state) and ((cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48))) or exp_r >= 48)
+    is_clearance = is_final_clearance_round(state, exp_r)
     gold_now = max(0, int(state.get("gold", 0) or 0))
     hard_gold_reserve, _ = get_weekday_gold_reserve(state, strategy=strat_eff)
     gold_task = state.get("active_gold_task")
@@ -846,7 +849,7 @@ def _estimate_arashi_cycle_budget(
         9 if exp_r <= 9 else ((((exp_r - 1) // 7) + 1) * 7 if exp_r <= 42 else 48)
     )
     expected_income = 0
-    if exp_r < refresh_r and exp_r not in (9, 44):
+    if exp_r < refresh_r and not is_fixed_shop_refresh_weekday(exp_r):
         if is_bliz:
             sat_rounds = blizzard_sat_rounds_for_state(state)
             wd_rounds = blizzard_weekday_rounds_for_state(state)
@@ -1197,8 +1200,7 @@ def calc_arashiyama_slot_opp_cost(
         return 0.0
 
     exp_r = infer_exp_round(state)
-    cid = int(state.get("chapter_cfg_id", 7) or 7)
-    is_clearance = bool((is_blizzard_chapter(state) and ((cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48))) or exp_r >= 48)
+    is_clearance = is_final_clearance_round(state, exp_r)
 
     _kg_cache: dict[float, float] = {}
 
@@ -1294,11 +1296,7 @@ def calc_arashiyama_exact_burn_losses(
         return zeros
 
     exp_r = infer_exp_round(state)
-    cid = int(state.get("chapter_cfg_id", 7) or 7)
-    is_clearance = bool(
-        (is_blizzard_chapter(state) and ((cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48)))
-        or exp_r >= 48
-    )
+    is_clearance = is_final_clearance_round(state, exp_r)
 
     _kg_cache: dict[float, float] = {}
 
@@ -1398,7 +1396,7 @@ def eval_arashiyama_midweek_early_drain(
         return infeasible
 
     exp_r = infer_exp_round(state)
-    if exp_r in (9, 44) or exp_r >= 45 or is_match_day_round(state, exp_r):
+    if is_bliz_shop_cycle_terminal_weekday(state, exp_r) or is_match_day_round(state, exp_r):
         return infeasible
     is_w1_weekend_call = bool(allow_w1_weekend and exp_r in (6, 7))
     is_sun_clearance_call = bool(allow_sunday_clearance and exp_r > 7 and exp_r % 7 == 0)
@@ -2215,16 +2213,27 @@ def eval_weekday_store_stat_buy_advice(
     """
     if not store_items:
         return None
-    arch_key, _, _ = fast_strategy_archetype(strategy)
-    exp_r = infer_exp_round(state)
-    is_refresh_day = exp_r in (9, 44)
-    is_blz_refresh_open = is_blizzard_chapter(state) and is_refresh_day
+    tctx = build_turn_context(state, strategy)
+    arch_key = tctx.arch_key
+    exp_r = tctx.exp_round
+    is_refresh_day = tctx.is_fixed_shop_refresh_weekday
+    is_blz_refresh_open = tctx.is_bliz and is_refresh_day
     if arch_key != "store" and not is_blz_refresh_open:
         return None
     has_shira_paid_item = (
         arch_key == "store"
         and any(
             (lambda r: r[0] and not r[1])(is_shirakami_special_store_item(it.get("id", 0), it.get("price", 0), state))
+            and int(it.get("id", 0) or 0) not in SHIRAKAMI_SUPER_DRINK_PS
+            for it in store_items
+            if is_store_item_buyable(it)
+        )
+    )
+    has_shira_zero_gold_item = (
+        has_shira_paid_item
+        and any(
+            int(it.get("price", 0) or 0) == 0
+            and (lambda r: r[0] and not r[1])(is_shirakami_special_store_item(it.get("id", 0), it.get("price", 0), state))
             and int(it.get("id", 0) or 0) not in SHIRAKAMI_SUPER_DRINK_PS
             for it in store_items
             if is_store_item_buyable(it)
@@ -2238,7 +2247,7 @@ def eval_weekday_store_stat_buy_advice(
         and gold_task.get("status") == 1
         and exp_r <= int(gold_task.get("deadline_round", 31) or 31)
     )
-    if has_gold_task and gold < 680:
+    if has_gold_task and gold < 680 and not has_shira_zero_gold_item:
         return None
 
     gold_reserve, _ = get_weekday_gold_reserve(state, strategy=strategy)
@@ -2317,7 +2326,8 @@ def eval_weekday_store_stat_buy_advice(
                 # （仅当方案 B 周中先清槽激活且该件仍可触发补货时放行）
                 continue
             # 白神 2★ 原价 30 金超强力商品（含被 2★ 名雪减至 0 金；~95 EV）豁免常规属性书底仓拦截，买得起且净赚为正即必买
-            if price < 0 or price > gold:
+            # 冲 650 金任务期间仅放行折 0 金版本，付费版仍受任务现金线保护
+            if price < 0 or price > gold or (has_gold_task and gold < 680 and price > 0):
                 continue
             raw_gross_ev = 95.0
             gross_ev = raw_gross_ev
@@ -2449,6 +2459,118 @@ def eval_weekday_store_stat_buy_advice(
     }
 
 
+def _can_exec_shop_sequence(
+    seq: list[dict],
+    shelf_by_id: dict[int, dict],
+    eff_gold: int,
+    base_buy_cnt: int,
+    state: dict,
+    has_hinata: bool,
+) -> int:
+    """返回按给定顺序从头可执行购买的项数（含日向买3返30现金流模拟）。"""
+    sim_g = max(0, int(eff_gold))
+    sim_bc = max(0, int(base_buy_cnt))
+    done = 0
+    for it in seq:
+        iid = int(it.get("id", 0) or 0)
+        p = (
+            max(0, int(it["price"]))
+            if it.get("price") is not None
+            else max(0, int((shelf_by_id.get(iid) or {}).get("price", 0) or 0))
+        )
+        cnt = max(1, int(it.get("count", 1) or 1))
+        for _ in range(cnt):
+            if sim_g < p:
+                return done
+            reb = (
+                calc_hinata_buy3_rebate(state, cur_buy_cnt=sim_bc, step_buys=1, allow_progress_credit=False)[0]
+                if has_hinata
+                else 0
+            )
+            sim_g = sim_g - p + reb
+            sim_bc += 1
+        done += 1
+    return done
+
+
+def _reorder_arashi_exhausted_inline_finish(
+    items: list[dict],
+    state: dict,
+    *,
+    avail_gold: Optional[int] = None,
+) -> list[dict]:
+    """
+    6/6 岚山补货槽刚耗尽（rem_total == 0）时的零损原地收尾：
+    - 若玩家刚购入并触发最后一槽的商品（last_store_buy_item_id）仍在待买清单中，
+      且其前置到常规待买项最前（紧随真免费/大乐透/赌体药之后）不引入任何现金死锁，
+      则将其置顶并标 `inline_finish_prio=True`，避免刚补出最后 1~2 份就被折0金小件或普通药水插队。
+    - 无 last_store_buy_item_id 时严格原样返回，零漂移。
+    """
+    last_buy_id = int(state.get("last_store_buy_item_id", 0) or 0)
+    if last_buy_id <= 0 or len(items) <= 1:
+        return list(items)
+
+    shelf_by_id: dict[int, dict] = {}
+    for sit in (state.get("store_items") or []):
+        if isinstance(sit, dict) and is_store_item_buyable(sit):
+            sid = int(sit.get("id", 0) or 0)
+            if sid > 0 and sid not in shelf_by_id:
+                shelf_by_id[sid] = sit
+
+    front_locked: list[dict] = []
+    flex_items: list[dict] = []
+    free_gold_gain = 0
+    for it in items:
+        iid = int(it.get("id", 0) or 0)
+        shelf_lookup = shelf_by_id.get(iid)
+        price = (
+            max(0, int(it["price"]))
+            if it.get("price") is not None
+            else max(0, int((shelf_lookup or {}).get("price", 0) or 0))
+        )
+        cnt = max(1, int(it.get("count", 1) or 1))
+        shelf_it = shelf_lookup or {"id": iid, "price": price, "num": cnt}
+        restockable = is_store_item_arashiyama_restockable(shelf_it, state)
+        kind = str(it.get("kind") or it.get("cat") or "other")
+        is_pure_free = bool(price == 0 and not restockable and kind in ("free", "free_urgent"))
+        is_gamble_item = bool(kind == "gamble_pot" or it.get("is_gamble") or it.get("gamble_work_option_first"))
+        if is_pure_free:
+            front_locked.append(dict(it))
+            meta_f = get_store_item_meta(iid, state) or {}
+            g_unit_f = int(meta_f.get("gold_gain", 0) or 0)
+            if g_unit_f <= 0 and iid in SHIRAKAMI_GOLD_GIFT_GOLD:
+                g_unit_f = int(SHIRAKAMI_GOLD_GIFT_GOLD[iid])
+            free_gold_gain += g_unit_f * cnt
+        elif kind == "gold_arb" or is_gamble_item:
+            front_locked.append(dict(it))
+        else:
+            flex_items.append(dict(it))
+
+    target_idx = None
+    for idx_f, it_f in enumerate(flex_items):
+        if int(it_f.get("id", 0) or 0) == last_buy_id:
+            target_idx = idx_f
+            break
+    if target_idx is None:
+        return list(items)
+
+    cand_flex = [dict(flex_items[target_idx])] + [
+        dict(x) for i, x in enumerate(flex_items) if i != target_idx
+    ]
+    cand_flex[0]["inline_finish_prio"] = True
+    gold_now = int(state.get("gold", 0) or 0) if avail_gold is None else int(avail_gold)
+    eff_g = max(0, gold_now + free_gold_gain)
+    has_hinata = get_hinata_rebate_cap(state) > 0
+    base_bc = max(0, int(state.get("normal_store_buy_cnt", 0) or 0))
+    orig_seq = front_locked + flex_items
+    cand_seq = front_locked + cand_flex
+    if _can_exec_shop_sequence(cand_seq, shelf_by_id, eff_g, base_bc, state, has_hinata) < _can_exec_shop_sequence(
+        orig_seq, shelf_by_id, eff_g, base_bc, state, has_hinata
+    ):
+        return list(items)
+    return cand_seq
+
+
 def order_items_for_arashiyama_restock(
     items: list[dict],
     state: dict,
@@ -2459,18 +2581,25 @@ def order_items_for_arashiyama_restock(
     arashi_early_drain: bool = False,
 ) -> list[dict]:
     """
-    岚山吟子（1041）商店购买先后序统一重排器（未带 1041 或本轮 6 次补货已满时原样返回，绝对零漂移）：
-    1. 真免费不占补货槽（orig_price == 0，如老板的赠礼、白神 0★ 赠礼、买5/15补给箱）永远排最前先领；
-    2. 本轮剩余补货槽 > 0 时，计算可补货大件（属性大件/白神 2★ 特供）的单槽期望净变现 per_slot_net_ev：
-       - 优先把「正在叠层中（2★已补未满）→ 单槽净变现最高且买得起连补」的顶级大件提至药水/Buff/便宜件/
-         名雪 0 金折后低 EV 小件之前，并标注 `arashiyama_restock_prio=True` 供 HUD 底栏贴纸遵循；
+    岚山吟子（1041）商店购买先后序统一重排器（零策略损耗·最少切项）：
+    1. 未带 1041 原样返回；带 1041 且 6 槽刚耗尽（rem_total == 0）时，若刚点过的商品仍在清单中且无现金死锁，原地收尾；
+    2. 真免费不占补货槽（orig_price == 0，如老板的赠礼、白神 0★ 赠礼、买5/15补给箱）永远排最前先领；
+    3. 本轮剩余补货槽 > 0 时，执行零损最少切项排单：
+       - 定理 1（满补 0 占槽无条件收尾）：已达单品补货上限（cur_r >= per_item_cap）的商品，按「实际计划买单 +
+         预算受限未入池货 + 剩余最坏补货槽」精确校验现金充裕与最坏余金边际 EV > 0，满足即稳居队首原地买空；
+       - 定理 2（半补零挤占原地连点）：已补过但未满上限（0 < cur_r < per_item_cap）的高优商品，若本身已并列最优
+         或「自身剩余可吃槽 + 所有严格更优竞品最大可吃槽 ≤ 全店剩余槽数」且现金充裕，则保持队首连点买空，
+         配合状态机 `last_store_buy_item_id` 焦点决胜避免来回切换商品；
        - 严格扣减刚需药水费用防挤穿，且自动维护日向巡（1047）返现解锁的可执行预算顺序防死锁。
     """
     if not items or len(items) <= 1:
         return list(items)
     prof = get_arashiyama_restock_profile(state)
-    if not prof.get("active") or int(prof.get("rem_total", 0)) <= 0:
+    if not prof.get("active"):
         return list(items)
+    rem_total_cur = int(prof.get("rem_total", 0) or 0)
+    if rem_total_cur <= 0:
+        return _reorder_arashi_exhausted_inline_finish(items, state, avail_gold=avail_gold)
 
     strat_eff = strategy if strategy is not None else get_default_strategy()
     shelf_by_id: dict[int, dict] = {}
@@ -2627,6 +2756,7 @@ def order_items_for_arashiyama_restock(
             is_slot_value_like,
             is_discounted_zero_restock,
             is_shira_stat_sp,
+            is_bond_like,
         ))
         if is_slot_value_like:
             prev_sc = stat_cands_by_id.get(iid)
@@ -2705,8 +2835,110 @@ def order_items_for_arashiyama_restock(
     )
     can_afford_full_clear = (eff_gold + est_hinata_reb) >= full_clear_cost
     is_gold_bottleneck = (not prof.get("has_hk2")) and (not can_afford_full_clear)
-    rem_after_full_clear = max(0, eff_gold + est_hinata_reb - full_clear_cost)
     per_cap_cur = int(prof.get("per_item_cap", 2) or 2)
+    last_buy_id = int(state.get("last_store_buy_item_id", 0) or 0)
+
+    # 精确计算「实际计划买单 + 预算受限未入池货 + 剩余最坏补货槽」总成本（供定理 1 满补收尾 & 定理 2 零挤占连点共用）：
+    # 避免因 DP 主动拒绝的低净 EV 多余份（如 R14 234g 时不买第 2 瓶 70g 饮料）虚高 full_clear_cost 而误杀零损原地收尾。
+    planned_cost = 0
+    planned_qty = 0
+    planned_cnt_by_id: dict[int, int] = {}
+    plan_slot_prices: list[int] = []
+    plan_slot_seen: set[int] = set()
+    for (
+        _idx_p,
+        it_p,
+        m_p,
+        u_ev_p,
+        p_p,
+        rst_p,
+        slot_val_p,
+        disc0_p,
+        _shira_p,
+        bond_p,
+    ) in raw_scored:
+        iid_p = int(it_p.get("id", 0) or 0)
+        cnt_p = max(1, int(it_p.get("count", 1) or 1))
+        planned_cost += p_p * cnt_p
+        planned_qty += cnt_p
+        planned_cnt_by_id[iid_p] = planned_cnt_by_id.get(iid_p, 0) + cnt_p
+        if (
+            rst_p
+            and (slot_val_p or bond_p)
+            and (not disc0_p)
+            and m_p["can_restock"]
+            and iid_p not in plan_slot_seen
+            and (is_final or m_p["per_slot_net_ev"] > 0.0 or u_ev_p > float(p_p) * gold_unit_opp)
+        ):
+            plan_slot_seen.add(iid_p)
+            rem_item_p = max(0, per_cap_cur - int(m_p.get("cur_restocked", 0) or 0))
+            if rem_item_p > 0:
+                plan_slot_prices.extend([p_p] * rem_item_p)
+
+    g_post_plan = max(0, eff_gold - planned_cost)
+    unpicked_viable_cost = 0
+    unpicked_viable_qty = 0
+    restock_tbl_cur = prof.get("restock_tbl") or {}
+    for sid_u, sc_u in stat_cands_by_id.items():
+        if sc_u.get("is_discounted_zero"):
+            continue
+        extra_u = max(0, int(sc_u.get("stock_num", 0) or 0) - planned_cnt_by_id.get(sid_u, 0))
+        if extra_u <= 0:
+            continue
+        p_u = max(0, int(sc_u.get("price", 0) or 0))
+        u_ev_u = float(sc_u.get("unit_ev", 0.0) or 0.0)
+        if u_ev_u <= 0.0:
+            continue
+        is_budget_excluded = False
+        if is_final:
+            is_budget_excluded = True
+        elif p_u <= 0:
+            is_budget_excluded = True
+        elif g_post_plan >= p_u:
+            kg_step_u = calc_keep_gold_ev(g_post_plan, state, strategy=strat_eff) - calc_keep_gold_ev(
+                g_post_plan - p_u, state, strategy=strat_eff
+            )
+            if u_ev_u > max(0.0, kg_step_u) + 0.5:
+                is_budget_excluded = True
+        elif u_ev_u > float(p_u) * gold_unit_opp:
+            is_budget_excluded = True
+        if is_budget_excluded:
+            unpicked_viable_cost += p_u * extra_u
+            unpicked_viable_qty += extra_u
+            if sc_u.get("is_restockable") and sid_u not in plan_slot_seen:
+                plan_slot_seen.add(sid_u)
+                rem_item_u = max(0, per_cap_cur - int(restock_tbl_cur.get(sid_u, 0) or 0))
+                if rem_item_u > 0:
+                    plan_slot_prices.extend([p_u] * rem_item_u)
+
+    plan_slot_prices.sort(reverse=True)
+    top_plan_rst = plan_slot_prices[:rem_total_cur]
+    worst_plan_cost = planned_cost + unpicked_viable_cost + sum(top_plan_rst)
+    total_plan_buys = planned_qty + unpicked_viable_qty + len(top_plan_rst)
+    est_plan_reb = (
+        calc_hinata_buy3_rebate(
+            state,
+            cur_buy_cnt=base_buy_cnt + pure_free_qty,
+            step_buys=total_plan_buys,
+            allow_progress_credit=False,
+        )[0]
+        if (total_plan_buys > 0 and has_hinata)
+        else 0
+    )
+    can_afford_plan_clear = (eff_gold + est_plan_reb) >= worst_plan_cost
+    rem_after_plan_clear = max(0, eff_gold + est_plan_reb - worst_plan_cost)
+
+    def _is_unconditionally_profitable(it_obj: dict, price_v: int, u_ev_v: float) -> bool:
+        if u_ev_v <= 0.0:
+            return False
+        if is_final or price_v <= 0:
+            return True
+        cnt_v = max(1, int(it_obj.get("count", 1) or 1))
+        spend_v = price_v * cnt_v
+        kg_after_hi = calc_keep_gold_ev(rem_after_plan_clear + spend_v, state, strategy=strat_eff)
+        kg_after_lo = calc_keep_gold_ev(rem_after_plan_clear, state, strategy=strat_eff)
+        post_clear_opp = max(gold_unit_opp, max(0.0, (kg_after_hi - kg_after_lo) / float(spend_v)))
+        return u_ev_v > float(price_v) * post_clear_opp
 
     scored_rest: list[tuple[int, dict, bool, dict, float, int, bool, bool, bool, bool, bool]] = []
     for (
@@ -2719,34 +2951,26 @@ def order_items_for_arashiyama_restock(
         is_stat_like,
         is_discounted_zero_restock,
         is_shira_sp,
+        is_bond_like,
     ) in raw_scored:
-        # 满补原地收尾（0 占槽且无 EV 损耗）：
-        # 某属性大件已达单品补货上限（cur_r >= per_item_cap，再买绝不消耗全店补货槽），
-        # 且当前预算足以包圆全店待买货 + 剩余全部补货槽，且即便扣完满补货后在低余金处边际净 EV 仍 > 0：
+        # 定理 1 · 满补原地收尾（0 占槽且严格零 EV 损耗）：
+        # 某属性大件/器材手册已达单品补货上限（cur_r >= per_item_cap，再买绝不消耗全店补货槽），
+        # 且当前预算足以包圆实际待买计划 + 剩余全部最坏补货槽，且最坏低余金下边际净 EV 仍 > 0：
         # 留在高优队首让玩家鼠标原地连点清完刚补出的 1~2 本，避免白白绕开再转一圈回来；
         # 若预算不足包圆（缺钱/挤穿留金线），严格放回后置以保留现金抽取其他商品的补货期权。
         cur_r_i = int(metrics.get("cur_restocked", 0) or 0)
         is_capped_finish = False
         if (
             (not arashi_early_drain)
-            and can_afford_full_clear
+            and can_afford_plan_clear
             and restockable
-            and is_stat_like
+            and (is_stat_like or is_bond_like)
             and (not is_discounted_zero_restock)
             and (not metrics["can_restock"])
             and cur_r_i >= per_cap_cur
-            and u_ev > 0.0
+            and _is_unconditionally_profitable(it, price, u_ev)
         ):
-            if is_final or price <= 0:
-                is_capped_finish = True
-            else:
-                cnt_i = max(1, int(it.get("count", 1) or 1))
-                spend_i = price * cnt_i
-                kg_after_hi = calc_keep_gold_ev(rem_after_full_clear + spend_i, state, strategy=strat_eff)
-                kg_after_lo = calc_keep_gold_ev(rem_after_full_clear, state, strategy=strat_eff)
-                post_clear_opp = max(gold_unit_opp, max(0.0, (kg_after_hi - kg_after_lo) / float(spend_i)))
-                if u_ev > float(price) * post_clear_opp:
-                    is_capped_finish = True
+            is_capped_finish = True
 
         # 门槛：必须是可补货属性大件/白神特供（或满足零损耗条件的满补原地收尾大件），严禁给折后 0 金占槽小件贴高优旗标；
         # 缺钱模式下放宽 12.0 硬门槛为 expected_extra_buys > 0 且 per_slot_net_ev > 0，防止 30 金蓝书或 1200+ 折半后被误踢
@@ -2797,36 +3021,95 @@ def order_items_for_arashiyama_restock(
         if not (has_paid_restock_stat and has_discounted_zero):
             return pure_free + gold_arb_front + gamble_opt_front + rest_items
 
-    # 满补原地收尾（0 占槽且够包圆零损耗）稳居高优队首，避免玩家绕开刚补出的 1~2 本再转一圈回来；
-    # 缺钱模式按「白神特供 → EV/金 → 单槽净变现 → 单件 EV」死磕高性价比可补货小件；
-    # 缺槽模式（含 2★ 叠层）按「满补原地收尾 → 正在叠层 → 单槽净变现 → 单件 EV → 单价」喂给贵大件；非大件保持原相对顺序。
-    # 注意：只要存在可补货付费属性大件，即使 1200+ 折半导致 per_slot_net_ev < 12.0 或低金买不起连补，
-    # 所有折后 0 金占槽小件（is_discounted_zero_restock）一律压到可补货付费大件之后，且绝不贴 arashiyama_restock_prio=True！
+    high_entries = [x for x in scored_rest if x[2]]
+    low_entries = [x for x in scored_rest if not x[2]]
+
+    # 定理 2 · 半补零挤占原地连点（0 < cur_r < per_item_cap）：
+    # 对已补货且仍可补货的高优项 X，统计所有严格更优的可补货竞品 S_better(X)：
+    #   - 若 S_better(X) 为空（X 本身已并列最高单槽 EV / 最高 ROI，无严格更优竞品），直接原地连点免受 cap headroom 漂移踢飞；
+    #   - 若 S_better(X) 非空，只要不含 2★ 正在叠层的竞品、且 d_X + sum(d_Y for Y in S_better) <= rem_total（绝对零槽挤占）
+    #     且现金足以包圆全计划 + 剩余全部补货槽、X 在最坏余金下仍净赚 > 0，也允许原地买完 X（零 EV 损耗，少一次往返切项）。
+    inline_continue_idxs: set[int] = set()
+    if not arashi_early_drain and high_entries:
+        def _is_strictly_better_slot(y: tuple, x: tuple) -> bool:
+            if is_gold_bottleneck:
+                if y[9] and not x[9]:
+                    return True
+                if x[9] and not y[9]:
+                    return False
+                return (y[4] / max(1, y[5])) > (x[4] / max(1, x[5])) + 0.02
+            if y[3]["is_stacking"] and not x[3]["is_stacking"]:
+                return True
+            if x[3]["is_stacking"] and not y[3]["is_stacking"]:
+                return False
+            return float(y[3]["per_slot_net_ev"]) > float(x[3]["per_slot_net_ev"]) + 0.5
+
+        for x in high_entries:
+            if x[10] or x[8] or not x[3]["can_restock"]:
+                continue
+            cur_r_x = int(x[3].get("cur_restocked", 0) or 0)
+            if cur_r_x <= 0:
+                continue
+            d_x = min(rem_total_cur, max(0, per_cap_cur - cur_r_x))
+            if d_x <= 0:
+                continue
+            better_y = [
+                y for y in high_entries
+                if y[0] != x[0] and y[3]["can_restock"] and _is_strictly_better_slot(y, x)
+            ]
+            if not better_y:
+                inline_continue_idxs.add(x[0])
+            elif (
+                can_afford_plan_clear
+                and not any(y[3]["is_stacking"] for y in better_y)
+                and _is_unconditionally_profitable(x[1], x[5], x[4])
+            ):
+                d_better = sum(
+                    min(rem_total_cur, max(0, per_cap_cur - int(y[3].get("cur_restocked", 0) or 0)))
+                    for y in better_y
+                )
+                if d_x + d_better <= rem_total_cur:
+                    inline_continue_idxs.add(x[0])
+
+    # 统一排单键（零损最少切项）：
+    # - 满足定理 1（满补收尾）或定理 2（半补零挤占连点）的在手项稳居队首，其中刚点过的焦点商品 last_buy_id 优先收口；
+    # - 缺钱模式按「白神特供 → EV/金 → 单槽净变现 → 单件 EV」死磕高性价比可补货小件；
+    # - 缺槽模式（含 2★ 叠层）按「正在叠层 → 单槽净变现 → 单件 EV → 单价」喂给贵大件；非大件保持原相对顺序。
+    # - 注意：只要存在可补货付费属性大件，所有折后 0 金占槽小件（is_discounted_zero_restock）一律压到付费大件之后，绝不贴高优旗标！
     def _arashi_entry_sort_key(x: tuple) -> tuple:
         iid_x = int(x[1].get("id", 0) or 0)
         tie_x = 0.0 if x[9] else calc_shop_stat_tie_score(iid_x, state)
+        is_cap_x = bool(x[10])
+        is_cont_x = x[0] in inline_continue_idxs
+        is_inline_x = is_cap_x or is_cont_x
+        is_focus_x = bool(is_inline_x and last_buy_id > 0 and iid_x == last_buy_id)
+        cur_r_x = int(x[3].get("cur_restocked", 0) or 0)
         if is_gold_bottleneck:
             return (
-                1 if x[10] else 0,
+                1 if is_inline_x else 0,
+                1 if is_focus_x else 0,
+                1 if is_cap_x else 0,
                 1 if x[9] else 0,
                 x[4] / max(1, x[5]),
                 x[3]["per_slot_net_ev"],
+                cur_r_x if is_inline_x else 0,
                 x[4],
                 tie_x,
                 -x[0],
             )
         return (
-            1 if x[10] else 0,
+            1 if is_inline_x else 0,
+            1 if is_focus_x else 0,
+            1 if is_cap_x else 0,
             1 if x[3]["is_stacking"] else 0,
             x[3]["per_slot_net_ev"],
+            cur_r_x if is_inline_x else 0,
             x[4],
             x[5],
             tie_x,
             -x[0],
         )
 
-    high_entries = [x for x in scored_rest if x[2]]
-    low_entries = [x for x in scored_rest if not x[2]]
     high_entries.sort(key=_arashi_entry_sort_key, reverse=True)
     # 若存在特别高单槽 EV 大件（>= 25 EV/槽），把原本因价格=0 而被标为 free 的低 EV 折后货压到 low_entries
     if high_entries:
@@ -2835,7 +3118,13 @@ def order_items_for_arashiyama_restock(
             kept_high = []
             demoted_zero_low = []
             for x in high_entries:
-                if x[5] == 0 and x[3]["per_slot_net_ev"] < top_slot_ev * 0.55 and not x[3]["is_stacking"] and not x[10]:
+                if (
+                    x[5] == 0
+                    and x[3]["per_slot_net_ev"] < top_slot_ev * 0.55
+                    and not x[3]["is_stacking"]
+                    and not x[10]
+                    and x[0] not in inline_continue_idxs
+                ):
                     demoted_zero_low.append(x)
                 else:
                     kept_high.append(x)
@@ -3441,59 +3730,131 @@ def plan_final_match_shop_clearance(
                             and (not can_clr_full_clear)
                         )
                         per_cap_clr = int(arashi_prof_clr.get("per_item_cap", 2) or 2)
+                        rem_total_clr = max(0, int(arashi_prof_clr.get("rem_total", 0) or 0))
+                        last_buy_id_clr = int(state.get("last_store_buy_item_id", 0) or 0)
 
-                        def _clr_arashi_key(t: tuple[int, dict, int, int]) -> tuple:
-                            it_t = t[1]
-                            p_t = max(0, int(it_t.get("price", 0) or 0))
-                            cnt_t = max(1, int(it_t.get("count", 1) or 1))
-                            u_ev_t = float(it_t.get("ev", 0.0) or 0.0) / float(cnt_t)
-                            m_t = calc_arashiyama_item_chain_metrics(
-                                int(it_t.get("id", 0) or 0),
-                                p_t,
-                                u_ev_t,
+                        aff_meta_clr: dict[int, tuple[dict, float, int, bool, bool]] = {}
+                        for t_a in affordable:
+                            idx_a, it_a = t_a[0], t_a[1]
+                            p_a = max(0, int(it_a.get("price", 0) or 0))
+                            cnt_a = max(1, int(it_a.get("count", 1) or 1))
+                            u_ev_a = float(it_a.get("ev", 0.0) or 0.0) / float(cnt_a)
+                            m_a = calc_arashiyama_item_chain_metrics(
+                                int(it_a.get("id", 0) or 0),
+                                p_a,
+                                u_ev_a,
                                 sim_gold,
                                 0.0,
                                 state,
                                 profile=arashi_prof_clr,
-                                is_restockable=bool(it_t.get("is_restockable", False)),
-                                stock_num=cnt_t,
+                                is_restockable=bool(it_a.get("is_restockable", False)),
+                                stock_num=cnt_a,
                                 is_stat_like=True,
                                 strategy=strat_eff,
                                 cur_props=props_start,
                                 is_final=True,
                             )
-                            can_rst_pos = bool(m_t["can_restock"] and m_t["per_slot_net_ev"] > 0.0)
-                            is_capped_finish_clr = bool(
+                            can_rst_pos_a = bool(m_a["can_restock"] and m_a["per_slot_net_ev"] > 0.0)
+                            is_cap_a = bool(
                                 can_clr_full_clear
-                                and bool(it_t.get("is_restockable", False))
-                                and (not m_t["can_restock"])
-                                and int(m_t.get("cur_restocked", 0) or 0) >= per_cap_clr
-                                and u_ev_t > 0.0
+                                and bool(it_a.get("is_restockable", False))
+                                and (not m_a["can_restock"])
+                                and int(m_a.get("cur_restocked", 0) or 0) >= per_cap_clr
+                                and u_ev_a > 0.0
                             )
-                            tie_t = calc_shop_stat_tie_score(int(it_t.get("id", 0) or 0), state, cur_props=props_start)
+                            aff_meta_clr[idx_a] = (m_a, u_ev_a, p_a, can_rst_pos_a, is_cap_a)
+
+                        inline_cont_clr: set[int] = set()
+                        for t_x in affordable:
+                            idx_x = t_x[0]
+                            m_x, u_ev_x, p_x, can_rst_pos_x, is_cap_x = aff_meta_clr[idx_x]
+                            if is_cap_x or not can_rst_pos_x:
+                                continue
+                            cur_r_x = int(m_x.get("cur_restocked", 0) or 0)
+                            if cur_r_x <= 0:
+                                continue
+                            d_x = min(rem_total_clr, max(0, per_cap_clr - cur_r_x))
+                            if d_x <= 0:
+                                continue
+                            better_y_clr = []
+                            for t_y in affordable:
+                                idx_y = t_y[0]
+                                if idx_y == idx_x:
+                                    continue
+                                m_y, u_ev_y, p_y, can_rst_pos_y, _is_cap_y = aff_meta_clr[idx_y]
+                                if not can_rst_pos_y:
+                                    continue
+                                if is_clr_gold_bottleneck:
+                                    is_bet = (u_ev_y / max(1, p_y)) > (u_ev_x / max(1, p_x)) + 0.02
+                                else:
+                                    is_bet = (
+                                        (m_y["is_stacking"] and not m_x["is_stacking"])
+                                        or (
+                                            (not m_x["is_stacking"])
+                                            and float(m_y["per_slot_net_ev"]) > float(m_x["per_slot_net_ev"]) + 0.5
+                                        )
+                                    )
+                                if is_bet:
+                                    better_y_clr.append(m_y)
+                            if not better_y_clr:
+                                inline_cont_clr.add(idx_x)
+                            elif can_clr_full_clear and not any(m_y["is_stacking"] for m_y in better_y_clr):
+                                d_bet_clr = sum(
+                                    min(rem_total_clr, max(0, per_cap_clr - int(m_y.get("cur_restocked", 0) or 0)))
+                                    for m_y in better_y_clr
+                                )
+                                if d_x + d_bet_clr <= rem_total_clr:
+                                    inline_cont_clr.add(idx_x)
+
+                        def _clr_arashi_key(t: tuple[int, dict, int, int]) -> tuple:
+                            idx_t, it_t = t[0], t[1]
+                            iid_t = int(it_t.get("id", 0) or 0)
+                            m_t, u_ev_t, p_t, can_rst_pos, is_capped_finish_clr = aff_meta_clr[idx_t]
+                            is_cont_clr = idx_t in inline_cont_clr
+                            is_inline_clr = is_capped_finish_clr or is_cont_clr
+                            is_focus_clr = bool(is_inline_clr and last_buy_id_clr > 0 and iid_t == last_buy_id_clr)
+                            cur_r_t = int(m_t.get("cur_restocked", 0) or 0)
+                            tie_t = calc_shop_stat_tie_score(iid_t, state, cur_props=props_start)
                             if is_clr_gold_bottleneck:
                                 return (
+                                    -(1 if is_inline_clr else 0),
+                                    -(1 if is_focus_clr else 0),
+                                    -(1 if is_capped_finish_clr else 0),
                                     -(1 if can_rst_pos else 0),
                                     -(u_ev_t / max(1, p_t)),
                                     -m_t["per_slot_net_ev"],
+                                    -(cur_r_t if is_inline_clr else 0),
                                     -u_ev_t,
                                     -tie_t,
-                                    int(it_t.get("id", 0) or 0),
+                                    iid_t,
                                 )
                             return (
+                                -(1 if is_inline_clr else 0),
+                                -(1 if is_focus_clr else 0),
                                 -(1 if is_capped_finish_clr else 0),
                                 -(1 if m_t["is_stacking"] else 0),
                                 -(1 if can_rst_pos else 0),
                                 -m_t["per_slot_net_ev"],
+                                -(cur_r_t if is_inline_clr else 0),
                                 -u_ev_t,
                                 -p_t,
                                 -tie_t,
-                                int(it_t.get("id", 0) or 0),
+                                iid_t,
                             )
                         affordable.sort(key=_clr_arashi_key)
                     else:
+                        last_buy_id_clr = int(state.get("last_store_buy_item_id", 0) or 0)
                         affordable.sort(
                             key=lambda t: (
+                                -(
+                                    1
+                                    if (
+                                        last_buy_id_clr > 0
+                                        and int(t[1].get("id", 0) or 0) == last_buy_id_clr
+                                        and arashi_prof_clr.get("active")
+                                    )
+                                    else 0
+                                ),
                                 -float(t[1].get("ev", 0.0)),
                                 -int(t[1].get("price", 0)) * max(1, int(t[1].get("count", 1) or 1)),
                                 int(t[1].get("id", 0)),

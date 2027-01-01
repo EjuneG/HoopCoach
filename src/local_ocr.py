@@ -1056,7 +1056,15 @@ def _get_rapidocr_instance():
         try:
             from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
-            _RAPIDOCR_INSTANCE = RapidOCR(use_cls=False)
+            # 限制 ONNX CPU 线程池上限，避免多核机上按全核拉起几十条线程与游戏争抢时间片
+            try:
+                _RAPIDOCR_INSTANCE = RapidOCR(
+                    use_cls=False,
+                    intra_op_num_threads=3,
+                    inter_op_num_threads=1,
+                )
+            except TypeError:
+                _RAPIDOCR_INSTANCE = RapidOCR(use_cls=False)
             return _RAPIDOCR_INSTANCE
         except Exception:
             _RAPIDOCR_UNAVAILABLE = True

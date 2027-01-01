@@ -15,7 +15,11 @@ from edu_state_machine import (
     is_blizzard_chapter,
 )
 
-from .constants import BLIZZARD_WEEKDAY_TRAIN_ROUNDS_CH6
+from .constants import (
+    BLIZZARD_WEEKDAY_TRAIN_ROUNDS_CH6,
+    SHIRAKAMI_SPECIAL_DRINK_PS,
+    SHIRAKAMI_SUPER_DRINK_PS,
+)
 from .primitives import (
     blizzard_camp_lv3_fri_heal,
     blizzard_is_final_train,
@@ -36,8 +40,9 @@ from .primitives import (
 )
 from .strategy import (
     build_lineup_talent_readers,
+    build_turn_context,
     fast_strategy_archetype,
-    get_lineup_ps_threshold,
+    get_lineup_ps_bonus_thresholds,
 )
 
 
@@ -645,14 +650,15 @@ def resolve_stamina_potential_curve(
     返回 None 表示毕业后已无剩余耗体训练（势能恒为 0）。
     供 calc_stamina_potential 与事件商店血库跨日延展同源复用，杜绝双套斜率漂移。
     """
-    exp_r = infer_exp_round(state)
+    tctx = build_turn_context(state, strategy)
+    exp_r = tctx.exp_round
     round_num = int(state.get("round", 1) or 1)
-    has_dm = has_doumeki_in_lineup(state)
+    has_dm = tctx.has_dm
     wk_mode = (state.get("round_type") == 2) if is_weekend is None else bool(is_weekend)
 
     # 1. 毕业后无剩余耗体训练：体力势能严格归零（雪原 ch7 普通 43R 严格按 R40/R41/R43 收官，绝不误套 49R）
-    is_bliz_vps = is_blizzard_chapter(state)
-    bliz_cid_vps = int(state.get("chapter_cfg_id", 5) or 5) if is_bliz_vps else 5
+    is_bliz_vps = tctx.is_bliz
+    bliz_cid_vps = tctx.chapter_cfg_id
     if is_bliz_vps and bliz_cid_vps == 7:
         if exp_r >= 43 or (exp_r >= 41 and not wk_mode):
             return None
@@ -685,14 +691,9 @@ def resolve_stamina_potential_curve(
     # - 常规周五 (exp_r ∈ {5,12,19,26,33}) 完训后即进入周末弹性补给体系，延续价值严格对齐本周末 V_wk(ps)
     #   （周六百目鬼加训低体风险已由 score_training_turn 单独精准刻画），消除周五→周六跨日势能跳崖；
     # - 平日挂载多日神之庇佑 (state_id=205, round_num>=2) 时，明日全训练锁 0% 失败，剥离 0~55 低体失败悬崖溢价 (s1=s2)。
-    is_fri_transition = (not wk_mode) and (exp_r in (5, 12, 19, 26, 33))
+    is_fri_transition = (not wk_mode) and tctx.is_regular_w1_w5_fri
     use_wk_curve = wk_mode or is_fri_transition
-    is_bliz_store_fri = (
-        is_bliz_vps
-        and (not wk_mode)
-        and (exp_r in ((5, 12, 19, 26, 33, 40) if bliz_cid_vps == 6 else (5, 12, 19, 26, 33)))
-        and (fast_strategy_archetype(strategy)[0] == "store")
-    )
+    is_bliz_store_fri = (not wk_mode) and tctx.is_bliz_work_fri and (tctx.arch_key == "store")
     has_next_day_zero_fail_shield = (
         (not wk_mode)
         and (not is_bliz_store_fri)
@@ -836,7 +837,8 @@ def resolve_stamina_potential_curve(
             else:
                 s1, s2, s3, s4, s5 = 1.75, 1.52, 1.30, 1.00, 0.30
             if is_bliz_vps and exp_r not in (39, 40, 44, 45, 46, 47):
-                lineup_ps_th_vps, _ = get_lineup_ps_threshold(state)
+                lineup_ps_ths_vps = get_lineup_ps_bonus_thresholds(state)
+                lineup_ps_th_vps = max((int(th) for th, _ in lineup_ps_ths_vps), default=0)
                 if lineup_ps_th_vps > 0:
                     th_shift = max(0, lineup_ps_th_vps - 55)
                     b1 = min(cap, max(b1, lineup_ps_th_vps) + 3)
@@ -1277,9 +1279,7 @@ def calc_weekday_shop_potion_reserve(
     if state.get("main_char_id"):
         lineup_cids_pr.add(state.get("main_char_id"))
     has_shira_pr = 1045 in lineup_cids_pr
-    _shira_free_ps_map = {
-        30043: 50, 30044: 55, 30045: 60, 30046: 62, 30047: 65, 30048: 67, 30049: 70, 30063: 70,
-    }
+    _shira_free_ps_map = {**SHIRAKAMI_SPECIAL_DRINK_PS, **SHIRAKAMI_SUPER_DRINK_PS}
     safe_pots = []
     free_pot_ps_total = 0
     safe_zero_fails = []
@@ -1328,7 +1328,8 @@ def calc_weekday_shop_potion_reserve(
 
     # 仅防范近 1~2 训内的真实刚性断体（避免周二满体 130 被机械连扣 4 训误锁 50~70 金药钱；
     # 周二/周三起还有 6 号意识回体与随机回体事件缓冲，只需确保「次日不破线」且「近 2 训后不明显跌穿安全线」）
-    lineup_th, _ = get_lineup_ps_threshold(state)
+    lineup_ths = get_lineup_ps_bonus_thresholds(state)
+    lineup_th = max((int(th) for th, _ in lineup_ths), default=0)
     safe_floor = max(55, int(lineup_th or 0))
     ps_after_cur = ps + next_heal - cur_burn
     near_normal = min(rem_normal, 1)

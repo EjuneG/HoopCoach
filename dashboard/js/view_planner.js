@@ -35,6 +35,8 @@ let _plannerLiveSyncInFlight = false;
 let _plannerBannerLeftSig = "";
 let _plannerBannerBackSig = "";
 let _plannerSubControlsMounted = false;
+let _plannerCombosExpanded = false;
+let _plannerCombosCharId = 0;
 
 function getBoxChar(cid) {
   if (!state.box || !cid) return null;
@@ -72,15 +74,6 @@ function getLiveMainCharInfo(liveData = state.liveLast) {
     isRunning: liveData.status === "running_edu",
     isPreEdu: Boolean(edu.is_pre_edu),
   };
-}
-
-function syncGapActiveHighlight() {
-  const host = $("box-sub-body");
-  if (!host || state.boxSubTab !== "gap") return;
-  const curId = Number(state.plannerCharId || 0);
-  host.querySelectorAll(".gap-card[data-cid]").forEach((el) => {
-    el.classList.toggle("is-active", Number(el.dataset.cid) === curId);
-  });
 }
 
 export function initBoxControls(opts = {}) {
@@ -124,7 +117,6 @@ export function syncPlannerCharFromLive(liveData = state.liveLast, shouldLoad = 
   if (changed) {
     state.plannerCharId = liveInfo.id;
     state.plannerTargetPos = "";
-    syncGapActiveHighlight();
   }
   if (shouldLoad && state.view === "box") {
     const loadedId = Number(state.plannerData && state.plannerData.character && state.plannerData.character.id);
@@ -144,7 +136,6 @@ export function ensurePlannerReady(forceReload = false, opts = {}) {
     const sorted = chars.slice().sort((a, b) => Number(b.owned) - Number(a.owned) || b.best_rank - a.best_rank);
     state.plannerCharId = Number(sorted[0].id);
   }
-  syncGapActiveHighlight();
 
   const loadedId = Number(state.plannerData && state.plannerData.character && state.plannerData.character.id);
   if (forceReload || !state.plannerData || loadedId !== Number(state.plannerCharId)) {
@@ -178,7 +169,6 @@ export function openPlannerForChar(charId, opts = {}) {
   }
   state.plannerCharId = cid;
   state.plannerCharManual = opts.manual !== false;
-  syncGapActiveHighlight();
   if (state.view !== "box") {
     hooks.switchView?.("box");
   } else {
@@ -328,71 +318,62 @@ function renderPlannerBannerFromState(opts = {}) {
 }
 
 function _ensurePlannerBannerShell(host) {
-  if (!host || host.dataset.shellReady === "1") return false;
-  host.dataset.shellReady = "1";
-  host.innerHTML = `
-    <div class="char-banner-main">
-      <div class="char-banner-left char-banner-pick" id="btn-planner-pick-char" role="button" tabindex="0" title="点击打开极速选人浮层（支持中文 / 拼音首字母 / 位置秒搜）"></div>
-      <div class="char-banner-top-right">
-        <div class="hc-reveal-inline hc-reveal-right" id="planner-back-live-wrap" aria-hidden="true">
-          <div class="hc-reveal-inline-inner" id="planner-back-live-slot"></div>
-        </div>
-        <div class="hc-reveal-inline hc-reveal-right" id="planner-skill-mode-wrap" aria-hidden="true">
-          <div class="hc-reveal-inline-inner">
-            <div class="skill-mode-bar" title="全局育成目标开关：同步驱动选技、笔记位置适性权衡、器材配装与游戏内 HUD">
-              <span class="skill-mode-label">目标</span>
-              <div class="seg" id="planner-skill-mode-seg">
-                <button type="button" class="seg-btn active" data-smode="score" title="冲评分：笔记不计位置适性专注总评面板，器材冲评分，选技品质优先">🏆 评分</button>
-                <button type="button" class="seg-btn" data-smode="combat" title="打实战：笔记计入金+5%/彩+10%位置适性权衡并支持跨位练卡，器材切 PVP，选技实战优先">⚔️ 实战</button>
-              </div>
-              <span id="planner-skill-mode-msg" class="skill-mode-msg" aria-live="polite"></span>
-            </div>
+  const justMounted = Boolean(host && host.dataset.shellReady !== "1");
+  if (justMounted) {
+    host.dataset.shellReady = "1";
+    host.innerHTML = `
+      <div class="char-banner-main">
+        <div class="char-banner-left char-banner-pick" id="btn-planner-pick-char" role="button" tabindex="0" title="点击打开极速选人浮层（支持中文 / 拼音首字母 / 位置秒搜）"></div>
+        <div class="char-banner-top-right">
+          <div class="hc-reveal-inline hc-reveal-right" id="planner-back-live-wrap" aria-hidden="true">
+            <div class="hc-reveal-inline-inner" id="planner-back-live-slot"></div>
           </div>
         </div>
-        <button id="btn-jump-compat-core" class="action-btn action-btn-sm" type="button">▸ 查相性沙盒</button>
       </div>
-    </div>
-    <div class="hc-collapse char-banner-note-collapse" id="planner-banner-note-collapse" aria-hidden="true">
-      <div class="hc-collapse-inner">
-        <div class="char-banner-note panel-sub" id="planner-banner-note"></div>
+      <div class="hc-collapse char-banner-note-collapse" id="planner-banner-note-collapse" aria-hidden="true">
+        <div class="hc-collapse-inner">
+          <div class="char-banner-note panel-sub" id="planner-banner-note"></div>
+        </div>
       </div>
-    </div>
-  `;
+    `;
 
-  const openPicker = () => {
-    const cid = Number(host.dataset.charId || state.plannerCharId || 0);
-    hooks.openQuickPicker?.({
-      target: "planner",
-      title: "选择配装目标角色",
-      allowNotes: false,
-      currentId: cid,
-      onPick: (picked) => {
-        if (!picked || !picked.char) return;
-        openPlannerForChar(picked.char.id, { manual: true, scrollTop: false });
-      },
-    });
-  };
-  const pickEl = $("btn-planner-pick-char");
-  if (pickEl) {
-    pickEl.addEventListener("click", openPicker);
-    pickEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        openPicker();
-      }
-    });
+    const openPicker = () => {
+      const cid = Number(host.dataset.charId || state.plannerCharId || 0);
+      hooks.openQuickPicker?.({
+        target: "planner",
+        title: "选择配装目标角色",
+        allowNotes: false,
+        currentId: cid,
+        onPick: (picked) => {
+          if (!picked || !picked.char) return;
+          openPlannerForChar(picked.char.id, { manual: true, scrollTop: false });
+        },
+      });
+    };
+    const pickEl = $("btn-planner-pick-char");
+    if (pickEl) {
+      pickEl.addEventListener("click", openPicker);
+      pickEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openPicker();
+        }
+      });
+    }
   }
 
   const jumpBtn = $("btn-jump-compat-core");
-  if (jumpBtn) {
+  if (jumpBtn && jumpBtn.dataset.bound !== "1") {
+    jumpBtn.dataset.bound = "1";
     jumpBtn.addEventListener("click", () => {
-      const cid = Number(host.dataset.charId || state.plannerCharId || 0);
+      const cid = Number((host && host.dataset.charId) || state.plannerCharId || 0);
       if (cid) hooks.openCompatForCore?.(cid, true);
     });
   }
 
   const seg = $("planner-skill-mode-seg");
-  if (seg) {
+  if (seg && seg.dataset.bound !== "1") {
+    seg.dataset.bound = "1";
     seg.querySelectorAll("button[data-smode]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const nextMode = btn.dataset.smode === "combat" ? "combat" : "score";
@@ -463,7 +444,7 @@ function _ensurePlannerBannerShell(host) {
       });
     });
   }
-  return true;
+  return justMounted;
 }
 
 function renderPlannerBanner(c, opts = {}) {
@@ -489,16 +470,16 @@ function renderPlannerBanner(c, opts = {}) {
     const avoids = Array.isArray(op.avoid_hints) ? op.avoid_hints.filter(Boolean) : [];
     const hintBits = [];
     if (prefers.length) {
-      hintBits.push(`<span class="offense-hint offense-hint-good">高优：${esc(prefers.join(" · "))}</span>`);
+      hintBits.push(`<span class="offense-hint offense-hint-good"><span class="offense-hint-k">高优</span>${esc(prefers.join(" · "))}</span>`);
     }
     if (avoids.length) {
-      hintBits.push(`<span class="offense-hint offense-hint-avoid">慎选：${esc(avoids.join(" · "))}</span>`);
+      hintBits.push(`<span class="offense-hint offense-hint-avoid"><span class="offense-hint-k">慎选</span>${esc(avoids.join(" · "))}</span>`);
     }
     offenseStripHtml = `
       <div class="offense-profile-strip">
-        <span class="badge badge-orange" title="角色终结主攻类型">🔥 ${esc(op.archetype_label)}</span>
-        <span class="badge badge-blue" title="${esc(stanceTip)}">📍 ${esc(op.stance_label || "均衡站位")}</span>
-        ${hintBits.join('<span class="offense-hint-sep">·</span>')}
+        <span class="offense-meta-tag" title="角色终结主攻类型">${esc(op.archetype_label)}</span>
+        <span class="offense-meta-tag" title="${esc(stanceTip)}">${esc(op.stance_label || "均衡站位")}</span>
+        ${hintBits.length ? `<span class="offense-hint-divider" aria-hidden="true"></span>${hintBits.join('<span class="offense-hint-sep">·</span>')}` : ""}
       </div>
     `;
   }
@@ -572,11 +553,11 @@ function renderPlannerBanner(c, opts = {}) {
     <div class="char-banner-meta">
       <div class="char-banner-title-row">
         <span class="char-banner-name">${esc(c.show_name || c.short_name || meta.show_name || meta.short_name)}</span>
-        <span class="badge badge-blue">${esc(charPos || "?")}</span>
-        ${meta.owned ? '<span class="badge badge-green">已拥有</span>' : '<span class="badge">图鉴</span>'}
+        <span class="char-banner-pos-tag">${esc(charPos || "?")}</span>
+        ${meta.owned ? '<span class="char-banner-own-text">已拥有</span>' : '<span class="char-banner-own-text is-unowned">图鉴</span>'}
         ${bannerStampHtml}
-        ${isLiveCurrent ? `<span class="badge badge-live" title="已自动对齐当前实时面板中的育成主力">● ${liveInfo.isRunning ? "实时对局" : liveInfo.isPreEdu ? "备战选人" : "最近对局"}</span>` : ""}
-        <span class="mini-btn active char-banner-switch-pill">▸ 换人</span>
+        ${isLiveCurrent ? `<span class="char-banner-live-pill" title="已自动对齐当前实时面板中的育成主力"><span class="char-banner-live-dot" aria-hidden="true"></span>${liveInfo.isRunning ? "实时对局" : liveInfo.isPreEdu ? "备战选人" : "最近对局"}</span>` : ""}
+        <span class="mini-btn char-banner-switch-pill">▸ 换人</span>
       </div>
       <div class="panel-sub">${esc(subBits.join(" · ") || "点击切换目标角色")}</div>
       ${offenseStripHtml}
@@ -616,7 +597,6 @@ function renderPlannerBanner(c, opts = {}) {
           state.plannerCharManual = false;
           state.plannerCharId = latestLive.id;
           state.plannerTargetPos = "";
-          syncGapActiveHighlight();
           loadPlanner();
         });
       }
@@ -666,7 +646,6 @@ export function renderPlanner(opts = {}) {
   const immediate = Boolean(opts.immediate);
   syncPlannerSubControls({ immediate });
   renderPlannerBannerFromState({ immediate });
-  syncGapActiveHighlight();
   renderPlannerNotes({ immediate });
   renderPlannerEquips({ immediate });
 }
@@ -808,10 +787,18 @@ export function renderPlannerNotes(opts = {}) {
     return;
   }
 
+  const curCid = Number((p.character && p.character.id) || state.plannerCharId || 0);
+  if (curCid && curCid !== _plannerCombosCharId) {
+    _plannerCombosCharId = curCid;
+    _plannerCombosExpanded = false;
+  }
+
   const shownCombos = combos.slice(0, 5);
   const isCombat = p.plan_mode === "combat";
   const isCrossPos = Boolean(isCombat && p.is_cross_pos);
   const targetPos = String(p.target_pos || (p.character && p.character.pos) || "").trim();
+  const POS_CN_SHORT = { PG: "控卫", SG: "分卫", SF: "小前", PF: "大前", C: "中锋" };
+  const targetPosCn = POS_CN_SHORT[targetPos.toUpperCase()] || "";
 
   const fmtSigned = (val) => {
     const num = Math.round(Number(val || 0));
@@ -821,9 +808,9 @@ export function renderPlannerNotes(opts = {}) {
   const renderPosAptNoteBadge = (n) => {
     if (!isCombat || isGenericFallback || !n || !n.pos_apt_has || !targetPos) return "";
     if (n.pos_apt_known && n.pos_apt_star) {
-      return `<span class="badge badge-pos-apt" title="日志实锤带 ${esc(targetPos)} 位置适性 ${n.pos_apt_star}★（单轮触发率 1★10% / 2★22% / 3★35%）">🎯 ${esc(targetPos)}适性 ${n.pos_apt_star}★</span>`;
+      return `<span class="note-clause-chip is-pos-apt" title="日志实锤带 ${esc(targetPos)} 位置适性 ${n.pos_apt_star}★（单轮触发率 1★10% / 2★22% / 3★35%）">🎯 ${esc(targetPos)}适性 ${n.pos_apt_star}★</span>`;
     }
-    return `<span class="badge badge-pos-apt is-front" title="正面视觉识别带 ${esc(targetPos)} 位置适性贴纸，星级未知（按 15% 保守先验计价）">🎯 ${esc(targetPos)}适性</span>`;
+    return `<span class="note-clause-chip is-pos-apt is-front" title="正面视觉识别带 ${esc(targetPos)} 位置适性贴纸，星级未知（按 15% 保守先验计价）">🎯 ${esc(targetPos)}适性</span>`;
   };
 
   const renderNoteSkillBadge = (n) => {
@@ -834,15 +821,15 @@ export function renderPlannerNotes(opts = {}) {
     const starTxt = sp.star ? ` ${sp.star}★` : "";
     if (sp.passive_synergy) {
       const tip = `笔记技能「${sp.name}」${upHint}与目标角色专属机制直接联动（${sp.passive_label || "被动协同"}），实战等效 ${fmtSigned(bonus)}`;
-      return `<span class="badge badge-skill-synergy is-passive" title="${esc(tip)}">⚡ ${esc(sp.name)}${starTxt}</span>`;
+      return `<span class="note-clause-chip is-synergy-gold" title="${esc(tip)}">⚡ ${esc(sp.name)}${starTxt}</span>`;
     }
     if (bonus >= 10) {
       const tip = `笔记技能「${sp.name}」${upHint}高度契合目标角色实战画像，实战等效 ${fmtSigned(bonus)}`;
-      return `<span class="badge badge-skill-synergy is-core" title="${esc(tip)}">✦ ${esc(sp.name)}${starTxt}</span>`;
+      return `<span class="note-clause-chip is-synergy-core" title="${esc(tip)}">✦ ${esc(sp.name)}${starTxt}</span>`;
     }
     if (bonus <= -7) {
       const tip = `笔记技能「${sp.name}」${upHint}与目标角色打法偏错配（三选一时可绕开），实战折减 ${fmtSigned(bonus)}`;
-      return `<span class="badge badge-muted" title="${esc(tip)}">${esc(sp.name)} 偏错配</span>`;
+      return `<span class="note-clause-chip is-muted" title="${esc(tip)}">${esc(sp.name)} 偏错配</span>`;
     }
     return "";
   };
@@ -851,22 +838,47 @@ export function renderPlannerNotes(opts = {}) {
     if (!isCombat || isGenericFallback || !n || !Array.isArray(n.combat_attr_tags)) return "";
     const linked = n.combat_attr_tags.find((t) => String(t).startsWith("被动联动·") || String(t).startsWith("绝技联动·"));
     if (!linked) return "";
-    return `<span class="badge badge-passive-stat" title="命中目标角色专属被动/绝技受影响联动属性（实战重加权）">🔗 ${esc(linked)}</span>`;
+    return `<span class="note-clause-chip is-synergy-stat" title="命中目标角色专属被动/绝技受影响联动属性（实战重加权）">🔗 ${esc(linked)}</span>`;
   };
 
   const renderBorrowTagBadge = (n) => {
     if (!n.friend) return "";
     const srcShort = String(n.borrow_source_short || "");
     if (srcShort === "协") {
-      return `<span class="badge badge-borrow-guild" title="协会助战笔记">协会·${esc(n.friend)}</span>`;
+      return `<span class="note-borrow-tag is-guild" title="协会助战笔记">协会·${esc(n.friend)}</span>`;
     }
     if (srcShort === "友") {
-      return `<span class="badge badge-gold badge-borrow-diff" title="好友助战笔记">好友·${esc(n.friend)}</span>`;
+      return `<span class="note-borrow-tag" title="好友助战笔记">好友·${esc(n.friend)}</span>`;
     }
     if (srcShort === "友·协") {
-      return `<span class="badge badge-gold badge-borrow-diff" title="同时在好友与协会列表可见">好友/协会·${esc(n.friend)}</span>`;
+      return `<span class="note-borrow-tag" title="同时在好友与协会列表可见">好友/协会·${esc(n.friend)}</span>`;
     }
-    return `<span class="badge badge-gold badge-borrow-diff">借:${esc(n.friend)}</span>`;
+    return `<span class="note-borrow-tag">借:${esc(n.friend)}</span>`;
+  };
+
+  const renderNoteClauseChips = (n) => {
+    const chips = [];
+    chips.push(`<span class="note-clause-chip is-rel">相性 ${n.rel}${n.harmony_bonus ? `+${n.harmony_bonus}` : ""}</span>`);
+    const posChip = renderPosAptNoteBadge(n);
+    const skillChip = renderNoteSkillBadge(n);
+    const statChip = renderPassiveStatBadge(n);
+    if (posChip) chips.push(posChip);
+    if (skillChip) chips.push(skillChip);
+    if (statChip) chips.push(statChip);
+
+    const rawHl = String(n.highlights || "").trim();
+    if (rawHl) {
+      const tokens = rawHl.split(/\s*[·|]\s*/).filter(Boolean);
+      tokens.forEach((tok) => {
+        if (posChip && targetPosCn && tok.includes(`${targetPosCn}适性`)) return;
+        const isSnowTok = tok.includes("雪原");
+        const cleanTok = tok.replace(/^✨\s*/, "");
+        chips.push(`<span class="note-clause-chip${isSnowTok ? " is-snow" : ""}">${esc(cleanTok)}</span>`);
+      });
+    } else if (isGenericFallback) {
+      chips.push('<span class="note-clause-chip is-muted">基础关系分</span>');
+    }
+    return chips.join("");
   };
 
   const renderMiniNote = (n, tag) => `
@@ -874,14 +886,11 @@ export function renderPlannerNotes(opts = {}) {
       ${avatarHtml(n.head, n.actor_name, "avatar-sm")}
       <div class="note-mini-body">
         <div class="note-mini-title">
-          <span>${esc(n.actor_name)}</span>
-          ${n.rank ? noteTierBadgeHtml(n.rank, n.score) : '<span class="badge badge-own-quiet">通用搭档</span>'}
-          ${n.friend ? renderBorrowTagBadge(n) : `<span class="badge badge-own-quiet">${esc(tag)}</span>`}
-          ${renderPosAptNoteBadge(n)}
-          ${renderNoteSkillBadge(n)}
-          ${renderPassiveStatBadge(n)}
+          <span class="note-mini-actor">${esc(n.actor_name)}</span>
+          ${n.rank ? noteTierBadgeHtml(n.rank, n.score) : '<span class="note-own-text">通用搭档</span>'}
+          ${n.friend ? renderBorrowTagBadge(n) : `<span class="note-own-text">${esc(tag)}</span>`}
         </div>
-        <div class="note-mini-sub">相性 ${n.rel}${n.harmony_bonus ? `+${n.harmony_bonus}` : ""}${n.highlights ? ` · ${esc(n.highlights)}` : (isGenericFallback ? " · 基础关系分" : "")}</div>
+        <div class="note-mini-sub">${renderNoteClauseChips(n)}</div>
       </div>
     </div>
   `;
@@ -895,14 +904,16 @@ export function renderPlannerNotes(opts = {}) {
     const hasSnow = k1 === "snow_exp" || k2 === "snow_exp";
     const hasEast = k1 === "superpower" || k2 === "superpower";
     if (hasSnow && !hasEast) {
-      return `<span class="badge badge-ice" title="两本笔记『雪原的历练』星级（可获取/升级踏雪游龙，任意等级优先于旧赛季超能力）">❄️ 雪原 ${s1}+${s2}</span>`;
+      const bothSnow = k1 === "snow_exp" && k2 === "snow_exp";
+      const snowTxt = bothSnow ? `${s1}+${s2}` : (k1 === "snow_exp" ? s1 : s2);
+      return `<span class="badge badge-ice badge-compact" title="『雪原的历练』星级（可获取/升级踏雪游龙，任意等级优先于旧赛季超能力）">❄️ 雪原 ${snowTxt}</span>`;
     }
     if (hasSnow && hasEast) {
-      const b1 = renderScenarioFactorBadge(k1, cb.sp_known_1 ? cb.sp_star_1 : null, { compact: true });
-      const b2 = renderScenarioFactorBadge(k2, cb.sp_known_2 ? cb.sp_star_2 : null, { compact: true });
-      return `${b1}${b2}`;
+      const snowStar = k1 === "snow_exp" ? s1 : s2;
+      const eastStar = k1 === "superpower" ? s1 : s2;
+      return `<span class="badge badge-ice badge-compact" title="单本『雪原的历练』(${snowStar}) + 单本『超能力』(${eastStar})；各本明细见下方子卡词条">❄️ 雪原 ${snowStar}</span>`;
     }
-    return `<span class="badge badge-legacy-sp" title="旧赛季东部剧本因子『经理的超能力』，雪原开荒期仅作过渡；有雪原笔记时优先替换">旧·超能力 ${s1}+${s2}</span>`;
+    return `<span class="badge badge-legacy-sp badge-compact" title="东部剧本因子『经理的超能力』">超能力 ${s1}+${s2}</span>`;
   };
 
   const renderPosOutcomeBadge = (cb) => {
@@ -911,21 +922,21 @@ export function renderPlannerNotes(opts = {}) {
       const pUnlock = Math.round(Number(cb.p_unlock || 0) * 100);
       const pPurple = Math.round(Number(cb.p_purple || 0) * 100);
       if (!cb.pos_apt_count || pUnlock <= 0) {
-        return `<span class="badge badge-muted" title="未携带 ${esc(targetPos)} 位置适性笔记，无法解锁该位置上场">解锁 0%</span>`;
+        return `<span class="badge badge-muted badge-compact" title="未携带 ${esc(targetPos)} 位置适性笔记，无法解锁该位置上场">解锁 0%</span>`;
       }
-      const cls = pUnlock >= 55 ? "badge badge-cross-unlock is-high" : "badge badge-cross-unlock";
+      const cls = pUnlock >= 55 ? "badge badge-cross-unlock badge-compact is-high" : "badge badge-cross-unlock badge-compact";
       return `<span class="${cls}" title="跨位转练 ${esc(targetPos)}（按实机 56% 2轮 + 44% 3轮混合分布）：至少触发1次变灰解锁 ${pUnlock}%，触发≥2次变紫 ${pPurple}%">🔓 解锁${pUnlock}% · 紫${pPurple}%</span>`;
     }
     const pRain = Math.round(Number(cb.p_rainbow || 0) * 100);
     const pGold = Math.round(Number(cb.p_gold || 0) * 100);
     if (!cb.pos_apt_count) {
-      return `<span class="badge badge-muted" title="未携带本位(${esc(targetPos)})位置适性词条，纯靠面板与剧本因子">无本位适性</span>`;
+      return `<span class="combo-meta-inline" title="未携带本位(${esc(targetPos)})位置适性词条，纯靠面板与剧本因子">无本位适性</span>`;
     }
-    const cls = pRain >= 15 ? "badge badge-pos-outcome is-high" : "badge badge-pos-outcome";
-    const altTag = cb.is_max_rainbow_alt
-      ? `<span class="badge badge-rainbow-alt" title="池内高概率双本本位适性冲彩候选，方便毕业凹彩对照">🌈 最高冲彩</span>`
-      : "";
-    return `<span class="${cls}" title="本位 ${esc(targetPos)} 适性整局期望（56% 2轮 + 44% 3轮）：升彩(+10%全属性) ${pRain}% · 升金(+5%全属性) ${pGold}%">🌈 彩${pRain}% · 金${pGold}%</span>${altTag}`;
+    if (cb.is_max_rainbow_alt) {
+      return `<span class="badge badge-rainbow-alt badge-compact" title="池内高概率双本本位适性最高冲彩候选（56% 2轮 + 44% 3轮）：升彩(+10%全属性) ${pRain}% · 升金(+5%全属性) ${pGold}%">🌈 最高冲彩 · 彩${pRain}%</span>`;
+    }
+    const cls = pRain >= 15 ? "badge badge-pos-outcome badge-compact is-high" : "badge badge-pos-outcome badge-compact";
+    return `<span class="${cls}" title="本位 ${esc(targetPos)} 适性整局期望（56% 2轮 + 44% 3轮）：升彩(+10%全属性) ${pRain}% · 升金(+5%全属性) ${pGold}%">🌈 彩${pRain}% · 金${pGold}%</span>`;
   };
 
   const renderCombatLedger = (cb, idx) => {
@@ -950,44 +961,30 @@ export function renderPlannerNotes(opts = {}) {
     return `<div class="combo-ledger">较评分最优：${parts.join(" · ")} → 实战净 <strong class="${netCls}">${fmtSigned(d.net_delta)}</strong></div>`;
   };
 
-  const renderCapSavedBadge = (cb, idx) => {
-    if (isGenericFallback) return "";
-    const parts = [];
-    const saved = Math.round(Number(cb.cap_saved_rank || 0));
-    if (saved >= 15) {
-      const detail = Array.isArray(cb.dim_saved_detail)
-        ? cb.dim_saved_detail.map((d) => `${d.stat_name} +${Math.round(Number(d.saved || 0))}`).join(" · ")
-        : "";
-      const tip = detail ? `供需截断上限救回明细：${detail}` : "对口上限词条在当前配装与流速下的预期终局 Rank 救回";
-      parts.push(`<span class="badge badge-cap-saved" title="${esc(tip)}">顶救+${saved}</span>`);
-    }
-    if (idx === 0 && cb.snow_exp_count > 0 && Number(cb.snow_floor || 0) > 0) {
-      const floorText = `${Number(cb.snow_floor)}雪保底`;
-      const tip = cb.snow_policy_label ? `踏雪强化自适应：${cb.snow_policy_label}` : "踏雪强化自适应保底档位";
-      parts.push(`<span class="badge badge-quiet" title="${esc(tip)}">${esc(floorText)}</span>`);
-    }
-    return parts.join("");
-  };
-
   const bannerHtml = isGenericFallback
     ? '<div class="panel-sub" style="margin-bottom:8px">◆ 暂未同步个人笔记池，以下基于全角色关系矩阵给出通用最高契合双搭档参考（优先挑选带对应主属性上限词条的高分笔记）</div>'
     : (isCrossPos
       ? `<div class="panel-sub combo-cross-note">◆ 跨位转练 <strong>${esc(targetPos)}</strong>（原生 ${esc(p.native_pos || "")}）：优先保障解锁上场概率（0→灰），同时兼顾契合度与面板下限</div>`
       : "");
 
-  swapContentSmoothly(host, () => {
-    host.innerHTML = renderBorrowScopeBar() + bannerHtml + `<div class="combo-list">${shownCombos.map((cb, idx) => `
+  const renderComboCard = (cb, idx) => {
+    const leftMetaTxt = isCombat
+      ? `${cb.learn_times}次学`
+      : `${cb.learn_times}次学 · 期望 ${cb.expected_triggers} 词条`;
+    const rightMetaTxt = isGenericFallback
+      ? "全图鉴 0★ 基准相性"
+      : `均分 ${Math.round(Number(cb.avg_note_score || 0))} · 上限 +${cb.matched_cap_gain}`;
+    return `
       <div class="combo-card${idx === 0 ? " is-top-pick" : ""}${cb.is_max_rainbow_alt ? " is-rainbow-alt" : ""}">
         <div class="combo-head">
           <div class="combo-head-left">
-            <span class="badge ${idx === 0 ? "badge-green" : "badge-blue"}">#${idx + 1} 契合 ${cb.total_compat} (${esc(cb.rank_name)})</span>
-            <span class="badge badge-quiet">${cb.learn_times}次学 · 期望 ${cb.expected_triggers} 词条</span>
+            <span class="badge ${idx === 0 ? "badge-rank-top" : "badge-rank-sub"}">#${idx + 1} 契合 ${cb.total_compat} (${esc(cb.rank_name)})</span>
             ${renderSpBadge(cb)}
-            ${renderCapSavedBadge(cb, idx)}
             ${renderPosOutcomeBadge(cb)}
+            <span class="combo-meta-inline">${esc(leftMetaTxt)}</span>
           </div>
           <div class="combo-head-right">
-            <span class="panel-sub" style="margin:0">${isGenericFallback ? "全图鉴 0★ 基准相性" : `均分 ${cb.avg_note_score} · 匹配上限 +${cb.matched_cap_gain}`}</span>
+            <span class="combo-right-meta">${esc(rightMetaTxt)}</span>
             <button type="button" class="mini-btn btn-combo-sandbox" data-combo-idx="${idx}" title="将这组笔记直接载入相性查询沙盒进行替换微调">进沙盒 →</button>
           </div>
         </div>
@@ -997,9 +994,42 @@ export function renderPlannerNotes(opts = {}) {
         </div>
         ${renderCombatLedger(cb, idx)}
       </div>
-    `).join("")}</div>`;
+    `;
+  };
+
+  const primaryCombos = shownCombos.slice(0, 3);
+  const extraCombos = shownCombos.slice(3);
+  const hasHiddenRainbowAlt = extraCombos.some((cb) => cb && cb.is_max_rainbow_alt);
+  const extraRangeLabel = extraCombos.length === 1 ? "#4" : `#4–#${3 + extraCombos.length}`;
+  const getMoreToggleLabel = (expanded) => (
+    expanded
+      ? `收起备选方案（${extraRangeLabel}） ▴`
+      : `展开更多备选（${extraRangeLabel}${hasHiddenRainbowAlt ? " · 含最高冲彩候选" : ""}） ▾`
+  );
+
+  swapContentSmoothly(host, () => {
+    const extraHtml = extraCombos.length ? `
+      <div class="hc-collapse combo-extra-collapse${_plannerCombosExpanded ? " is-open" : ""}" id="planner-combo-extra-collapse" aria-hidden="${_plannerCombosExpanded ? "false" : "true"}">
+        <div class="hc-collapse-inner">
+          <div class="combo-list combo-list-extra">${extraCombos.map((cb, i) => renderComboCard(cb, i + 3)).join("")}</div>
+        </div>
+      </div>
+      <button type="button" class="combo-more-toggle" id="btn-planner-combo-more" aria-expanded="${_plannerCombosExpanded ? "true" : "false"}">${esc(getMoreToggleLabel(_plannerCombosExpanded))}</button>
+    ` : "";
+
+    host.innerHTML = renderBorrowScopeBar() + bannerHtml + `<div class="combo-list">${primaryCombos.map((cb, idx) => renderComboCard(cb, idx)).join("")}</div>` + extraHtml;
 
     bindBorrowScopeControls();
+    const moreBtn = host.querySelector("#btn-planner-combo-more");
+    const extraCollapse = host.querySelector("#planner-combo-extra-collapse");
+    if (moreBtn && extraCollapse) {
+      moreBtn.addEventListener("click", () => {
+        _plannerCombosExpanded = !_plannerCombosExpanded;
+        moreBtn.setAttribute("aria-expanded", _plannerCombosExpanded ? "true" : "false");
+        moreBtn.textContent = getMoreToggleLabel(_plannerCombosExpanded);
+        setVerticalCollapse(extraCollapse, _plannerCombosExpanded);
+      });
+    }
     host.querySelectorAll(".btn-combo-sandbox").forEach((btn) => {
       btn.addEventListener("click", () => {
         const cb = shownCombos[Number(btn.dataset.comboIdx)];
@@ -1041,45 +1071,79 @@ export function renderPlannerEquips(opts = {}) {
     ? `${activeCapCheck.overflow_dims.slice(0, 2).map((d) => `${d.stat_name}残余撞顶约${Math.round(Number(d.ov_after_notes || 0))}`).join(" · ")}`
     : "当前配装在现有笔记池下存在高撞顶风险";
   const capWarnBadge = capWarnShort
-    ? `<span class="badge badge-cap-warn" title="${esc(capWarnTip)}">${esc(capWarnShort)}</span>`
+    ? `<span class="badge badge-cap-warn badge-compact" title="${esc(capWarnTip)}">${esc(capWarnShort)}</span>`
     : "";
-  const patHtml = capWarnBadge
-    ? `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">${capWarnBadge}</div>`
+
+  const typeCounts = {};
+  list.forEach((it) => {
+    const t = String(it.preferred_training || "通用").trim();
+    typeCounts[t] = (typeCounts[t] || 0) + 1;
+  });
+  const sortedTypes = Object.entries(typeCounts).sort((a, b) => {
+    if (a[0] === "协助") return 1;
+    if (b[0] === "协助") return -1;
+    return b[1] - a[1];
+  });
+  const shapeChipsHtml = sortedTypes.map(([t, cnt]) => (
+    `<span class="equip-pattern-chip">${esc(t)} ×${cnt}</span>`
+  )).join("");
+  const skillOkCount = list.filter((it) => it.skill_ok).length;
+  const allSkillOk = list.length > 0 && skillOkCount === list.length;
+  const skillSummaryHtml = list.length
+    ? `<span class="equip-pattern-status${allSkillOk ? "" : " is-warn"}">金技 ${skillOkCount}/${list.length} 生效</span>`
     : "";
+
+  const patHtml = list.length
+    ? `
+      <div class="equip-pattern-bar">
+        <div class="equip-pattern-left">
+          <span class="equip-pattern-label">配卡分布</span>
+          ${shapeChipsHtml}
+          ${capWarnBadge}
+        </div>
+        ${skillSummaryHtml}
+      </div>
+    `
+    : (capWarnBadge ? `<div class="equip-pattern-bar"><div class="equip-pattern-left">${capWarnBadge}</div></div>` : "");
   swapContentSmoothly(host, () => {
     host.innerHTML = fallbackHint + patHtml + `<div class="equip-loadout-list">${list.map((it) => {
       const bFriends = Array.isArray(it.borrow_friends) ? it.borrow_friends.filter(Boolean) : [];
       const bLender = it.borrow_lender || (bFriends.length ? bFriends[0] : "");
       const borrowTitle = bFriends.length ? `可借好友：${bFriends.join("、")}` : "好友满破助战借用";
+      const awakeNum = Number(it.awake_level || 0);
       const borrowBadge = it.is_borrow
-        ? `<span class="badge badge-gold" title="${esc(borrowTitle)}">${bLender ? `借满破 · 找 ${esc(bLender)}` : "借满破"}</span>`
-        : `<span class="badge badge-blue">${it.awake_level}觉</span>`;
+        ? `<span class="badge badge-equip-borrow" title="${esc(borrowTitle)}">${bLender ? `借满破 · 找 ${esc(bLender)}` : "借满破"}</span>`
+        : `<span class="equip-awake-tag${awakeNum >= 3 ? " is-high" : ""}">${awakeNum}觉</span>`;
       const extraLendersHint = (it.is_borrow && bFriends.length > 1)
         ? ` · 可借：${bFriends.slice(0, 3).join(" / ")}`
         : "";
       const verifyBadge = it.needs_verify
-        ? `<span class="badge" style="opacity:.82" title="${esc(it.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>`
+        ? `<span class="equip-quiet-tag" title="${esc(it.verify_hint || "部分字段待实机详情截图核验")}">待核验</span>`
         : "";
       const isLamp = Number(it.id) === 11010;
       const isLegacy = Number(it.id) === 11004;
       const lampBadge = isLamp
-        ? `<span class="badge badge-ice" title="雪原剧本T0核心协助卡：3★解锁3/6/9建筑九宫格馈赠">❄️ 雪原核心${(it.is_borrow || Number(it.awake_level || 0) >= 3) ? " · 3★馈赠" : ""}</span>`
-        : (isLegacy ? '<span class="badge badge-legacy-sp" title="东部老剧本专属协助卡，雪原育成请改带薪火之灯">旧赛季</span>' : "");
+        ? `<span class="badge badge-ice" title="雪原剧本T0核心协助卡：3★解锁3/6/9建筑九宫格馈赠">❄️ 雪原核心${(it.is_borrow || awakeNum >= 3) ? " · 3★馈赠" : ""}</span>`
+        : (isLegacy ? '<span class="equip-quiet-tag" title="东部老剧本专属协助卡，雪原育成请改带薪火之灯">旧赛季</span>' : "");
       const skillTitle = it.skill_reason || (it.skill_ok ? "金技能对当前球员生效" : "金技能与该球员定位不匹配");
-      const warnSuffix = (!it.skill_ok && it.skill_reason) ? ` · ⚠️ ${it.skill_reason}` : "";
+      const skillStatusHtml = it.skill_ok
+        ? `<span class="equip-skill-ok" title="${esc(skillTitle)}">金技生效</span>`
+        : `<span class="badge badge-red" title="${esc(skillTitle)}">金技空转</span>`;
+      const cleanTrainMatch = String(it.train_match || "").replace(/^🎯\s*/, "");
+      const warnSuffix = (!it.skill_ok && it.skill_reason) ? ` · ${it.skill_reason}` : "";
       return `
       <div class="equip-row-card ${it.is_borrow ? "borrow" : ""} ${isLamp ? "is-lamp-core" : ""} ${isLegacy ? "is-legacy-equip" : ""}">
         ${equipIcoHtml(it.icon, it.name, "", it.id)}
         <div class="equip-row-info">
           <div class="equip-row-title">
             <span>${esc(it.name)}</span>
-            <span class="badge">${esc(it.preferred_training)}</span>
+            <span class="equip-type-text">${esc(it.preferred_training)}</span>
             ${lampBadge}
             ${borrowBadge}
-            <span class="badge ${it.skill_ok ? "badge-green" : "badge-red"}" title="${esc(skillTitle)}">${it.skill_ok ? "金技生效" : "金技空转"}</span>
             ${verifyBadge}
+            ${skillStatusHtml}
           </div>
-          <div class="equip-row-sub">${esc(it.skill_name || "")} · ${esc(it.train_match || "")} · ${esc(formatEquipTier(it.community_tier, it.stat_tier, "SSR"))}${esc(extraLendersHint)}${esc(warnSuffix)}</div>
+          <div class="equip-row-sub">${esc(it.skill_name || "")} · ${esc(cleanTrainMatch)} · ${esc(formatEquipTier(it.community_tier, it.stat_tier, "SSR"))}${esc(extraLendersHint)}${esc(warnSuffix)}</div>
         </div>
       </div>
     `;

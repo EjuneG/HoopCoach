@@ -408,6 +408,14 @@ def calc_gashapon_dynamic_ev(
             g_meta["stats"] = tuple(int(x) for x in visual_override["stats"])
         if "rec_two_stats" in visual_override:
             g_meta["rec_two_stats"] = bool(visual_override["rec_two_stats"])
+        if "rec_one_stat" in visual_override:
+            g_meta["rec_one_stat"] = bool(visual_override["rec_one_stat"])
+        if "gain_min" in visual_override:
+            g_meta["gain_min"] = int(visual_override["gain_min"] or 0)
+        if "gain_max" in visual_override:
+            g_meta["gain_max"] = int(visual_override["gain_max"] or 0)
+        if "orig_price" in visual_override and int(visual_override["orig_price"] or 0) > 0:
+            g_meta["orig_price"] = int(visual_override["orig_price"])
         if "ps_gain" in visual_override:
             g_meta["ps_gain"] = int(visual_override["ps_gain"] or 0)
         if "ps_cap_delta" in visual_override:
@@ -1336,7 +1344,8 @@ def calc_gashapon_dynamic_ev(
                 int(x) for x in (g_meta.get("stats") or ()) if 101 <= int(x) <= 106
             )
             rec_two = bool(g_meta.get("rec_two_stats"))
-            target_dims = tuple(sorted(get_char_rec_stats(state))) if rec_two else ()
+            rec_one = bool(g_meta.get("rec_one_stat"))
+            target_dims = tuple(sorted(get_char_rec_stats(state))) if (rec_two or rec_one) else ()
             if fixed_dims:
                 if apply_blz_ppa:
                     per_raw_f = int(round(gain)) // len(fixed_dims)
@@ -1361,6 +1370,43 @@ def calc_gashapon_dynamic_ev(
                     )
                     stat_ev += ev_k
                     real_tot += rk
+            elif rec_one:
+                # 随机1项推荐属性（含冰湖冬钓家族 +A~B 区间蛋）：按推荐维等概率 × 区间多点均摊计算 1200 折半后精确期望
+                one_dims = target_dims if target_dims else tuple(range(101, 107))
+                g_lo_raw = int(g_meta.get("gain_min") or 0)
+                g_hi_raw = int(g_meta.get("gain_max") or 0)
+                if g_lo_raw > 0 and g_hi_raw > g_lo_raw:
+                    scale_r = (gain / base_gain_raw) if (base_gain_raw > 0 and upg_tier >= 1) else 1.0
+                    lo_eff = max(1, int(round(g_lo_raw * scale_r)))
+                    hi_eff = max(lo_eff, int(round(g_hi_raw * scale_r)))
+                    sample_raws = [
+                        lo_eff + (hi_eff - lo_eff) * frac
+                        for frac in (0.0, 0.25, 0.5, 0.75, 1.0)
+                    ]
+                    ppa_base_for_bubble = lo_eff
+                else:
+                    sample_raws = [gain]
+                    ppa_base_for_bubble = int(round(gain))
+                if apply_blz_ppa and ppa_base_for_bubble > 0:
+                    ppa_add_single = max(0, (ppa_base_for_bubble * (100 + g_ppa_blz)) // 100 - ppa_base_for_bubble)
+                    if ppa_add_single > 0 and "(+" not in short_tag:
+                        short_tag = f"{short_tag}(+{ppa_add_single})"
+                ev_sum_one = 0.0
+                real_sum_one = 0.0
+                eff_sum_one = 0.0
+                n_pts = len(sample_raws) * len(one_dims)
+                for rv in sample_raws:
+                    ev_gain_v = float((int(round(rv)) * (100 + g_ppa_blz)) // 100) if apply_blz_ppa else float(rv)
+                    eff_sum_one += ev_gain_v * len(one_dims)
+                    for k in one_dims:
+                        ev_k, rk = calc_stat_gain_ev(
+                            k, ev_gain_v, props, prop_max, g_strat, round_num=round_num, apply_1200_discount=True, rem_trains=rem_turns
+                        )
+                        ev_sum_one += ev_k
+                        real_sum_one += float(rk)
+                stat_ev += ev_sum_one / float(max(1, n_pts))
+                real_tot = int(round(real_sum_one / float(max(1, n_pts))))
+                eff_tot_disp = int(round(eff_sum_one / float(max(1, n_pts))))
             elif rec_two and len(target_dims) >= 2:
                 if apply_blz_ppa:
                     per_raw_r = int(round(gain)) // len(target_dims)
@@ -1590,7 +1636,7 @@ def calc_gashapon_dynamic_ev(
                 short_tag = f"{upg_pfx}⚡{st_nm_l}{gain_disp_l}({real_part}{lock_lbl}-{lock_loss:.0f})"
 
         # 队友属性微调分 (2~4 EV) 按 get_teammate_stat_weight() 自动衰减：开荒新手保留，毕业冲分自动归 0
-        is_gold_tier = orig_p >= 95 or cid in (3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57, 104, 105, 30057, 106, 1127, 10143, 10144)
+        is_gold_tier = orig_p >= 95 or cid in (3, 16, 17, 18, 19, 20, 21, 52, 53, 54, 55, 56, 57, 104, 105, 30057, 106, 1127, 10143, 10144, 30303)
         raw_mate_boost = 4.0 if (orig_p >= 115 or cid in (113, 114, 115, 116, 117, 118)) else (3.0 if is_gold_tier else 2.0)
         tie_mate_boost = round(raw_mate_boost * mate_w, 2)
         # 大师 ch6 商业街正向属性/升级包扭蛋另附克制队友战力保险分（耗体惩罚蛋与非属性蛋不加，ch5/ch7 恒为 0）

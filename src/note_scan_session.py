@@ -318,6 +318,7 @@ class BucketState:
         self.co_seen_pairs: set[frozenset[str]] = set()
         self.last_layout_mode: str = ""
         self.static_rescan_attempts: int = 0
+        self.raw_cards_seen: int = 0
 
     def reset(self) -> None:
         self.cards.clear()
@@ -358,6 +359,7 @@ class BucketState:
         self.co_seen_pairs.clear()
         self.last_layout_mode = ""
         self.static_rescan_attempts = 0
+        self.raw_cards_seen = 0
 
     def tier_counts(self) -> dict[str, int]:
         rainbow = 0
@@ -1474,6 +1476,7 @@ class NoteVisualScanSession:
                         bstate.unmatched_reasons[str(rk)] = bstate.unmatched_reasons.get(str(rk), 0) + int(rv)
 
             cards = self._canonicalize_borrow_cards(bstate, res.get("cards") or [])
+            bstate.raw_cards_seen += sum(1 for c in cards if not c.get("is_stranger_assist"))
             # 区分「目标高阶卡（彩+红，或新手首屏金）」与「纯边界低阶卡（<=5阶）」：
             # 仅让有效目标卡参与连通分量维护，彻底杜绝滑到最底纯紫/金卡区或未入库低阶卡漂移时
             # 劈出永无法桥接的幽灵孤立块把高阶池死锁在断层！
@@ -1810,10 +1813,14 @@ class NoteVisualScanSession:
         - 铁律 ②：开局选笔记页 (`saw_from_formation`) 的 `own` 桶若缺失 `cur_main_actor_id`，
           无法豁免被游戏隐藏的主练角色自身笔记，必须安全降级为增量合入（返回 False）；
         - `own` 桶要求滑到金卡边界（露出 <=5 阶）或明确触底；
-        - `friend` / `guild` 桶要求滑到金卡边界、明确触底或首帧一屏收齐（纯好友列表仅增量刷新）。
+        - `friend` / `guild` 桶要求滑到金卡边界、明确触底或首帧一屏收齐（纯好友列表仅增量刷新）；
+        - 若已加载出真实低阶卡片 (`raw_cards_seen > 0`) 且经连续边界/触底确认当前门槛下达标卡为 0 本
+          （例如换入新协会且勾了「仅彩」但新协会仅有红/金卡），同样允许权威核销以清空旧协会残留。
         """
         bstate = self.buckets.get(bucket)
-        if bstate is None or not bstate.cards:
+        if bstate is None:
+            return False
+        if not bstate.cards and bstate.raw_cards_seen <= 0:
             return False
         if bstate.continuity_broken or bstate.mixed_order_detected:
             return False
@@ -1827,7 +1834,7 @@ class NoteVisualScanSession:
             bstate.reached_cutoff
             or bstate.gold_boundary_seen
             or bstate.at_list_bottom
-            or bstate.single_screen_complete
+            or (bool(bstate.cards) and bstate.single_screen_complete)
         )
 
     @property
@@ -1849,7 +1856,10 @@ class NoteVisualScanSession:
                 if auth:
                     light = "green"
                     mode_lbl = self._min_rank_mode_label(self.min_rank)
-                    state_text = f"已扫完({mode_lbl})" if not bs.newbie_gold_mode else "已扫完(含首屏金)"
+                    if not bs.cards:
+                        state_text = f"已扫完({mode_lbl} 0本)"
+                    else:
+                        state_text = f"已扫完({mode_lbl})" if not bs.newbie_gold_mode else "已扫完(含首屏金)"
                 elif bs.mixed_order_detected:
                     light = "yellow"
                     state_text = "请切品质排序"
@@ -1971,10 +1981,11 @@ class NoteVisualScanSession:
                     self._dedupe_own_cross_frame_clones(bstate)
                 cards = [clean_card_for_store(c) for c in bstate.cards.values()]
                 dets = list(self.detail_updates) if bname == "own" else []
-                if not cards and not dets:
+                auth = self.is_bucket_authoritative(bname)
+                allow_empty = bool(auth and not cards and bstate.raw_cards_seen > 0)
+                if not cards and not dets and not allow_empty:
                     continue
 
-                auth = self.is_bucket_authoritative(bname)
                 exempt_ids: list[int] = []
                 # 防误杀铁律 ②：开局选笔记会自动隐藏主练角色自己的笔记，核销时铁律豁免！
                 if bname == "own" and bstate.saw_from_formation and self.cur_main_actor_id:
@@ -1985,6 +1996,7 @@ class NoteVisualScanSession:
                     bucket=bname,
                     detail_updates=dets,
                     authoritative_sweep=auth,
+                    allow_empty_sweep=allow_empty,
                     continuity_broken=bool(bstate.continuity_broken or bstate.mixed_order_detected),
                     exempt_actor_ids=exempt_ids,
                     low_score_cutoff=LOW_SCORE_CUTOFF,

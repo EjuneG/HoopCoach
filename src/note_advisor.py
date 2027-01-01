@@ -1981,9 +1981,9 @@ def sync_note_and_actor_pool(
                     return True
             return False
 
-        def _has_active_borrow_match(nid_str: str, cand: dict) -> bool:
-            if nid_str in borrowed_notes:
-                return True
+        def _find_active_borrow_match(nid_str: str, cand: dict) -> Optional[dict]:
+            if nid_str in borrowed_notes and isinstance(borrowed_notes.get(nid_str), dict):
+                return borrowed_notes[nid_str]
             c_fr = str(cand.get("friend") or "").strip()
             c_aid = int(cand.get("actor_id") or 0)
             c_sc = int(cand.get("score") or 0)
@@ -1996,14 +1996,17 @@ def sync_note_and_actor_pool(
                 same_friend = bool((c_fr and v_fr == c_fr) or (bound_fr and c_fr == bound_fr))
                 if int(vn.get("actor_id") or 0) == c_aid and abs(int(vn.get("score") or 0) - c_sc) <= 1:
                     if same_friend or _is_nickname_fp(v_fr):
-                        return True
+                        return vn
                 elif (
                     same_friend
                     and get_note_precision_layer(vk, vn) == "visual_front"
                     and _same_borrow_card_stats_despite_avatar_mismatch(cand, vn)
                 ):
-                    return True
-            return False
+                    return vn
+            return None
+
+        def _has_active_borrow_match(nid_str: str, cand: dict) -> bool:
+            return _find_active_borrow_match(nid_str, cand) is not None
 
         # 1. 扫描 Documents/ob_*/ 下的 new_initactor.json 与 edu_recycle_note_quality_pref.json
         bdir_override = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
@@ -2396,8 +2399,15 @@ def sync_note_and_actor_pool(
                                     eff_sweep_ts = friend_sweep_ts
 
                                 if eff_sweep_ts > 0.0 and log_ts <= eff_sweep_ts:
-                                    if not _has_active_borrow_match(nid_str, cand_bor):
+                                    matched_active_bor = _find_active_borrow_match(nid_str, cand_bor)
+                                    if matched_active_bor is None:
                                         continue
+                                    # 若该笔记仅在另一桶仍活跃，而当前 log_bucket 已被更新的权威核销证伪/换协会剥离，
+                                    # 绝不将早于水印的过期渠道标签（如旧协会 guild）重新并回活跃卡！
+                                    if log_bucket:
+                                        matched_srcs = _normalize_borrow_sources(matched_active_bor.get("borrow_sources"))
+                                        if matched_srcs and log_bucket not in matched_srcs:
+                                            cand_bor.pop("borrow_sources", None)
                                 else:
                                     soft_archived_borrowed.pop(nid_str, None)
 
@@ -3329,6 +3339,7 @@ def merge_visual_note_scan(
     bucket: str = "own",
     detail_updates: Optional[list[dict]] = None,
     authoritative_sweep: bool = False,
+    allow_empty_sweep: bool = False,
     continuity_broken: bool = False,
     exempt_actor_ids: Optional[Iterable[int]] = None,
     low_score_cutoff: int = 320,
@@ -3625,7 +3636,11 @@ def merge_visual_note_scan(
                         added.append(vid)
 
             # 单次无断层完整核销立即生效（除主练角色豁免外，所有未见旧卡含 5 阶及以下残留一并移出活跃池）
-            effective_auth = bool(authoritative_sweep and not continuity_broken and valid_scanned_count > 0)
+            effective_auth = bool(
+                authoritative_sweep
+                and not continuity_broken
+                and (valid_scanned_count > 0 or allow_empty_sweep)
+            )
             if effective_auth:
                 for nid_str, note in list(own_notes.items()):
                     if nid_str in seen_own_keys:
@@ -3832,7 +3847,11 @@ def merge_visual_note_scan(
                         break
 
             # 双桶独立单次完整核销立即生效（取消跨 2 日宽限与低阶豁免；仅剥离当前桶，两桶全失效立即移出活跃池）
-            effective_auth = bool(authoritative_sweep and not continuity_broken and valid_scanned_count > 0)
+            effective_auth = bool(
+                authoritative_sweep
+                and not continuity_broken
+                and (valid_scanned_count > 0 or allow_empty_sweep)
+            )
             pruned_manual_ids: list[str] = []
             if effective_auth:
                 for nid_str, nb in list(borrowed_notes.items()):
@@ -4685,7 +4704,14 @@ def _detect_current_note_ui_mode() -> str:
     - 'note_bag': 主界面「训练笔记」背包界面（仅自备笔记列表）
     - 'friend_list': 主界面「好友列表」界面（可扫好友出借笔记）
     """
-    logs = sorted(glob.glob(os.path.join(LOG_DIR, "*.txt")))
+    def _log_mtime_key(p: str) -> tuple[int, str]:
+        try:
+            mt_ns = int(os.stat(p).st_mtime_ns)
+        except OSError:
+            mt_ns = -1
+        return (mt_ns, os.path.basename(p))
+
+    logs = sorted(glob.glob(os.path.join(LOG_DIR, "*.txt")), key=_log_mtime_key)
     if not logs:
         return "formation_select"
     try:

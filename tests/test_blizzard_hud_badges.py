@@ -1573,6 +1573,38 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertIn("偶然饮料", chk_low[-1]["right"])
         self.assertEqual(chk_low[-1]["left"], "③折0金")
 
+        # 3) 6/6 补货槽刚满时，引擎标 inline_finish_prio=True 的焦点商品排在折0金/普通药水之前，不被插队
+        st_full6 = dict(
+            st_wk,
+            item_restock_tbl={31008: 2, 31019: 2, 31011: 2},
+            store_items=[
+                {"id": 31056, "num": 1, "price": 0, "orig_price": 0},
+                {"id": 31000, "num": 1, "price": 0, "orig_price": 30},
+                {"id": 31015, "num": 1, "price": 0, "orig_price": 30},
+                {"id": 31011, "num": 1, "price": 30, "orig_price": 60},
+            ],
+        )
+        wk_adv_full6 = {
+            "hud_free_tip": "",
+            "recommended_shop_buys": [
+                {"id": 31056, "count": 1, "cat": "free", "price": 0, "reason": "老板的赠礼"},
+                {"id": 31011, "count": 1, "cat": "stat", "price": 30, "inline_finish_prio": True, "reason": "专属饮料"},
+                {"id": 31000, "count": 1, "cat": "stamina", "price": 0, "reason": "精力饮料"},
+                {"id": 31015, "count": 1, "cat": "free", "price": 0, "is_discounted_zero": True, "reason": "偶然饮料"},
+            ],
+        }
+        specs_f6, _ = hud_badges.build_badges_for_mode(
+            "store",
+            st_full6,
+            last_wk_adv=wk_adv_full6,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+        )
+        chk_f6 = [sp for sp in specs_f6 if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(len(chk_f6), 4)
+        self.assertIn("赠礼", chk_f6[0]["right"], f"真免费仍居首: {chk_f6}")
+        self.assertIn("专属饮料", chk_f6[1]["right"], f"6/6 满槽焦点商品须排在药水/折0金之前: {chk_f6}")
+
         # 3) 真免费 (31056) + 付费大件 (31008/31019) + 折0金 (31015)：真免费稳居 ①0金·速领，31015 压在 ④折0金
         st_tf = dict(st_wk, store_items=[{"id": 31056, "num": 1, "price": 0, "orig_price": 0}] + shelf_wk)
         wk_adv_tf = {

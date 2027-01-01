@@ -93,6 +93,9 @@ class _WeekendDpCtx:
     # 商店优化器回调与物品集
     keep_gold_ev: Callable[..., float]
     base_keep_gold_ev: float
+    shop_baseline_ev: float
+    net_ev_baseline: float
+    eff_gold_val: Callable[[float], float]
     v_ps_delta: Callable[..., float]
     free_items: list
     stamina_items: list
@@ -216,6 +219,14 @@ def _build_weekend_dp_ctx(
     is_gasha_continue = bool(ctx.get("is_gasha_continue", False))
     keep_gold_ev = shop_ctx["keep_gold_ev"]
     base_keep_gold_ev = round(float(keep_gold_ev(gold)), 1)
+    eff_gold_val = cand_ctx.get("eff_gold_val") or (lambda g_v: float(keep_gold_ev(max(0.0, float(g_v)))))
+    if not (is_final_single_weekend or is_weekday_outing or is_special_event_gasha or is_gasha_continue):
+        shop_only_tot = round(float(eff_gold_val(gold)), 1)
+        shop_baseline_ev = max(0.0, round(shop_only_tot - base_keep_gold_ev, 1))
+        net_ev_baseline = round(base_keep_gold_ev + shop_baseline_ev, 1)
+    else:
+        shop_baseline_ev = 0.0
+        net_ev_baseline = base_keep_gold_ev
     free_items = shop_ctx["free_items"]
     stamina_items = shop_ctx["stamina_items"]
 
@@ -297,6 +308,9 @@ def _build_weekend_dp_ctx(
         gasha_pool_stale=bool(ctx.get("gasha_pool_stale", False)),
         keep_gold_ev=keep_gold_ev,
         base_keep_gold_ev=base_keep_gold_ev,
+        shop_baseline_ev=shop_baseline_ev,
+        net_ev_baseline=net_ev_baseline,
+        eff_gold_val=eff_gold_val,
         v_ps_delta=shop_ctx["v_ps_delta"],
         free_items=free_items,
         stamina_items=stamina_items,
@@ -382,7 +396,7 @@ def _build_weekend_dp_ctx(
 # =============================================================================
 
 def _to_net_ev(dp: _WeekendDpCtx, raw_ev: float) -> float:
-    return round(float(raw_ev) - dp.base_keep_gold_ev, 1)
+    return round(float(raw_ev) - dp.net_ev_baseline, 1)
 
 def _eval_regular_sun_mg_total(
     dp: _WeekendDpCtx,
@@ -3438,7 +3452,7 @@ def _eval_sat_sun_doumeki_family(dp: _WeekendDpCtx, routes: list[dict]) -> None:
                     res_slot_opp = _calc_sat_pre_drink_slot_opp(dp, res_sat["items"])
                     res_base_non_ps = lifted_non_ps_var + res_sat["stat_ev"] - res_slot_opp
                     res_t_ev = round(res_base_non_ps + v_ps_delta(ps, ps_res_after, extra_w_gain=t_w_gain), 1)
-                    res_gold_opp = keep_gold_ev(gold) - keep_gold_ev(max(0, gold_res_after))
+                    res_gold_opp = dp.eff_gold_val(gold) - dp.eff_gold_val(max(0, gold_res_after))
                     fail_lbl_var = f"·⚠️{t_fail_sat}%失败" if (t_fail_sat > 0 and ps_before_var < 50) else ""
                     sat_variants.append(
                         {
@@ -3948,11 +3962,11 @@ def _solve_sat_sun_dp(dp: _WeekendDpCtx) -> dict:
     if best_mg:
         sat_single_ev_map[(3, 6)] = round(float(best_mg["net_ev"]), 1)
     sat_single_ev_map[(8, 19)] = round(
-        wl_ev_direct + (keep_gold_ev(gold + wl_today_gold) - keep_gold_ev(gold)),
+        wl_ev_direct + (dp.eff_gold_val(gold + wl_today_gold) - dp.eff_gold_val(gold)),
         1,
     )
     sat_single_ev_map[(8, 20)] = round(
-        wh_ev_direct + (keep_gold_ev(gold + wh_today_gold) - keep_gold_ev(gold)),
+        wh_ev_direct + (dp.eff_gold_val(gold + wh_today_gold) - dp.eff_gold_val(gold)),
         1,
     )
     _r_gain_s = min(park_big_rest_ps + rest_mates * 20, max(0, ps_cap_sat_s - ps))
@@ -3961,7 +3975,7 @@ def _solve_sat_sun_dp(dp: _WeekendDpCtx) -> dict:
         1,
     )
     _o_gain_s = min(park_light_rest_ps, max(0, ps_cap_sat_s - ps))
-    _o_gold_ev_s = (keep_gold_ev(gold + out_gold_gain) - keep_gold_ev(gold)) if out_gold_gain > 0 else 0.0
+    _o_gold_ev_s = (dp.eff_gold_val(gold + out_gold_gain) - dp.eff_gold_val(gold)) if out_gold_gain > 0 else 0.0
     sat_single_ev_map[(1, 13)] = round(
         v_ps_delta(ps, min(ps_cap_sat_s, ps + _o_gain_s)) + out_base_stat_ev + out_mates * mate_stat_10_ev + _o_gold_ev_s,
         1,
@@ -5209,6 +5223,10 @@ def _solve_final_step_weekend(dp: _WeekendDpCtx) -> dict:
         defer_w1_free_pure_pot=defer_w1_free_pure_pot,
         zero_gold_pure_pot_map=zero_gold_pure_pot_map,
     )
+    if dp.is_final_single_weekend and not dp.is_weekday_outing and not dp.is_special_event_gasha and not dp.is_gasha_continue:
+        r48_shop0 = _plan_r48_final_shop(dp, fctx, dp.gold)
+        dp.shop_baseline_ev = max(0.0, round(float(r48_shop0.get("ev", 0.0) or 0.0), 1))
+        dp.net_ev_baseline = round(dp.base_keep_gold_ev + dp.shop_baseline_ev, 1)
     sun_options: list[dict] = []
     _eval_final_step_gasha(dp, fctx, sun_options)
     _eval_final_step_arcade(dp, fctx, sun_options)
@@ -5348,6 +5366,8 @@ def solve_weekend_dp_routes(
         "best_act": res["best_act"],
         "best_ev": best_ev,
         "base_keep_gold_ev": dp.base_keep_gold_ev,
+        "shop_baseline_ev": dp.shop_baseline_ev,
+        "net_ev_baseline": dp.net_ev_baseline,
         "net_best_ev": _to_net_ev(dp, best_ev),
         "best_compact": res["best_compact"],
         "recommended_shop_buys": recommended_shop_buys,

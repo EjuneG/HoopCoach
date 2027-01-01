@@ -5,6 +5,7 @@ ev/strategy.py — 流派解析、阵容天赋读取器、商店/扭蛋/小游�
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Optional
 
 from coach_catalogs import (
@@ -23,12 +24,21 @@ from edu_state_machine import infer_exp_round, is_blizzard_chapter
 from .constants import FAST_ARCH_PARAMS
 from .primitives import (
     blizzard_has_building_lv,
+    blizzard_work_friday_rounds_for_state,
     calc_1200_marginal_weight,
     calc_raw_cap_headroom,
     calc_train_cap_proximity_mult,
+    get_chapter_cfg_id,
     get_remaining_trains,
+    has_doumeki_in_lineup,
     has_nogami_in_lineup,
+    is_bliz_weekday_pre_refresh_eve,
+    is_final_clearance_round,
+    is_fixed_shop_refresh_weekday,
     is_note_egg_exhausted,
+    is_regular_w1_w5_friday,
+    is_shop_refresh_eve,
+    week_last_weekday_rounds_for_state,
 )
 
 
@@ -693,12 +703,14 @@ def calc_lineup_ps_passive_turn_ev(state: dict, strategy: Optional[dict] = None)
     - 克拉丽丝(1009)：精力 >= th 时按总人数全表情基础 Bonus +4%/人；
     - 雪原剧本中后期面板更高，按实测校准 ×1.25（雪灯祭激活再 ×1.18），封顶保持 42.0 / 32.0；ch5 严格不变。
     """
-    th, lbl = get_lineup_ps_threshold(state)
-    if th <= 0:
-        return {"thresh": 0, "label": "", "char_name": "", "turn_loss_ev": 0.0}
+    thresholds = get_lineup_ps_bonus_thresholds(state)
+    if not thresholds:
+        return {"thresh": 0, "label": "", "char_name": "", "turn_loss_ev": 0.0, "thresholds": []}
 
     lineup_set = _normalize_lineup_id_set(state)
     char_talents = state.get("char_talents") or {}
+    has_1012 = 1012 in lineup_set
+    has_1009 = 1009 in lineup_set
 
     # 估算当前阶段典型合训的裸面板底数（主+副）、拉人后总人数（含主控）与 Bingo 期望倍率
     round_num = int(state.get("round", 1) or 1)
@@ -713,18 +725,67 @@ def calc_lineup_ps_passive_turn_ev(state: dict, strategy: Optional[dict] = None)
         if bool(state.get("witch_burst")) or (9903300 in (state.get("active_states") or ())):
             bliz_mult *= 1.18
 
-    if 1012 in lineup_set:
+    loss_1012 = 0.0
+    th_1012 = 0
+    if has_1012:
+        lv_1012 = max(1, min(7, _read_char_talent(char_talents, 1012, 101201, 4)))
+        th_1012 = MOCHIZUKI_PS_THRESH_BY_LV[lv_1012]
         has_hk2 = _read_char_talent(char_talents, 1012, 10122, 0) > 0
         # 实机零误差核销：精力 >= th 时含主控在内全员每人额外 +5% 表情 Bonus（不打 7 折），整体吃 Bingo 乘区
         emoji_ev = typical_panel * (0.05 * typical_total_people) * bingo_factor
         # ★2 心结：精力 >=55 额外主属性 +2（进 total_bonus 乘区，望月局均值约 2.95x）
         hk2_ev = (2.0 * 2.95) if has_hk2 else 0.0
-        loss_ev = round(max(12.0, min(42.0, (emoji_ev + hk2_ev) * bliz_mult)), 1)
-        return {"thresh": th, "label": lbl, "char_name": "望月", "turn_loss_ev": loss_ev}
+        loss_1012 = round(max(12.0, min(42.0, (emoji_ev + hk2_ev) * bliz_mult)), 1)
 
-    emoji_ev = typical_panel * (0.04 * typical_total_people) * bingo_factor
-    loss_ev = round(max(9.0, min(32.0, emoji_ev * bliz_mult)), 1)
-    return {"thresh": th, "label": lbl, "char_name": "克拉丽丝", "turn_loss_ev": loss_ev}
+    loss_1009 = 0.0
+    th_1009 = 0
+    if has_1009:
+        lv_1009 = max(1, min(7, _read_char_talent(char_talents, 1009, 100901, 4)))
+        th_1009 = CLARICE_PS_THRESH_BY_LV[lv_1009]
+        emoji_ev_c = typical_panel * (0.04 * typical_total_people) * bingo_factor
+        loss_1009 = round(max(9.0, min(32.0, emoji_ev_c * bliz_mult)), 1)
+
+    if has_1012 and not has_1009:
+        return {
+            "thresh": th_1012,
+            "label": f"望月{th_1012}体线",
+            "char_name": "望月",
+            "turn_loss_ev": loss_1012,
+            "thresholds": thresholds,
+        }
+    if has_1009 and not has_1012:
+        return {
+            "thresh": th_1009,
+            "label": f"克拉丽丝{th_1009}体线",
+            "char_name": "克拉丽丝",
+            "turn_loss_ev": loss_1009,
+            "thresholds": thresholds,
+        }
+
+    # 双精力阈值同队（1012 望月 + 1009 克拉丽丝）：最高门槛防漏算；同线则双被动叠损，异线则按最高线主导断档估值
+    if th_1009 > th_1012:
+        return {
+            "thresh": th_1009,
+            "label": f"克拉丽丝{th_1009}体线+望月{th_1012}体线",
+            "char_name": "克拉丽丝+望月",
+            "turn_loss_ev": loss_1009,
+            "thresholds": thresholds,
+        }
+    if th_1012 == th_1009:
+        return {
+            "thresh": th_1012,
+            "label": f"望月+克拉丽丝{th_1012}体线",
+            "char_name": "望月+克拉丽丝",
+            "turn_loss_ev": round(min(58.0, loss_1012 + loss_1009), 1),
+            "thresholds": thresholds,
+        }
+    return {
+        "thresh": th_1012,
+        "label": f"望月{th_1012}体线+克拉丽丝{th_1009}体线",
+        "char_name": "望月+克拉丽丝",
+        "turn_loss_ev": loss_1012,
+        "thresholds": thresholds,
+    }
 
 
 def calc_lineup_teammate_ev(
@@ -1220,3 +1281,68 @@ def calc_nogami_weekday_gasha_mult(state: dict) -> float:
     elif bool(state.get("gasha_is_special")):
         mult += 0.25
     return round(min(2.0, max(1.0, mult)), 4)
+
+
+@dataclass(frozen=True)
+class TurnContext:
+    """只读横切回合上下文（单源封装剧本/回合/流派/核心阵容与周五/刷店日历判定，DAG L2）。"""
+
+    is_bliz: bool
+    chapter_cfg_id: int
+    arch_key: str
+    exp_round: int
+    is_shop_refresh_eve: bool
+    is_bliz_weekday_pre_refresh_eve: bool
+    is_fixed_shop_refresh_weekday: bool
+    is_clearance: bool
+    is_week_last_weekday: bool
+    is_week_last_train: bool
+    is_fri_before_sat_dm: bool
+    is_regular_w1_w5_fri: bool
+    is_bliz_work_fri: bool
+    has_dm: bool
+    has_nogami: bool
+    lineup_ps_thresholds: tuple[tuple[int, str], ...]
+
+
+def build_turn_context(
+    state: Optional[dict],
+    strategy: Optional[dict] = None,
+    *,
+    is_sat_train: bool = False,
+    exp_round: Optional[int] = None,
+) -> TurnContext:
+    """构造单源只读 TurnContext，统一收口剧本章节、周五集合、刷店前夜与核心阵容判定。"""
+    st = state if isinstance(state, dict) else {}
+    is_bliz = is_blizzard_chapter(st)
+    cid = get_chapter_cfg_id(st)
+    arch_key, _, _ = fast_strategy_archetype(strategy)
+    exp_r = (infer_exp_round(st) if st else 0) if exp_round is None else int(exp_round)
+    has_dm = has_doumeki_in_lineup(st)
+    has_nogami = has_nogami_in_lineup(st)
+    is_wk_last_wd = exp_r in week_last_weekday_rounds_for_state(st)
+    is_fri_dm = (not is_sat_train) and has_dm and is_wk_last_wd
+    if is_sat_train:
+        is_wk_last_tr = True
+    elif has_dm:
+        is_wk_last_tr = (exp_r == 40) if (is_bliz and cid == 7) else (exp_r == 46)
+    else:
+        is_wk_last_tr = is_wk_last_wd
+    return TurnContext(
+        is_bliz=is_bliz,
+        chapter_cfg_id=cid,
+        arch_key=arch_key,
+        exp_round=exp_r,
+        is_shop_refresh_eve=is_shop_refresh_eve(st, exp_r=exp_r),
+        is_bliz_weekday_pre_refresh_eve=is_bliz_weekday_pre_refresh_eve(st, exp_r=exp_r),
+        is_fixed_shop_refresh_weekday=is_fixed_shop_refresh_weekday(exp_r),
+        is_clearance=is_final_clearance_round(st, exp_r=exp_r),
+        is_week_last_weekday=is_wk_last_wd,
+        is_week_last_train=is_wk_last_tr,
+        is_fri_before_sat_dm=is_fri_dm,
+        is_regular_w1_w5_fri=is_regular_w1_w5_friday(exp_r),
+        is_bliz_work_fri=is_bliz and (exp_r in blizzard_work_friday_rounds_for_state(st)),
+        has_dm=has_dm,
+        has_nogami=has_nogami,
+        lineup_ps_thresholds=tuple(get_lineup_ps_bonus_thresholds(st)),
+    )

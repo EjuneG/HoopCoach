@@ -1579,6 +1579,25 @@ class TestV010EVCore(unittest.TestCase):
             self.assertIn("cmd_idx = 2", rec1[0]["seg"])
             self.assertIn("cmd_idx = 3", rec1[0]["seg"])
 
+        # 6) 跨年排序回归（12_31 旧文件 vs 01_01 新文件）：必须按 mtime 顺序，避免字典序把 12_31 当成最新日志
+        import linux_diegetic_hud as ldh
+        with tempfile.TemporaryDirectory() as td_ny:
+            p_dec = os.path.join(td_ny, "12_31___16_03_00___log.txt")
+            p_jan = os.path.join(td_ny, "01_01___03_49_57___log.txt")
+            with open(p_dec, "w", encoding="utf-8") as fd:
+                fd.write("request_call: education.cs_start_education {}\nrequest_call: education.cs_train {cmd_idx = 1}\n")
+            with open(p_jan, "w", encoding="utf-8") as fj:
+                fj.write("request_call: education.cs_start_education {}\nrequest_call: education.cs_train {cmd_idx = 5}\n")
+            os.utime(p_dec, (1798704180, 1798704180))  # 2026-12-31
+            os.utime(p_jan, (1798746597, 1798746597))  # 2027-01-01
+            self.assertEqual(ldh._find_latest_log_in_dir(td_ny), p_jan)
+            rec_ny = rr.extract_recent_stitched_run_segments(td_ny, need_runs=1, require_train=True)
+            self.assertEqual(len(rec_ny), 1)
+            self.assertEqual(rec_ny[0]["log"], "01_01___03_49_57___log.txt")
+            self.assertIn("cmd_idx = 5", rec_ny[0]["seg"])
+            all_ny = rr.extract_stitched_run_segments(td_ny)
+            self.assertEqual([r["log"] for r in all_ny], ["12_31___16_03_00___log.txt", "01_01___03_49_57___log.txt"])
+
     # ------------------------------------------------------------------
     # 31. [待测] 平日商店设施升级书同口径推荐（2026-12-06 希雅 W2 周一 R08 回归）
     # ------------------------------------------------------------------

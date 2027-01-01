@@ -53,6 +53,7 @@ PRIVATE_ONLY_TESTS = {
     "test_sync_manifest_and_release.py",
     "test_triage_release_ops.py",
     "test_turn_debug_and_ev_diff.py",
+    "test_worker_deploy_guard.py",
     "test_worker_github_app.py",
 }
 

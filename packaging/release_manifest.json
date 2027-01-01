@@ -175,6 +175,7 @@
     "tests/test_engineering_guards.py",
     "tests/test_equip_visual_scanner.py",
     "tests/test_ev_audit_fixes.py",
+    "tests/test_ev_cross_module_contracts.py",
     "tests/test_ev_zero_drift.py",
     "tests/test_feedback_v2.py",
     "tests/test_formation_visual_parser.py",

@@ -830,8 +830,13 @@ class TestWinHudInteractions(unittest.TestCase):
         self.assertEqual(z_order, ["main", "live_scan"])
         self.assertEqual(len(idle_callbacks), 0)
 
-        # 3) 再次运行稳态 400ms sync_position_and_raise：不会先 raise live_scan 再被 main 压盖
+        # 3) 再次运行稳态 400ms sync_position_and_raise：2.5s 节流期内跳过多余 XRaiseWindow，过窗后仍严格先 main 后 live_scan 零乒乓
         z_order.clear()
+        with patch.object(hb, "read_active_live_scan_hud_state", return_value=fake_scan):
+            hud.sync_position_and_raise(force=False)
+        self.assertEqual(z_order, [])
+
+        hud._last_topmost_raise_ts = float(getattr(hud, "_last_topmost_raise_ts", 0.0)) - 3.0
         with patch.object(hb, "read_active_live_scan_hud_state", return_value=fake_scan):
             hud.sync_position_and_raise(force=False)
         self.assertEqual(z_order, ["main", "live_scan"])
@@ -843,6 +848,86 @@ class TestWinHudInteractions(unittest.TestCase):
         self.assertFalse(scan_pill._visible)
         self.assertEqual(hud.win.get_position(), ((1920 - 560) // 2, 38))
         self.assertEqual(z_order, ["main"])
+
+    def test_linux_hide_overlay_offscreen_idempotent_zero_redraw(self):
+        """回归：Linux HUD 已透明隐藏至离屏后，400ms 稳态周期不得反复 queue_draw / set_opacity。"""
+        import linux_diegetic_hud as ldh
+
+        draw_calls = []
+        opacity_calls = []
+
+        class _DummyWin:
+            def __init__(self):
+                self._pos = (100, 100)
+
+            def get_position(self):
+                return self._pos
+
+            def move(self, x, y):
+                self._pos = (x, y)
+
+            def get_window(self):
+                return None
+
+            def queue_draw(self):
+                draw_calls.append(1)
+
+        hud = object.__new__(ldh.FloatingHUD)
+        hud._closing = False
+        hud._gdk_display = None
+        hud._main_visible_opacity = 1.0
+        hud._main_pending_reveal = False
+        hud._main_reveal_target_size = None
+        hud._active_badge_specs = []
+        hud.badge_pool = []
+        hud._live_scan_pill = None
+        hud.win = _DummyWin()
+        hud._cancel_main_reveal_timer = lambda: None
+        hud._hide_live_scan_badge = lambda: None
+        hud.Gtk = types.SimpleNamespace(
+            Widget=types.SimpleNamespace(
+                set_opacity=lambda _w, op: opacity_calls.append(op)
+            )
+        )
+
+        # 首次隐藏：移至离屏、置 0 透明度并绘制一次
+        hud._hide_overlay_offscreen(clear_specs=False, hide_live_scan=False)
+        self.assertEqual(hud.win.get_position(), (-8192, -8192))
+        self.assertEqual(len(draw_calls), 1)
+        self.assertEqual(opacity_calls, [0.0])
+
+        # 再次稳态调用：完全幂等，零多余重绘与透明度写属性
+        hud._hide_overlay_offscreen(clear_specs=False, hide_live_scan=False)
+        self.assertEqual(len(draw_calls), 1)
+        self.assertEqual(opacity_calls, [0.0])
+
+    def test_windows_topmost_throttle_and_hwnd_reuse(self):
+        """回归：Windows 稳态 sync_position_and_raise 复用 game_hwnd 且 1.8s 内节流 ensure_topmost。"""
+        import win_floating_hud as wfh
+
+        hud = _make_stub_windows_hud(wfh, active_view_mode="ycjm02", reqw=260, reqh=30)
+        hud._scene_hidden = False
+        hud.last_game_rect = (0, 0, 1920, 1080)
+        hud._active_badge_specs = [{"left": "★", "right": "测试", "rx": 0.74, "ry": 0.3}]
+        hud.badge_pool = _DummyBadgePool(visible_window=True)
+        hud._uses_bottom_trough = lambda: False
+
+        seen_hwnds = []
+
+        def _fake_query_rect(*_a, **kw):
+            seen_hwnds.append(kw.get("hwnd"))
+            return (0, 0, 1920, 1080)
+
+        with patch.object(wfh, "IS_WINDOWS", True), \
+             patch.object(wfh, "win32_find_game_hwnd", return_value=54321), \
+             patch.object(wfh, "win32_query_game_rect", side_effect=_fake_query_rect):
+            hud.sync_position_and_raise(force=False)
+            hud.sync_position_and_raise(force=False)
+            self.assertEqual(seen_hwnds, [54321, 54321])
+            self.assertEqual(hud.badge_pool.topmost_calls, 1, "1.8s 节流期内不应重复全池 SetWindowPos")
+            hud._last_topmost_ts -= 2.0
+            hud.sync_position_and_raise(force=False)
+            self.assertEqual(hud.badge_pool.topmost_calls, 2, "超过 1.8s 兜底间隔后应恢复保活置顶")
 
 
 if __name__ == "__main__":

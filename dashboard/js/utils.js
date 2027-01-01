@@ -51,8 +51,8 @@ export function renderScenarioFactorBadge(spKind, spStar = null, opts = {}) {
     return `<span class="badge badge-ice${compact ? " badge-compact" : ""}" title="${esc(tip)}">${esc(label)}</span>`;
   }
   if (kind === "superpower") {
-    const label = starTxt ? `旧·超能力${starTxt}` : "旧·超能力";
-    const tip = "旧赛季东部剧本因子『经理的超能力』，雪原开荒期仅作过渡，有雪原笔记时优先替换";
+    const label = starTxt ? `超能力${starTxt}` : "超能力";
+    const tip = "东部剧本因子『经理的超能力』";
     return `<span class="badge badge-legacy-sp${compact ? " badge-compact" : ""}" title="${esc(tip)}">${esc(label)}</span>`;
   }
   return "";

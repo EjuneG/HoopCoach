@@ -1416,9 +1416,9 @@ class TestCrowdDictV11Hardening(unittest.TestCase):
         assert spec and spec.loader
         spec.loader.exec_module(rcd)
 
-        # 1) 审核台自动剔除遮挡脏标题样本，解除假 VARIANCE_WARNING
+        # 1) 审核台自动剔除遮挡脏标题样本，解除假 VARIANCE_WARNING（非雪原专属新蛋段正常晋升 HIGH_CONFIDENCE）
         cand_ocr = {
-            "obs_key": "gasha:blizzard:30310",
+            "obs_key": "gasha:blizzard:30055",
             "obs_kind": "gasha_ocr",
             "chapter_family": "blizzard",
             "total_rows": 4,
@@ -1426,15 +1426,122 @@ class TestCrowdDictV11Hardening(unittest.TestCase):
             "distinct_ip_days": 3,
             "gold_count": 4,
             "samples": [
-                {"device_hash": "d1", "ip_day_hash": "i1", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
-                {"device_hash": "d2", "ip_day_hash": "i2", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
-                {"device_hash": "d3", "ip_day_hash": "i3", "clean_grade": "gold", "payload": {"base_cfg_id": 1125, "upgrade_tier": 0, "confidence": 0.94, "title": "冰湖冬钓", "reason": "recommended_two_stats"}},
-                {"device_hash": "baac71", "ip_day_hash": "i4", "clean_grade": "gold", "payload": {"base_cfg_id": 1127, "upgrade_tier": 1, "confidence": 0.94, "title": "# 30310", "reason": "recommended_two_stats"}},
+                {"device_hash": "d1", "ip_day_hash": "i1", "clean_grade": "gold", "payload": {"base_cfg_id": 95, "upgrade_tier": 0, "confidence": 0.94, "title": "小游戏强化", "reason": "minigame_boost_95_96"}},
+                {"device_hash": "d2", "ip_day_hash": "i2", "clean_grade": "gold", "payload": {"base_cfg_id": 95, "upgrade_tier": 0, "confidence": 0.94, "title": "小游戏强化", "reason": "minigame_boost_95_96"}},
+                {"device_hash": "d3", "ip_day_hash": "i3", "clean_grade": "gold", "payload": {"base_cfg_id": 95, "upgrade_tier": 0, "confidence": 0.94, "title": "小游戏强化", "reason": "minigame_boost_95_96"}},
+                {"device_hash": "baac71", "ip_day_hash": "i4", "clean_grade": "gold", "payload": {"base_cfg_id": 96, "upgrade_tier": 1, "confidence": 0.94, "title": "# 30055", "reason": "minigame_boost_95_96"}},
             ],
         }
         ev_ocr = rcd.evaluate_candidate_group(cand_ocr, min_devices=3, min_ip_days=2)
         self.assertEqual(ev_ocr["verdict"], "HIGH_CONFIDENCE")
         self.assertEqual(ev_ocr["filtered_dirty_ocr"], 1)
+
+        # 1b) 雪原专属新蛋族 30301~30336 硬隔离：纯 OCR 映射老 ID (<30000) 严禁晋升 HIGH_CONFIDENCE 或生成 overlay
+        cand_wind = {
+            "obs_key": "gasha:blizzard:30306",
+            "obs_kind": "gasha_ocr",
+            "chapter_family": "blizzard",
+            "total_rows": 4,
+            "distinct_devices": 4,
+            "distinct_ip_days": 3,
+            "gold_count": 4,
+            "samples": [
+                {"device_hash": f"d{k}", "ip_day_hash": f"i{k}", "clean_grade": "gold", "payload": {"base_cfg_id": 3, "upgrade_tier": 0, "confidence": 0.94, "title": "风雪强训", "reason": "all_stat_1_2_3"}}
+                for k in range(4)
+            ],
+        }
+        ev_wind = rcd.evaluate_candidate_group(cand_wind, min_devices=3, min_ip_days=2)
+        rcd.cross_verify_gasha_candidates([ev_wind])
+        self.assertEqual(ev_wind["verdict"], "PENDING_MORE_SAMPLES")
+        self.assertIsNone(ev_wind["proposed_overlay"])
+        self.assertIn("隔离护栏", ev_wind["cross_verify_note"])
+
+        # 1c) gasha_ocr × gasha_diff 双因子交叉打假：双推 OCR 被实买单维差分打假；老训练增强被实买雪原新状态 99008 打假
+        cand_ice_ocr = {
+            "obs_key": "gasha:blizzard:30302",
+            "obs_kind": "gasha_ocr",
+            "chapter_family": "blizzard",
+            "total_rows": 3,
+            "distinct_devices": 3,
+            "distinct_ip_days": 2,
+            "gold_count": 3,
+            "samples": [
+                {"device_hash": f"d{k}", "ip_day_hash": f"i{k}", "clean_grade": "gold", "payload": {"base_cfg_id": 1126, "upgrade_tier": 0, "confidence": 0.94, "title": "推荐属性+", "reason": "recommended_two_stats"}}
+                for k in range(3)
+            ],
+        }
+        cand_ice_diff = {
+            "obs_key": "gasha:blizzard:30302",
+            "obs_kind": "gasha_diff",
+            "chapter_family": "blizzard",
+            "total_rows": 2,
+            "distinct_devices": 2,
+            "distinct_ip_days": 2,
+            "gold_count": 0,
+            "silver_count": 2,
+            "samples": [
+                {"device_hash": "d1", "ip_day_hash": "i1", "clean_grade": "silver", "payload": {"cfg_id": 30302, "clean_stat": True, "stat_deltas": {"104": 78}}},
+                {"device_hash": "d2", "ip_day_hash": "i2", "clean_grade": "silver", "payload": {"cfg_id": 30302, "clean_stat": True, "stat_deltas": {"102": 64}}},
+            ],
+        }
+        ev_ice_ocr = rcd.evaluate_candidate_group(cand_ice_ocr, min_devices=3, min_ip_days=2)
+        ev_ice_diff = rcd.evaluate_candidate_group(cand_ice_diff, min_devices=3, min_ip_days=2)
+        rcd.cross_verify_gasha_candidates([ev_ice_ocr, ev_ice_diff])
+        self.assertEqual(ev_ice_ocr["verdict"], "VARIANCE_WARNING")
+        self.assertIsNone(ev_ice_ocr["proposed_overlay"])
+        self.assertIn("双因子打假", ev_ice_ocr["cross_verify_note"])
+        self.assertEqual((ev_ice_ocr.get("gasha_diff_summary") or {}).get("major_dim_counts"), [1])
+
+        cand_st_ocr = {
+            "obs_key": "gasha:blizzard:30312",
+            "obs_kind": "gasha_ocr",
+            "chapter_family": "blizzard",
+            "total_rows": 3,
+            "distinct_devices": 3,
+            "distinct_ip_days": 2,
+            "gold_count": 3,
+            "samples": [
+                {"device_hash": f"d{k}", "ip_day_hash": f"i{k}", "clean_grade": "gold", "payload": {"base_cfg_id": 33, "upgrade_tier": 0, "confidence": 0.94, "title": "苦寒训练", "reason": "train_enhance_perm"}}
+                for k in range(3)
+            ],
+        }
+        cand_st_diff = {
+            "obs_key": "gasha:blizzard:30312",
+            "obs_kind": "gasha_diff",
+            "chapter_family": "blizzard",
+            "total_rows": 2,
+            "distinct_devices": 2,
+            "distinct_ip_days": 2,
+            "gold_count": 0,
+            "silver_count": 2,
+            "samples": [
+                {"device_hash": "d1", "ip_day_hash": "i1", "clean_grade": "silver", "payload": {"cfg_id": 30312, "clean_stat": True, "states_added": [99008]}},
+            ],
+        }
+        ev_st_ocr = rcd.evaluate_candidate_group(cand_st_ocr, min_devices=3, min_ip_days=2)
+        ev_st_diff = rcd.evaluate_candidate_group(cand_st_diff, min_devices=3, min_ip_days=2)
+        rcd.cross_verify_gasha_candidates([ev_st_ocr, ev_st_diff])
+        self.assertEqual(ev_st_ocr["verdict"], "VARIANCE_WARNING")
+        self.assertIn("双因子打假", ev_st_ocr["cross_verify_note"])
+        self.assertIn("99008", ev_st_ocr["cross_verify_note"])
+        rep_gasha = rcd.format_review_report([ev_st_ocr], {"dict_version": "0"}, use_color=False)
+        self.assertIn("扭蛋差分摘要", rep_gasha)
+        self.assertIn("双因子打假", rep_gasha)
+
+        # 1d) 客户端上报侧 _handle_gasha_ocr 硬隔离：拦截 30301~30336 映向老 ID (<30000)，放行 30055
+        obs = cd.CrowdDictObserver()
+        self.assertEqual(
+            obs._handle_gasha_ocr(
+                {"cfg_id": 30306, "base_cfg_id": 3, "upgrade_tier": 0, "confidence": 0.94, "title": "风雪强训", "reason": "all_stat_1_2_3", "chapter_cfg_id": 6},
+                {"chapter_cfg_id": 6},
+            ),
+            [],
+        )
+        ok_30055 = obs._handle_gasha_ocr(
+            {"cfg_id": 30055, "base_cfg_id": 95, "upgrade_tier": 0, "confidence": 0.94, "title": "小游戏强化", "reason": "minigame_boost_95_96", "chapter_cfg_id": 6},
+            {"chapter_cfg_id": 6},
+        )
+        self.assertEqual(len(ok_30055), 1)
 
         # 历史旧版误把《极寒苦行》标 recommended_two_stats 的样本同样不得进 HIGH_CONFIDENCE
         cand_kuxing = {

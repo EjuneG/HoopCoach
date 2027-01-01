@@ -2265,6 +2265,105 @@ class TestW1CashflowAndShantangStockFixes(unittest.TestCase):
         self.assertEqual(wk_r48["base_keep_gold_ev"], 0.0)
         self.assertEqual(wk_r48["net_best_ev"], wk_r48["best_ev"])
 
+    def test_weekend_shop_baseline_stripping_and_pre_post_shop_invariance(self):
+        """实机回归(2026-12-31)：高现金商店流未扫货前剥离纯扫货基线 shop_baseline_ev，
+        消除打工角标虚高 1700~2000+ 与买完店暴跌跳变，并同步校准单卡 net_ev 与周六 (今+xx) 边际金价。"""
+        store_strat = lc.load_strategy("store_flow")
+
+        def _make_ch6_store_wk(er, wd, gold, store_items, *, arashi_used=0, weekday_outing=False, gasha_cont=False):
+            st = lc.make_initial_state()
+            st["chapter_cfg_id"] = 6
+            st["main_char_id"] = 1015  # 羽田
+            st["teammate_char_ids"] = [1037, 1019, 1041, 1039]  # 降旗/名雪/岚山/白神
+            st["char_talents"] = {1019: {101902: 2}}
+            st["exp_round"] = er
+            st["round"] = er
+            st["round_type"] = 1 if weekday_outing else 2
+            st["weekend_day"] = 0 if weekday_outing else wd
+            st["weekday_outing"] = weekday_outing
+            st["gasha_is_continue"] = gasha_cont
+            st["ps"] = 90
+            st["ps_max"] = 130
+            st["gold"] = gold
+            st["props"] = {101: 1800, 102: 1350, 103: 1300, 104: 700, 105: 1850, 106: 1350}
+            st["prop_max"] = {k: 2600 for k in range(101, 107)}
+            st["train_levels"] = {k: 2 for k in range(1, 7)}
+            st["blizzard_buildings"] = {21: 8, 22: 8, 23: 9}
+            st["blizzard_temp"] = 4
+            st["active_states"] = {9910208, 9910308, 9910409}
+            st["store_items"] = list(store_items)
+            if arashi_used > 0:
+                st["item_restock_tbl"] = {31036: arashi_used}
+            st["gashapon_list"] = [
+                {"idx": 1, "cfg_id": 11, "price": 80, "mates": 0},
+                {"idx": 2, "cfg_id": 16, "price": 100, "mates": 0},
+            ]
+            st["minigame_list"] = [
+                {"idx": 1, "game_id": 1, "price": 100, "mates": 0},
+            ]
+            return st
+
+        shelf = [
+            {"id": 31036, "num": 2, "price": 70},   # 体能秘籍+
+            {"id": 31041, "num": 2, "price": 100},  # 意识秘籍++
+            {"id": 31024, "num": 2, "price": 70},   # 弹跳秘籍+
+            {"id": 31027, "num": 2, "price": 30},   # 防守秘籍
+        ]  # 货架总价 540 金（4 种全买）
+
+        # 1) W5 周日 1900 金（超过 c2 溢仓线），固定岚山补货已用满（arashi_used=6）以检验纯货架扫货前 vs 扫货后精确零跳变
+        st_pre = _make_ch6_store_wk(35, 2, 1900, shelf, arashi_used=6)
+        st_post = _make_ch6_store_wk(35, 2, 1900 - 540, [], arashi_used=6)
+        wk_pre = lc.evaluate_weekend_and_shop(st_pre, store_strat)
+        wk_post = lc.evaluate_weekend_and_shop(st_post, store_strat)
+
+        self.assertGreater(wk_pre["shop_baseline_ev"], 250.0)
+        self.assertEqual(wk_post["shop_baseline_ev"], 0.0)
+        self.assertAlmostEqual(
+            wk_pre["net_best_ev"],
+            round(wk_pre["best_ev"] - wk_pre["base_keep_gold_ev"] - wk_pre["shop_baseline_ev"], 1),
+            places=1,
+        )
+        # 扫货前与扫货后，重打工净 EV 及单卡街机/扭蛋净 EV 应保持完全一致（零跳变）
+        self.assertAlmostEqual(
+            wk_pre["act_ev_map"][(8, 20)]["net_total_ev"],
+            wk_post["act_ev_map"][(8, 20)]["net_total_ev"],
+            places=1,
+        )
+        self.assertAlmostEqual(
+            wk_pre["scored_minigame"][0]["net_ev"],
+            wk_post["scored_minigame"][0]["net_ev"],
+            places=1,
+        )
+        self.assertAlmostEqual(
+            wk_pre["scored_gashapon"][0]["net_ev"],
+            wk_post["scored_gashapon"][0]["net_ev"],
+            places=1,
+        )
+        # 任意两动作的 raw 差值与 net 差值严格相等
+        self.assertAlmostEqual(
+            wk_pre["act_ev_map"][(8, 20)]["total_ev"] - wk_pre["act_ev_map"][(8, 19)]["total_ev"],
+            wk_pre["act_ev_map"][(8, 20)]["net_total_ev"] - wk_pre["act_ev_map"][(8, 19)]["net_total_ev"],
+            places=1,
+        )
+
+        # 2) W5 周六 1700 金（含岚山 6 槽未买）：两天净 EV 剥离扫货不再虚胖 2000+，且 (今+xx) 按扣店后边际金价计算
+        st_sat = _make_ch6_store_wk(34, 1, 1700, shelf, arashi_used=0)
+        wk_sat = lc.evaluate_weekend_and_shop(st_sat, store_strat)
+        self.assertGreater(wk_sat["shop_baseline_ev"], 200.0)
+        self.assertLess(wk_sat["net_best_ev"], 700.0)
+        self.assertGreater(wk_sat["act_ev_map"][(8, 20)]["sat_ev"], 80.0)
+
+        # 3) 野上平日额外出行 & 连抽扭蛋弹窗：必须保留原留金基线（shop_baseline_ev == 0），不破坏跨尺对比
+        st_wd_out = _make_ch6_store_wk(33, 0, 1500, shelf, arashi_used=6, weekday_outing=True)
+        wk_wd_out = lc.evaluate_weekend_and_shop(st_wd_out, store_strat)
+        self.assertEqual(wk_wd_out["shop_baseline_ev"], 0.0)
+        self.assertEqual(wk_wd_out["net_ev_baseline"], wk_wd_out["base_keep_gold_ev"])
+
+        st_cont = _make_ch6_store_wk(35, 2, 1500, shelf, arashi_used=6, gasha_cont=True)
+        wk_cont = lc.evaluate_weekend_and_shop(st_cont, store_strat)
+        self.assertEqual(wk_cont["shop_baseline_ev"], 0.0)
+        self.assertEqual(wk_cont["net_ev_baseline"], wk_cont["base_keep_gold_ev"])
+
     def test_ryuguji_sat_gold_egg_and_w4_deadline_cliff_guard(self):
         """实机回归(2026-12-09/12-12)：龙宫寺650金心愿期 #58~#60 周六补助同源计价 + W4 死线周日 580 金 0/1 护栏 + 快照保留心愿。"""
         ryu_task = {"id": 116, "status": 1, "target": 650, "progress": 410, "left_round": 28, "deadline_round": 31}
@@ -3179,6 +3278,196 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         opts_1200 = {o["b_idx"]: o for o in adv_1200["scored_options"]}
         self.assertAlmostEqual(opts_1200["1"]["ev"], 20.0, places=1)
         self.assertIn("随机2项各+10(均实+10)", opts_1200["1"]["effects"])
+
+
+class TestKnife1EvDeconflictFixes(unittest.TestCase):
+    """2026-12-31 策略引擎防冲突刀 1 专项回归（早退不吞豁免 / 设施书扣已预订金 / 百目鬼周五对称 / 双阈值覆盖）。"""
+
+    def test_gold_task_early_return_preserves_zero_gold_shirakami_2star(self):
+        store_strat = lc.load_strategy("store_flow")
+        st = _make_state(exp_round=9, round_no=7, ps=110, gold=500)
+        st["chapter_cfg_id"] = 6
+        st["main_char_id"] = 1019
+        st["teammate_char_ids"] = [1045, 1041, 1011, 1047]
+        st["active_gold_task"] = {"status": 1, "deadline_round": 31}
+        st["building_levels_by_mat"] = {21: 3, 22: 9, 23: 3}
+        # 白神 2★ 折 0 金 (30057) 在冲 650 金任务期间一分不花应照常放行
+        shelf_zero = [{"id": 30057, "num": 1, "price": 0, "orig_price": 30}]
+        adv_zero = ev_engine.eval_weekday_store_stat_buy_advice(st, shelf_zero, strategy=store_strat)
+        self.assertIsNotNone(adv_zero)
+        self.assertTrue(any(int(x["id"]) == 30057 for x in adv_zero.get("candidates", [])))
+
+        # 白神 2★ 付费 30 金版本在冲 650 金任务期间 (<680 金) 仍受现金线保护不推荐
+        shelf_paid = [{"id": 30057, "num": 1, "price": 30, "orig_price": 30}]
+        adv_paid = ev_engine.eval_weekday_store_stat_buy_advice(st, shelf_paid, strategy=store_strat)
+        self.assertIsNone(adv_paid)
+
+    def test_weekday_facility_first_book_respects_spent_planned(self):
+        strat = lc.load_strategy("training_flow")
+        st = _make_state(exp_round=10, round_no=8, ps=25, gold=140)
+        st["note_egg_bought"] = True
+        st["focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 1}
+        # 货架同时有 80 金稳药 (1002) 与 100 金设施书 (1101)；总金 140，先买药占 80 金后仅剩 60 金，绝不得再推 100 金设施书透支
+        shelf = [
+            {"id": 1002, "num": 1, "price": 80, "orig_price": 80},
+            {"id": 1101, "num": 1, "price": 100, "orig_price": 100},
+        ]
+        st["store_items"] = shelf
+        scored = [
+            {"idx": 0, "name": "💤休息", "score": 40.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投篮", "score": -10.0, "raw_zero_fail_score": 160.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 55, "ps": -22}},
+        ]
+        items = ev_engine.plan_weekday_paid_shop_items(st, shelf, scored_cmds=scored, strategy=strat)
+        tot_spend = sum(int(x["price"]) * int(x["count"]) for x in items)
+        self.assertLessEqual(tot_spend, st["gold"], f"平日买单总支出不得透支现金: {items}")
+
+    def test_dual_ps_threshold_mochizuki_lv7_and_clarice_lv1(self):
+        st = _make_state(exp_round=15, round_no=11, ps=57, gold=300)
+        st["chapter_cfg_id"] = 6
+        st["main_char_id"] = 1012
+        st["teammate_char_ids"] = [1009, 1046, 1011, 1047]
+        st["char_talents"] = {
+            1012: {101201: 7},  # 望月 Lv7 = 55体
+            1009: {100901: 1},  # 克拉丽丝 Lv1 = 60体（高于望月）
+        }
+        pinfo = ev_engine.calc_lineup_ps_passive_turn_ev(st)
+        self.assertEqual(pinfo["thresh"], 60)
+        self.assertIn("克拉丽丝60体线", pinfo["label"])
+        self.assertEqual([th for th, _ in pinfo["thresholds"]], [55, 60])
+
+        # 单望月阵容保持 100% 原口径
+        st_single = dict(st, teammate_char_ids=[1046, 1011, 1047, 1038])
+        pinfo_s = ev_engine.calc_lineup_ps_passive_turn_ev(st_single)
+        self.assertEqual(pinfo_s["thresh"], 55)
+        self.assertEqual(pinfo_s["label"], "望月55体线")
+        self.assertEqual(pinfo_s["char_name"], "望月")
+
+    def test_doumeki_thursday_rest_counts_saturday_and_friday_never_double_counts(self):
+        strat = lc.load_strategy("training_flow")
+        # 1) 周四 (R11)：带百目鬼后续还有周五+周六 2 训，无百目鬼仅周五 1 训，休息望月救援分应显著更高
+        st_thu = _make_state(exp_round=11, round_no=8, ps=48, gold=120)
+        st_thu["chapter_cfg_id"] = 6
+        st_thu["main_char_id"] = 1013  # 百目鬼剑（解锁周六加训）
+        st_thu["teammate_char_ids"] = [1012, 1046, 1011, 1038]
+        st_thu["char_talents"] = {1012: {101201: 1}}  # 望月 65 体线
+        st_thu["store_items"] = []
+        cmds = [_make_cmd(i, {101: 20}, ps=-22, fail_rate=10) for i in range(1, 7)]
+        sc_dm_thu = ev_engine.score_training_turn(st_thu, cmds, strat)
+        rest_dm_thu = next(x for x in sc_dm_thu if x["idx"] == 0)
+
+        st_nodm_thu = dict(st_thu, main_char_id=1038, teammate_char_ids=[1012, 1046, 1011, 1019])
+        sc_nodm_thu = ev_engine.score_training_turn(st_nodm_thu, cmds, strat)
+        rest_nodm_thu = next(x for x in sc_nodm_thu if x["idx"] == 0)
+        self.assertGreater(
+            rest_dm_thu["score"],
+            rest_nodm_thu["score"],
+            f"周四带百目鬼还有周五+周六 2 训，望月救援分应高于无百目鬼: dm={rest_dm_thu}, nodm={rest_nodm_thu}",
+        )
+
+        # 2) 周五 (R12)：百目鬼周五由训练侧统一计 sat_risk_ev，休息侧绝不得双计望月救援
+        st_fri = dict(st_thu, exp_round=12, round_no=9)
+        sc_dm_fri = ev_engine.score_training_turn(st_fri, cmds, strat)
+        rest_dm_fri = next(x for x in sc_dm_fri if x["idx"] == 0)
+        self.assertNotIn("无药提前蓄力保望月", rest_dm_fri.get("reasons", ""))
+
+
+class TestKnife2EvDeconflictUnification(unittest.TestCase):
+    """2026-12-31 策略引擎防冲突刀 2 专项回归（属性货估值单源化 / 平日商店规划与文案单源化）。"""
+
+    def test_shop_stat_ev_single_source_matches_weekend_and_handles_cap_tags(self):
+        from ev.weekend_shop import build_weekend_shop_optimizer
+
+        store_strat = lc.load_strategy("store_flow")
+        st = _make_state(exp_round=20, round_no=14, ps=110, gold=400)
+        st["chapter_cfg_id"] = 6
+        st["main_char_id"] = 1019
+        st["teammate_char_ids"] = [1011, 1023, 1041, 1045]  # 羽田 + 清水（触发 31008 升阶 +66.7%）
+        st["store_ppa"] = {0: 5, 1: 5, 2: 35, 3: 20, 4: 20, 5: 20}
+        st["props"] = {101: 1600, 102: 900, 103: 800, 104: 800, 105: 800, 106: 800}
+        st["prop_max"] = {101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600}
+        st["store_items"] = [
+            {"id": 31008, "num": 2, "price": 80, "orig_price": 80},  # 全能饮料+(+6/项 mid all_6)
+            {"id": 31021, "num": 1, "price": 60, "orig_price": 60},  # 投射单维（101 已触顶 1600）
+            {"id": 31007, "num": 1, "price": 40, "orig_price": 40},  # 全能饮料(+3/项)
+        ]
+
+        # 1) 满属性单维必须展示 ⚠️已满+0
+        r_cap = ev_engine.calc_shop_stat_item_ev(31021, st, store_strat, cnt=1)
+        self.assertEqual(r_cap["ev"], 0.0)
+        self.assertIn("⚠️已满+0", r_cap["tag"])
+
+        # 2) 周末商店优化器产出的 stat_shop_items 必须与 shop_core.calc_shop_stat_item_ev 比特一致（含 31008 0.67 升阶跳幅）
+        sched_ctx = ev_engine.get_upcoming_schedule_context(st, strategy=store_strat)
+        opt = build_weekend_shop_optimizer(
+            st,
+            store_strat,
+            {
+                "ps_cap": ev_engine.get_ps_max(st),
+                "props": st["props"],
+                "prop_max": st["prop_max"],
+                "round_num": st["round"],
+                "sched_ctx": sched_ctx,
+                "arch_shop_stat_buy": True,
+                "week_no": 3,
+                "next_week_trains": 5,
+                "is_final_single_weekend": False,
+                "gold_keep_unit_ev": 0.45,
+            },
+        )
+        wk_by_id = {int(x["id"]): x for x in opt["value_items"] if x.get("cat") == "stat"}
+        for iid in (31008, 31007):
+            direct = ev_engine.calc_shop_stat_item_ev(iid, st, store_strat, cnt=1)
+            self.assertIn(iid, wk_by_id)
+            self.assertEqual(wk_by_id[iid]["ev"], direct["ev"])
+            self.assertEqual(wk_by_id[iid]["tag"], direct["tag"])
+
+    def test_weekday_shop_tip_single_source_prevents_overbudget_double_track(self):
+        strat = lc.load_strategy("training_flow")
+        st = _make_state(exp_round=10, round_no=8, ps=25, gold=140)
+        st["note_egg_bought"] = True
+        st["focus_levels"] = {1: 1, 2: 1, 3: 1, 4: 1, 5: 1}
+        # 货架同时有 80 金稳药 (1002) 与 100 金设施书 (1101)；总金 140，先买药占 80 金后仅剩 60 金
+        shelf = [
+            {"id": 1002, "num": 1, "price": 80, "orig_price": 80},
+            {"id": 1101, "num": 1, "price": 100, "orig_price": 100},
+        ]
+        st["store_items"] = shelf
+        scored = [
+            {"idx": 0, "name": "💤休息", "score": 40.0, "raw_zero_fail_score": 0.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 0, "ps": 75}},
+            {"idx": 1, "name": "1号·投篮", "score": -10.0, "raw_zero_fail_score": 160.0, "sat_risk_ev": 0.0, "cmd": {"fail_rate": 55, "ps": -22}},
+        ]
+        items, details = ev_engine.plan_weekday_paid_shop_items(
+            st, shelf, scored_cmds=scored, strategy=strat, return_details=True
+        )
+        tip = ev_engine.format_weekday_shop_tip(st, scored_cmds=scored, strategy=strat)
+        self.assertIsNone(details["facility"], "余额不足时规划器不应选中设施书")
+        self.assertFalse(any(x["kind"] == "facility" for x in items))
+        self.assertNotIn("设施书", tip, f"单源化后文案严禁虚报超预算设施书: {tip}")
+
+    def test_weekday_shop_tip_renders_all_store_flow_combo_stats(self):
+        store_strat = lc.load_strategy("store_flow")
+        st = _make_state(exp_round=37, round_no=26, ps=120, gold=500)
+        st["chapter_cfg_id"] = 6
+        st["note_egg_bought"] = True
+        st["main_char_id"] = 1019
+        st["teammate_char_ids"] = [1011, 1023, 1045, 1047]
+        st["building_levels_by_mat"] = {21: 6, 22: 12, 23: 9}
+        st["store_ppa"] = {0: 10, 1: 10, 2: 50, 3: 50, 4: 50, 5: 50}
+        st["props"] = {101: 700, 102: 700, 103: 700, 104: 700, 105: 700, 106: 700}
+        shelf = [
+            {"id": 31008, "num": 1, "price": 80, "orig_price": 80},
+            {"id": 31125, "num": 1, "price": 80, "orig_price": 80},
+        ]
+        st["store_items"] = shelf
+        items, details = ev_engine.plan_weekday_paid_shop_items(
+            st, shelf, scored_cmds=[], strategy=store_strat, return_details=True
+        )
+        stat_picks = [x for x in items if x["kind"] in ("stat", "special")]
+        self.assertGreaterEqual(len(stat_picks), 2, f"高 PPA 商店流预算充足应选中双属性货: {items}")
+        self.assertIsNotNone(details["stat_section"])
+        tip = ev_engine.format_weekday_shop_tip(st, scored_cmds=[], strategy=store_strat)
+        for sp in stat_picks:
+            self.assertIn(sp["name"], tip, f"tip 应完整呈现商店流 DFS 选中的全部属性货 {sp['name']}: {tip}")
 
 
 if __name__ == "__main__":

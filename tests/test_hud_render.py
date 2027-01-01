@@ -1994,11 +1994,12 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         )
         self.assertEqual(tr_w1_post, "第1周·周日｜💼重度打工(-25体+140金) + 下周一全器材熟练度(100金)")
         shop_pill_w1_post = next(sp for sp in specs_w1_post if sp.get("left") == "商店")
-        self.assertEqual(shop_pill_w1_post["right"], "暂无必买")
+        self.assertEqual(shop_pill_w1_post["right"], "留周一买")
         self.assertEqual(shop_pill_w1_post["style"], "muted")
         self.assertEqual(hud_badges._extract_weekend_shop_badge_text(wk_w1_post), "")
 
-        # 回归：W1 周日延后到下周一领白神特制饮料(+70体) / R48 延后到决赛前清仓，严禁误弹当日商店气泡或被 '+' 截出半截左括号
+        # 回归：W1 周日延后到下周一领白神特制饮料(+70体) / R48 延后到决赛前清仓，严禁误弹当日可买绿标或被 '+' 截出半截左括号，
+        # 同时将 muted 商店胶囊与进店顶栏明确标为「留周一买 / 留决赛前买」，避免与顶栏延后购物文案看似冲突
         wk_w1_shira_defer = dict(
             wk_w1_sun,
             best_act=(10, 105),
@@ -2014,9 +2015,16 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
             store_item_catalog=lc.STORE_ITEM_CATALOG,
         )
         shop_pill_shira = next(sp for sp in specs_shira_defer if sp.get("left") == "商店")
-        self.assertEqual(shop_pill_shira["right"], "暂无必买")
+        self.assertEqual(shop_pill_shira["right"], "留周一买")
         self.assertEqual(shop_pill_shira["style"], "muted")
         self.assertEqual(hud_badges._extract_weekend_shop_badge_text(wk_w1_shira_defer), "")
+        _, store_tr_w1_defer = hud_badges.build_badges_for_mode(
+            "store",
+            st_w1_sun,
+            last_wk_adv=wk_w1_shira_defer,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        self.assertEqual(store_tr_w1_defer, "商店｜留周一买")
 
         wk_r48_defer = dict(
             wk_w1_sun,
@@ -2026,6 +2034,22 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
             hud_free_tip="",
         )
         self.assertEqual(hud_badges._extract_weekend_shop_badge_text(wk_r48_defer), "")
+        specs_r48_defer, _ = hud_badges.build_badges_for_mode(
+            "weekend_main",
+            st_w1_sun,
+            last_wk_adv=wk_r48_defer,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        shop_pill_r48 = next(sp for sp in specs_r48_defer if sp.get("left") == "商店")
+        self.assertEqual(shop_pill_r48["right"], "留决赛前买")
+        self.assertEqual(shop_pill_r48["style"], "muted")
+        _, store_tr_r48_defer = hud_badges.build_badges_for_mode(
+            "store",
+            st_w1_sun,
+            last_wk_adv=wk_r48_defer,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        self.assertEqual(store_tr_r48_defer, "商店｜留决赛前买")
 
         # 回归：当步前置确实包含带 '(+20体)' 的药水时，兜底正则不得在 '+' 处截断留半截左括号
         wk_cur_pot = dict(

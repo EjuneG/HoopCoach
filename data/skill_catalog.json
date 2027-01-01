@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-12-28T14:05:13+08:00",
+  "updated_at": "2027-01-01T04:56:47+08:00",
   "notes": "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。",
   "skills": {
     "200101": {
@@ -9487,6 +9487,32 @@
       "preferred_roles": [
         "防守者"
       ],
+      "preferred_style": "速度",
+      "skill_group": 210464,
+      "replaced_by_skill_ids": [
+        210465
+      ]
+    },
+    "210465": {
+      "skill_id": 210465,
+      "name": "疾影锁防",
+      "rarity": "金",
+      "quality": 2,
+      "role_tag": "通用",
+      "desc": "防守回合，在近距离，中概率中幅提升速卡威力，持续1回合",
+      "short_desc": "防守速卡威力提升",
+      "rank": 50,
+      "pt_cost": 20,
+      "level": 2,
+      "skill_group": 210464,
+      "replaces_skill_ids": [
+        210464
+      ],
+      "net_score_delta_on_upgrade": 25,
+      "preferred_roles": [
+        "防守者"
+      ],
+      "source": "verified_live_capture:equip_13004",
       "preferred_style": "速度"
     },
     "210531": {
@@ -9502,6 +9528,7 @@
       "level": 2,
       "skill_group": 210531,
       "is_action_card": true,
+      "source": "verified_live_capture:equip_36004_0star",
       "preferred_roles": [
         "得分手"
       ],
@@ -9514,8 +9541,7 @@
         "体能": 40
       },
       "skill_trigger_domain": "stance_zone",
-      "stance_zone": "near",
-      "source": "verified_live_capture:equip_36004_0star"
+      "stance_zone": "near"
     },
     "210539": {
       "skill_id": 210539,

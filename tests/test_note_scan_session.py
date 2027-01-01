@@ -986,6 +986,120 @@ class TestIssue38RegressionGuards(unittest.TestCase):
         self.assertIn("时长上限", out["phase_hint"])
         self.assertIn("语言包", out["phase_hint"])
 
+    def test_guild_switch_empty_qualifying_sweep_and_no_stale_tag_resurrection(self):
+        """Issue #70 回归：换协会后 0 达标卡权威核销清旧协会，且重扫旧日志不复活 guild 标签。"""
+        with tempfile.TemporaryDirectory() as td:
+            pool_path = os.path.join(td, "note_pool.json")
+            log_dir = os.path.join(td, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            now_ts = time.time()
+            old_ts = now_ts - 7200.0
+            init_pool = {
+                "owned_actors": [1007],
+                "own_notes": {},
+                "borrowed_notes": {
+                    "v_borrow_old_g1": {
+                        "note_id": "v_borrow_old_g1", "actor_id": 1007, "actor_name": "闪堂",
+                        "rank": 7, "score": 650, "friend": "旧协会佬A",
+                        "borrow_sources": ["guild"], "precision_layer": "visual_front",
+                        "visual_seen_at": old_ts,
+                    },
+                    "888001": {
+                        "note_id": 888001, "actor_id": 1010, "actor_name": "樱井",
+                        "rank": 7, "score": 635, "friend": "旧协会日志佬B",
+                        "borrow_sources": ["guild"], "precision_layer": "log_gt",
+                        "log_seen_at": old_ts, "visual_seen_at": old_ts,
+                    },
+                    "888002": {
+                        "note_id": 888002, "actor_id": 1002, "actor_name": "希雅",
+                        "rank": 7, "score": 660, "friend": "双栖好友C",
+                        "borrow_sources": ["friend", "guild"], "precision_layer": "log_gt",
+                        "log_seen_at": old_ts, "visual_seen_at": old_ts,
+                    },
+                    "v_borrow_fr_only": {
+                        "note_id": "v_borrow_fr_only", "actor_id": 1021, "actor_name": "千圣",
+                        "rank": 7, "score": 610, "friend": "纯好友D",
+                        "borrow_sources": ["friend"], "precision_layer": "visual_front",
+                        "visual_seen_at": old_ts,
+                    },
+                },
+                "bucket_sweeps": {
+                    "guild": {"mtime": old_ts, "date": "2026-12-30", "count": 3},
+                    "friend": {"mtime": old_ts, "date": "2026-12-30", "count": 2},
+                },
+                "soft_archived_borrowed": {},
+            }
+            with open(pool_path, "w", encoding="utf-8") as f:
+                json.dump(init_pool, f, ensure_ascii=False)
+
+            # 1) 换入新协会，用户开启「仅彩 (min_rank=7)」，新协会实有 2 张 6 阶红卡（0 张彩卡）
+            sess = nvs.NoteVisualScanSession(
+                avatar_matcher=self.matcher,
+                min_rank=7,
+                boundary_confirm_frames=2,
+                mixed_order_confirm_frames=2,
+                async_ocr=False,
+            )
+            f_new_guild_red = make_mock_frame(
+                [
+                    {
+                        "actor_id": 1004, "actor_name": "和泉", "score": 460, "rank": 6, "border_rank": 6,
+                        "confidence": 0.92, "friend": "新协会成员1", "borrow_sources": ["guild"], "row": 0, "col": 0,
+                    },
+                    {
+                        "actor_id": 1011, "actor_name": "羽田", "score": 420, "rank": 6, "border_rank": 6,
+                        "confidence": 0.91, "friend": "新协会成员2", "borrow_sources": ["guild"], "row": 0, "col": 1,
+                    },
+                ],
+                view_type="formation_train_note_select_view",
+                bucket="guild",
+                full_screen_capacity=4,
+            )
+            f_new_guild_red["reached_gold_boundary"] = True
+            f_new_guild_red["frame_at_bottom"] = True
+            imgs = [make_solid_img(10, (1920, 1080)), make_solid_img(11, (1920, 1080))]
+            with mock.patch.object(nvs, "scan_note_frame", return_value=f_new_guild_red):
+                sess.feed_image(imgs[0], force=True)
+                self.assertFalse(sess.is_bucket_authoritative("guild"))
+                sess.feed_image(imgs[1], force=True)
+                self.assertTrue(sess.is_bucket_authoritative("guild"))
+                self.assertEqual(sess.get_three_lights_status()["guild"]["light"], "green")
+
+            commit_res = sess.commit_to_pool(pool_file=pool_path, sweep_date="2027-01-01")
+            self.assertTrue(commit_res["ok"])
+            self.assertTrue(commit_res["buckets"]["guild"]["authoritative_sweep"])
+            after_empty = na.load_note_pool(pool_path)
+            self.assertNotIn("v_borrow_old_g1", after_empty["borrowed_notes"])
+            self.assertNotIn("888001", after_empty["borrowed_notes"])
+            self.assertIn("888002", after_empty["borrowed_notes"])
+            self.assertEqual(after_empty["borrowed_notes"]["888002"]["borrow_sources"], ["friend"])
+            self.assertIn("v_borrow_fr_only", after_empty["borrowed_notes"])
+            self.assertEqual(after_empty["bucket_sweeps"]["guild"]["count"], 0)
+            self.assertEqual(after_empty["bucket_sweeps"]["guild"]["date"], "2027-01-01")
+
+            # 2) 重扫早于新水印的历史旧协会日志（含 888001 纯旧协会 & 888002 双栖旧协会借用记录），
+            #    888001 不可复活，且 888002 绝不可把已剥离的 guild 标签重新并回！
+            old_tm = time.localtime(old_ts)
+            ts_str = time.strftime("%m-%d %H:%M:%S", old_tm)
+            log_path = os.path.join(log_dir, time.strftime("%m_%d___%H_%M_%S___log.txt", old_tm))
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(
+                    f'[{ts_str}]:[INFO] [EDU_MODEL] borrow_note_info = {{ eid = 1001, is_friend = false, name = "旧协会日志佬B", source_type = 2, '
+                    f'note_data = {{ entry = {{ }}, entry_num = 8, initactor_id = 1010, is_locked = false, mark_type = 0, note_id = 888001, note_rank = 7, note_score = 635 }} }} burn_state = 0\n'
+                )
+                f.write(
+                    f'[{ts_str}]:[INFO] [EDU_MODEL] borrow_note_info = {{ eid = 1002, is_friend = true, name = "双栖好友C", source_type = 2, '
+                    f'note_data = {{ entry = {{ }}, entry_num = 9, initactor_id = 1002, is_locked = false, mark_type = 0, note_id = 888002, note_rank = 7, note_score = 660 }} }} burn_state = 0\n'
+                )
+            os.utime(log_path, (old_ts, old_ts))
+            chars, _, _, entries_cat = na.load_static_db()
+            with mock.patch.object(na, "_get_note_pool_file", return_value=pool_path), \
+                 mock.patch.object(na, "_get_note_overrides_file", return_value=os.path.join(td, "ov.json")):
+                synced = na.sync_note_and_actor_pool(chars, entries_cat, force_rescan=True, docs_dir=td, log_dir=log_dir)
+            self.assertNotIn("888001", synced["borrowed_notes"])
+            self.assertIn("888002", synced["borrowed_notes"])
+            self.assertEqual(synced["borrowed_notes"]["888002"]["borrow_sources"], ["friend"])
+
 
 if __name__ == "__main__":
     unittest.main()

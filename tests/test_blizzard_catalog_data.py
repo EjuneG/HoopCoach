@@ -225,12 +225,13 @@ class TestBlizzardCatalogData(unittest.TestCase):
             30228: (1126, 1), 30229: (1127, 1), 30240: (1126, 2), 30241: (1127, 2),
             30150: (10143, 1), 30151: (10144, 1), 30230: (10143, 2), 30231: (10144, 2),
             30053: (95, 0), 30121: (95, 1), 30056: (104, 0), 30124: (104, 1),
-            30301: (1125, 0), 30302: (1126, 0), 30303: (1127, 0),
-            30313: (1125, 1), 30314: (1126, 1), 30315: (1127, 1),
-            30325: (1125, 2), 30326: (1126, 2), 30327: (1127, 2),
+            # 30303 冰湖冬钓++ 实机双证独立建档（+12/+24 自动覆盖 30315/30327）；30301/30302 已撤出老双推误映
+            30303: (30303, 0), 30315: (30303, 1), 30327: (30303, 2),
         }
         for cid, exp_pair in tier_anchors.items():
             self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(cid), exp_pair, f"tier mismatch for {cid}")
+        for unverified_ice in (30301, 30302, 30313, 30314, 30325, 30326):
+            self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(unverified_ice), (None, 0))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30080, trans_id_list=[30010, 30080]), (10, 1))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30176, trans_id_list=[30023, 30093, 30176]), (23, 2))
         self.assertEqual(cc.resolve_blizzard_gashapon_base_and_tier(30241, trans_id_list=[30147, 30229, 30241]), (1127, 2))

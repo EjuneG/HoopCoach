@@ -223,8 +223,23 @@
     <!-- ==================== 视图 3：我的笔记库 & 实盘配装 ==================== -->
     <section id="view-box" class="view-panel" role="tabpanel">
       <section class="panel">
-        <div class="panel-head">
+        <div class="panel-head planner-panel-head">
           <h2 class="panel-title">实盘开局配对器</h2>
+          <div class="head-controls planner-head-controls" id="planner-head-controls">
+            <div class="hc-reveal-inline hc-reveal-right" id="planner-skill-mode-wrap" aria-hidden="true">
+              <div class="hc-reveal-inline-inner">
+                <div class="skill-mode-bar" title="全局育成目标开关：同步驱动选技、笔记位置适性权衡、器材配装与游戏内 HUD">
+                  <span class="skill-mode-label">目标</span>
+                  <div class="seg seg-sm" id="planner-skill-mode-seg">
+                    <button type="button" class="seg-btn active" data-smode="score" title="冲评分：笔记不计位置适性专注总评面板，器材冲评分，选技品质优先">🏆 评分</button>
+                    <button type="button" class="seg-btn" data-smode="combat" title="打实战：笔记计入金+5%/彩+10%位置适性权衡并支持跨位练卡，器材切 PVP，选技实战优先">⚔️ 实战</button>
+                  </div>
+                  <span id="planner-skill-mode-msg" class="skill-mode-msg" aria-live="polite"></span>
+                </div>
+              </div>
+            </div>
+            <button id="btn-jump-compat-core" class="action-btn action-btn-sm" type="button">▸ 查相性沙盒</button>
+          </div>
         </div>
 
         <div id="planner-char-banner" class="char-banner"></div>
@@ -240,7 +255,7 @@
                   </div>
                 </div>
               </div>
-              <div class="seg" id="planner-note-tab">
+              <div class="seg seg-soft" id="planner-note-tab">
                 <button type="button" class="seg-btn active" data-ntab="borrow">含借用</button>
                 <button type="button" class="seg-btn" data-ntab="own">纯自备</button>
                 <button type="button" class="seg-btn" data-ntab="breeder">同位种马</button>
@@ -264,7 +279,7 @@
                   <option value="运控">偏运控</option>
                   <option value="意识">偏意识</option>
                 </select>
-                <div class="seg" id="planner-equip-tab">
+                <div class="seg seg-soft" id="planner-equip-tab">
                   <button type="button" class="seg-btn active" data-etab="owned">实盘 4+借1</button>
                   <button type="button" class="seg-btn" data-etab="bis">理论顶配</button>
                 </div>
@@ -278,13 +293,12 @@
       <section class="panel">
         <div class="panel-head">
           <div class="seg" id="box-sub-seg">
-            <button type="button" class="seg-btn active" data-btab="gap">主力彩笔记缺口墙</button>
-            <button type="button" class="seg-btn" data-btab="own_notes">我的自备笔记</button>
+            <button type="button" class="seg-btn active" data-btab="own_notes">我的自备笔记</button>
             <button type="button" class="seg-btn" data-btab="bor_notes">好友可借笔记</button>
             <button type="button" class="seg-btn" data-btab="equips">我的 SSR 器材池</button>
           </div>
           <div class="head-controls">
-            <button type="button" id="btn-box-only-snow" class="snow-filter-btn hidden" aria-pressed="false" title="仅显示携带『雪原的历练』的笔记">❄️ 仅看雪原</button>
+            <button type="button" id="btn-box-only-snow" class="snow-filter-btn" aria-pressed="false" title="仅显示携带『雪原的历练』的笔记">❄️ 仅看雪原</button>
             <input id="box-search" class="ctrl-input" type="search" placeholder="筛选角色、好友或词条…" />
           </div>
         </div>

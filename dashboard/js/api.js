@@ -18,7 +18,7 @@ function _computeBoxPoolFingerprint(box) {
   const eqBor = Array.isArray(box.borrowed_equips) ? box.borrowed_equips : [];
   const eqEx = Array.isArray(box.excluded_equips) ? box.excluded_equips : [];
   const ownSig = own.map((n) => `${n.note_id}:${n.rank}:${n.score}:${n.last_seen || ""}:${n.highlights || ""}`).join("|");
-  const borSig = bor.map((n) => `${n.note_id}:${n.rank}:${n.score}:${n.friend || ""}:${n.last_seen || ""}:${n.highlights || ""}`).join("|");
+  const borSig = bor.map((n) => `${n.note_id}:${n.rank}:${n.score}:${n.friend || ""}:${(n.borrow_sources || []).join(",")}:${n.last_seen || ""}:${n.highlights || ""}`).join("|");
   const eqSig = eqOwn.map((e) => `${e.cfg_id}:${e.level}:${e.awake_level}:${e.break_level}`).join("|");
   const eqBorSig = eqBor.map((e) => `${e.cfg_id}:${e.borrow_friend || ""}`).join("|");
   const eqExSig = eqEx.map((e) => `${e.cfg_id}`).join("|");

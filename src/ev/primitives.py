@@ -38,7 +38,12 @@ from .constants import (
     BLIZZARD_SAT_ROUNDS_CH7,
     BLIZZARD_WEEKDAY_TRAIN_ROUNDS_CH6,
     BLIZZARD_WEEKDAY_TRAIN_ROUNDS_CH7,
+    FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS,
     NIGHTLY_PS_REGEN_STATE_MAP,
+    REGULAR_FRI_ROUNDS_CH6_WORK,
+    REGULAR_FRI_ROUNDS_W1_W5,
+    WEEK_LAST_WEEKDAY_ROUNDS_CH7,
+    WEEK_LAST_WEEKDAY_ROUNDS_FULL,
 )
 
 
@@ -361,6 +366,13 @@ def get_blizzard_temperature(state: dict) -> int:
     return int(mode["init_temp"]) if mode else -33
 
 
+def get_chapter_cfg_id(state: Optional[dict]) -> int:
+    """统一读取剧本章节 ID（缺省回落老剧本 5；雪原下为 6 大师 / 7 普通）。"""
+    if not isinstance(state, dict):
+        return 5
+    return int(state.get("chapter_cfg_id", 5) or 5)
+
+
 def blizzard_weekday_rounds_for_state(state: dict) -> tuple[int, ...]:
     cid = int(state.get("chapter_cfg_id", 7) or 7)
     return BLIZZARD_WEEKDAY_TRAIN_ROUNDS_CH6 if cid == 6 else BLIZZARD_WEEKDAY_TRAIN_ROUNDS_CH7
@@ -369,6 +381,58 @@ def blizzard_weekday_rounds_for_state(state: dict) -> tuple[int, ...]:
 def blizzard_sat_rounds_for_state(state: dict) -> tuple[int, ...]:
     cid = int(state.get("chapter_cfg_id", 7) or 7)
     return BLIZZARD_SAT_ROUNDS_CH6 if cid == 6 else BLIZZARD_SAT_ROUNDS_CH7
+
+
+def blizzard_work_friday_rounds_for_state(state: Optional[dict]) -> tuple[int, ...]:
+    """返回后接周末双打工的常规周五集合（雪原大师 ch6 含 W6 雪灯祭周五 R40，其余为 W1~W5）。"""
+    if is_blizzard_chapter(state) and get_chapter_cfg_id(state) == 6:
+        return REGULAR_FRI_ROUNDS_CH6_WORK
+    return REGULAR_FRI_ROUNDS_W1_W5
+
+
+def week_last_weekday_rounds_for_state(state: Optional[dict]) -> tuple[int, ...]:
+    """返回本周最后常规平日训集合（雪原普通 ch7 43R 制截到 R40，ch5/ch6 49R 制含决赛周五 R46）。"""
+    if is_blizzard_chapter(state) and get_chapter_cfg_id(state) == 7:
+        return WEEK_LAST_WEEKDAY_ROUNDS_CH7
+    return WEEK_LAST_WEEKDAY_ROUNDS_FULL
+
+
+def is_regular_w1_w5_friday(exp_r: int) -> bool:
+    """判定是否为 W1~W5 常规周五（跨剧本通用，不含 W6 R40 与决赛 R46）。"""
+    return int(exp_r) in REGULAR_FRI_ROUNDS_W1_W5
+
+
+def is_fixed_shop_refresh_weekday(exp_r: int) -> bool:
+    """判定是否为固定平日刷店前夜（R09 / R44）。"""
+    return int(exp_r) in FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS
+
+
+def is_final_clearance_round(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
+    """判定当前是否为终局清仓回合（雪原 ch7 >=43 / ch6 >=48，老剧本 ch5 >=48）。"""
+    st = state if isinstance(state, dict) else {}
+    er = infer_exp_round(st) if exp_r is None else int(exp_r)
+    if is_blizzard_chapter(st):
+        cid = get_chapter_cfg_id(st)
+        return (cid == 7 and er >= 43) or (cid == 6 and er >= 48)
+    return er >= 48
+
+
+def is_bliz_weekday_pre_refresh_eve(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
+    """判定雪原平日商店刷店/关店前夜（R09 / R44 或 ch7 终店 R43+；不含常规周日与 ch6 R48）。"""
+    if not is_blizzard_chapter(state):
+        return False
+    st = state if isinstance(state, dict) else {}
+    er = infer_exp_round(st) if exp_r is None else int(exp_r)
+    return (er in FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS) or (get_chapter_cfg_id(st) == 7 and er >= 43)
+
+
+def is_bliz_shop_cycle_terminal_weekday(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
+    """判定雪原商店周期是否已无剩余延后平日训练窗（R09 / R44 或 R45+ 终盘）。"""
+    if not is_blizzard_chapter(state):
+        return False
+    st = state if isinstance(state, dict) else {}
+    er = infer_exp_round(st) if exp_r is None else int(exp_r)
+    return (er in FIXED_SHOP_REFRESH_WEEKDAY_ROUNDS) or (er >= 45)
 
 
 def blizzard_is_final_train(state: dict, exp_r: int, round_num: int) -> bool:
@@ -1637,22 +1701,16 @@ def estimate_gasha_whistle_gain(cfg_id: int, state: dict) -> int:
     return int(round(min(30, gap) * p_hit))
 
 
-def is_shop_refresh_eve(st: dict) -> bool:
+def is_shop_refresh_eve(st: dict, exp_r: Optional[int] = None) -> bool:
     """判断当前是否为次日商店刷新的最后窗口（W1 周末 R06/R07 跨周不刷新，R09 首刷；W2~W6 周日刷新；R44 与终局单日）。"""
-    exp_r = infer_exp_round(st) if st else 0
-    if exp_r in (9, 44):
+    er = (infer_exp_round(st) if st else 0) if exp_r is None else int(exp_r)
+    if is_fixed_shop_refresh_weekday(er) or is_final_clearance_round(st, er):
         return True
-    if is_blizzard_chapter(st):
-        cid = int(st.get("chapter_cfg_id", 7) or 7)
-        if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
-            return True
-    elif exp_r >= 48:
-        return True
-    if exp_r in (6, 7):
+    if er in (6, 7):
         return False
-    if int(st.get("round_type", 1) or 1) == 2 and int(st.get("weekend_day", 1) or 1) == 2 and (exp_r == 0 or exp_r >= 14):
+    if int((st or {}).get("round_type", 1) or 1) == 2 and int((st or {}).get("weekend_day", 1) or 1) == 2 and (er == 0 or er >= 14):
         return True
-    return 14 <= exp_r <= 42 and (exp_r - 1) % 7 == 6
+    return 14 <= er <= 42 and (er - 1) % 7 == 6
 
 
 def get_blizzard_building_cap(state: dict, mat_key: int) -> int:
@@ -1744,7 +1802,7 @@ def calc_blizzard_cycle_expected_dppa(state: Optional[dict]) -> dict:
         return zero_res
     exp_r = infer_exp_round(st)
     refresh_r = get_blizzard_shop_cycle_refresh_round(st)
-    if exp_r in (9, 44) or exp_r >= refresh_r:
+    if is_fixed_shop_refresh_weekday(exp_r) or exp_r >= refresh_r:
         return zero_res
 
     wd_rounds = blizzard_weekday_rounds_for_state(st)

@@ -461,6 +461,8 @@ def _reset_blizzard_run_fields(state: dict, *, reset_chapter: bool = False) -> N
     state["gasha_ppa"] = {}
     state["minigame_ppa"] = {}
     state["item_restock_tbl"] = {}
+    state["arashiyama_max_obs_restock_pct"] = 0
+    state["last_store_buy_item_id"] = 0
     state["store_added_items"] = []
     state["work_base_salaries"] = {}
     state["train_common_effects"] = []
@@ -810,6 +812,7 @@ def _crowd_start_store_buy(state: dict, item_id: int, buy_num: int = 1) -> None:
     try:
         if not isinstance(item_id, int) or item_id <= 0:
             return
+        state["last_store_buy_item_id"] = int(item_id)
         old_pend = state.get("_crowd_pending_store_buy")
         overlap = False
         if isinstance(old_pend, dict):
@@ -1719,6 +1722,8 @@ def make_initial_state():
         "_store_ocr_diag": {},
         "minigame_ppa": {},
         "item_restock_tbl": {},
+        "arashiyama_max_obs_restock_pct": 0,
+        "last_store_buy_item_id": 0,
         "store_added_items": [],
         "work_base_salaries": {},
         "train_common_effects": [],
@@ -1943,6 +1948,8 @@ def clone_state_snapshot(state: dict) -> dict:
         },
         "minigame_ppa": dict(state.get("minigame_ppa", {})),
         "item_restock_tbl": dict(state.get("item_restock_tbl", {})),
+        "arashiyama_max_obs_restock_pct": int(state.get("arashiyama_max_obs_restock_pct", 0) or 0),
+        "last_store_buy_item_id": int(state.get("last_store_buy_item_id", 0) or 0),
         "store_added_items": [dict(x) for x in state.get("store_added_items", [])],
         "work_base_salaries": {k: dict(v) for k, v in (state.get("work_base_salaries") or {}).items()},
         "train_common_effects": list(state.get("train_common_effects", [])),
@@ -2637,6 +2644,7 @@ def _apply_token_stamina_round_match(state: dict, tok: str, erm: Any) -> tuple[i
             state["store_spent_gold"] = 0
             state["_store_gold_credit"] = 0
             state["store_feature_open"] = False
+            state["arashiyama_max_obs_restock_pct"] = 0
         state["exp_round"] = exp_r_new
         if prev_exp_r > 0 and exp_r_new != prev_exp_r:
             # 真正跨回合推进时先无条件清掉上一回合残留的出行与连抽状态（若本包携带新回合出行数据，后文 _apply_token_store_bldg_teambuilding 会立刻重新写入；
@@ -2874,16 +2882,31 @@ def _apply_token_store_bldg_teambuilding(
             if not feat_open:
                 state["store_open"] = False
                 state["_store_gold_credit"] = 0
+                state["last_store_buy_item_id"] = 0
         cb_m = _RE_STORE_CUR_BUY_CNT.search(store_scope)
         if cb_m:
             state["store_cur_buy_cnt"] = int(cb_m.group(1))
+        restock_delta_iid = 0
         if "item_restock_tbl" in store_scope:
             ir_body = _extract_lua_table_body(store_scope, "item_restock_tbl")
             if ir_body is not None:
+                prev_ir = state.get("item_restock_tbl") or {}
                 ir_map: dict[int, int] = {}
                 for km in _RE_KV_UINT.finditer(ir_body):
                     ir_map[int(km.group(1))] = int(km.group(2))
                 state["item_restock_tbl"] = ir_map
+                if not ir_map and prev_ir:
+                    state["last_store_buy_item_id"] = 0
+                else:
+                    inc_iids = [
+                        (iid_k, cnt_v - int(prev_ir.get(iid_k, 0) or 0))
+                        for iid_k, cnt_v in ir_map.items()
+                        if cnt_v > int(prev_ir.get(iid_k, 0) or 0)
+                    ]
+                    if inc_iids:
+                        inc_iids.sort(key=lambda pair: (-pair[1], pair[0]))
+                        restock_delta_iid = int(inc_iids[0][0])
+                        state["last_store_buy_item_id"] = restock_delta_iid
         if "property_percent_add" in store_scope:
             sppa_body = _extract_lua_table_body(store_scope, "property_percent_add")
             if sppa_body is not None:
@@ -2930,11 +2953,15 @@ def _apply_token_store_bldg_teambuilding(
                         and all(new_cnt <= prev_map.get(k, 0) for k, new_cnt in new_map.items())
                     )
                     if is_same_store_buy:
+                        dec_iids: set[int] = set()
                         for (k_iid, k_price), old_cnt in prev_map.items():
-                            if k_price > 0:
-                                new_cnt = new_map.get((k_iid, k_price), 0)
-                                if old_cnt > new_cnt:
+                            new_cnt = new_map.get((k_iid, k_price), 0)
+                            if old_cnt > new_cnt:
+                                dec_iids.add(int(k_iid))
+                                if k_price > 0:
                                     inv_spent_in_tok += (old_cnt - new_cnt) * k_price
+                        if not restock_delta_iid and len(dec_iids) == 1:
+                            state["last_store_buy_item_id"] = next(iter(dec_iids))
                         if inv_spent_in_tok > 0:
                             credit = int(state.get("_store_gold_credit", 0) or 0)
                             used_credit = min(inv_spent_in_tok, credit)
@@ -2953,9 +2980,16 @@ def _apply_token_store_bldg_teambuilding(
                             if _removed_cnt >= 2 and _added_non_gift_cnt >= 2:
                                 state["item_restock_tbl"] = {}
                                 state["store_cur_buy_cnt"] = 0
+                                state["last_store_buy_item_id"] = 0
                 state["store_items"] = store_items
                 state["store_added_items"] = []
                 if store_items:
+                    _obs_restock_pct = max(
+                        (max(0, int(x.get("restock_effect_pct", 0) or 0)) for x in store_items if isinstance(x, dict)),
+                        default=0,
+                    )
+                    if _obs_restock_pct > int(state.get("arashiyama_max_obs_restock_pct", 0) or 0):
+                        state["arashiyama_max_obs_restock_pct"] = _obs_restock_pct
                     _is_blz_sh = is_blizzard_chapter(state)
                     _static_sh = BLIZZARD_STORE_ITEM_CATALOG if _is_blz_sh else STORE_ITEM_CATALOG
                     _has_unk_sh = any(int(x.get("id", 0) or 0) not in _static_sh for x in store_items)

@@ -1756,7 +1756,10 @@ def _merge_note_pool(
             for k, v in newer_bor_all.items()
             if isinstance(v, dict) and bk in _merge_borrow_sources(v, {})
         }
-        if not newer_bor_bk:
+        newer_bs_map = newer_pool.get("bucket_sweeps") if isinstance(newer_pool.get("bucket_sweeps"), dict) else {}
+        newer_bs_info = newer_bs_map.get(bk) if isinstance(newer_bs_map.get(bk), dict) else {}
+        explicit_empty_sweep = bool(newer_bs_info and newer_bs_info.get("count") == 0)
+        if not newer_bor_bk and not explicit_empty_sweep:
             continue
         for nid_str in list(merged_bor.keys()):
             nb = merged_bor[nid_str]

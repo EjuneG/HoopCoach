@@ -56,8 +56,18 @@ _STAT_NAME_MAP: dict[str, tuple[int, int]] = {
 _STAT_CN_BY_OFFSET: tuple[str, ...] = ("投射", "弹跳", "防守", "体能", "运控", "意识")
 
 _RE_PLUS_NUM = re.compile(r"\+\s*(\d+)")
-# 雪原扭蛋建筑 PPA 紫色泡泡（实机图确认紧跟基础属性增量 `+20 +5` / `+30+10` / `+48(+12)` 后出现）
+# 随机区间属性增益（如 `+36 ~ 128` / `+15~60` / `+36至128`），避免把区间下限误当固定值
+_RE_RANGE_PLUS = re.compile(r"\+\s*(\d{1,3})\s*[~～\-－—至到]\s*\+?\s*(\d{1,3})")
+# 雪原扭蛋建筑 PPA 紫色/火焰泡泡（支持紧跟单值 `+20 +5` / `+48(+12)` 以及紧跟区间 `+36~128(+43)` / `+36~128+43`）
+_RE_BLIZZARD_RANGE_PPA_BUBBLE = re.compile(
+    r"(\+\s*\d{1,3}\s*[~～\-－—至到]\s*\+?\s*\d{1,3})(?:\s*\(\s*\+\s*(\d{1,3})\s*\)|\s*\+\s*(\d{1,3}))(?!\s*%)"
+)
 _RE_BLIZZARD_PPA_BUBBLE = re.compile(r"(\+\s*\d{1,3})(?:\s*\(\s*\+\s*(\d{1,3})\s*\)|\s*\+\s*(\d{1,3}))(?!\s*%)")
+# 通用副作用/负代价关键词：命中时禁止将老数值规则标为高置信精确模板上报众包 gold
+_GENERIC_SIDE_EFFECT_KW: tuple[str, ...] = (
+    "精力", "消耗", "负面", "状态", "锁定", "回合", "献祭", "苦行",
+    "扣除", "减少", "失去", "无法", "不再", "淬骨", "冻结", "冰封", "上限-", "上限－",
+)
 _RE_PCT_NUM = re.compile(r"(\d+)\s*%")
 _RE_PURE_INT = re.compile(r"^\s*(\d{1,3})\s*$")
 _RE_PRICE_HINT = re.compile(r"(?:^|[^\+\-\d])(\d{1,3})(?:\s*金)?\s*$")
@@ -653,10 +663,16 @@ def match_gacha_card_from_text(
                 pass
         return m.group(1)
 
-    body_ns = _RE_BLIZZARD_PPA_BUBBLE.sub(_strip_ppa_match, body_ns_raw)
+    body_ns = _RE_BLIZZARD_RANGE_PPA_BUBBLE.sub(_strip_ppa_match, body_ns_raw)
+    body_ns = _RE_BLIZZARD_PPA_BUBBLE.sub(_strip_ppa_match, body_ns)
     enh_ns = re.sub(r"\s+", "", enh_line)
     plus_cnt = _count_title_pluses(title)
     nums_plus = [int(x) for x in _RE_PLUS_NUM.findall(body_ns)]
+    plus_ranges = [
+        (int(a), int(b))
+        for a, b in _RE_RANGE_PLUS.findall(body_ns)
+        if 1 <= int(a) < int(b) <= 300
+    ]
     pcts = [int(x) for x in _RE_PCT_NUM.findall(body_ns)]
 
     base_id = 0
@@ -993,7 +1009,9 @@ def match_gacha_card_from_text(
             base_id = 32
         else:
             base_id = 31
-        reason = "train_enhance_perm"
+        _classic_te_title = (not compact_title) or ("训练增强" in compact_title) or ("训练加成" in compact_title)
+        _te_side = bool(plus_ranges) or any(k in compact_full for k in _GENERIC_SIDE_EFFECT_KW)
+        reason = "train_enhance_perm" if (_classic_te_title and not _te_side) else "train_enhance_perm_approx"
 
     # ── 11. 延迟满足 / 蓄势待发 (#97/#98) ──
     elif (
@@ -1018,8 +1036,64 @@ def match_gacha_card_from_text(
             base_id = 95
         reason = "minigame_boost_95_96"
 
+    # ── 12.5 雪原单推随机区间蛋「冰湖冬钓 / 冰湖冬钓+ / 冰湖冬钓++」（#30303 金卡实锤：随机1项推荐属性 +36~128）──
+    # 必须在第 13 条经典双推前拦截，防止 `+A ~ B` 下限撞车老双推 15/24/36 导致误映 1125/1126/1127 与众包伪共识污染
+    elif (
+        ("冰湖冬钓" in compact_title)
+        or (
+            "推荐属性" in compact_full
+            and (
+                "1项" in compact_full
+                or "一项" in compact_full
+                or (bool(plus_ranges) and "两项" not in compact_full and "2项" not in compact_full)
+            )
+        )
+    ):
+        base_id = 30303
+        rng_lo, rng_hi = plus_ranges[0] if plus_ranges else (0, 0)
+        if rng_lo > 0 and rng_hi > rng_lo:
+            rng_avg = int(round((rng_lo + rng_hi) / 2.0))
+            is_gold_ice = (rng_lo == 36 and rng_hi == 128) or (plus_cnt >= 2) or (tier_color == "gold")
+            is_purp_ice = (not is_gold_ice) and (rng_lo >= 20 or plus_cnt == 1 or tier_color == "purple")
+            tier_ico_ice = "✨" if is_gold_ice else ("🟣" if is_purp_ice else "🔵")
+            est_orig_p = 100 if is_gold_ice else (80 if is_purp_ice else 60)
+            # 仅已双证实锤的金卡 30303 (+36~128) 给精确 reason；蓝/紫版及未知区间严格标 *_approx，
+            # 保证本地 HUD 按实读区间精准算 EV，同时严禁以 gold 上报众包词典。
+            if "冰湖冬钓" in compact_title and rng_lo == 36 and rng_hi == 128:
+                reason = "blizzard_ice_fishing_30303"
+            else:
+                reason = "blizzard_rec1_range_approx"
+            visual_override = {
+                "stat": 0,
+                "gain": rng_avg,
+                "gain_min": rng_lo,
+                "gain_max": rng_hi,
+                "rec_one_stat": True,
+                "orig_price": est_orig_p,
+                "short": f"{tier_ico_ice}随机1推+{rng_lo}~{rng_hi}",
+            }
+        else:
+            # OCR 漏读区间上限时仍绝不归类为双推，按单推近似保守估值并禁报 gold
+            per_v_ice = next((n for n in nums_plus if 8 <= n <= 160), 36)
+            is_gold_ice = (per_v_ice >= 30) or (plus_cnt >= 2) or (tier_color == "gold")
+            is_purp_ice = (not is_gold_ice) and (per_v_ice >= 20 or plus_cnt == 1 or tier_color == "purple")
+            tier_ico_ice = "✨" if is_gold_ice else ("🟣" if is_purp_ice else "🔵")
+            est_orig_p = 100 if is_gold_ice else (80 if is_purp_ice else 60)
+            reason = "blizzard_rec1_range_approx"
+            visual_override = {
+                "stat": 0,
+                "gain": per_v_ice,
+                "gain_min": 0,
+                "gain_max": 0,
+                "rec_one_stat": True,
+                "orig_price": est_orig_p,
+                "short": f"{tier_ico_ice}随机1推+{per_v_ice}起",
+            }
+
     # ── 13. 推荐属性 / 两项推荐属性系列 (#1125蓝+15 / #1126紫+24 / #1127金+36，官方图鉴实锤) ──
-    elif ("推荐属性" in compact_full) or ("两项" in compact_full and "属性" in compact_full):
+    elif (
+        ("推荐属性" in compact_full) or ("两项" in compact_full and "属性" in compact_full)
+    ) and not plus_ranges:
         per_v = next((n for n in nums_plus if 8 <= n <= 90), 0)
         if (per_v >= 30) or plus_cnt >= 2 or tier_color == "gold":
             base_id = 1127
@@ -1028,14 +1102,11 @@ def match_gacha_card_from_text(
         else:
             base_id = 1125
         # 精确经典双推模板 vs 近似兜底分层：
-        # 仅当标题属于经典双推名且全文不含代价/状态/特殊机制关键词时，才标精确模板可参与众包 gold 投票；
-        # 否则（如《极寒苦行》《极光献祭》等带扣精/挂状态/新机制卡）仅留作本地 HUD 近似估值，严禁以 gold 上报。
+        # 仅当标题属于经典双推名（不含雪原单推区间蛋「冰湖冬钓」）且全文不含代价/状态/特殊机制关键词时，
+        # 才标精确模板可参与众包 gold 投票；否则仅留作本地 HUD 近似估值，严禁以 gold 上报。
         _title_ns = re.sub(r"\s+", "", title)
-        _classic_rec2_title = any(k in _title_ns for k in ("推荐属性", "冰湖冬钓", "专属"))
-        _side_effect_kw = (
-            "精力", "消耗", "负面", "状态", "锁定", "回合", "献祭", "苦行",
-            "扣除", "减少", "失去", "无法", "不再", "永久", "淬骨", "冻结", "冰封",
-        )
+        _classic_rec2_title = (not compact_title) or any(k in _title_ns for k in ("推荐属性", "专属"))
+        _side_effect_kw = _GENERIC_SIDE_EFFECT_KW + ("永久",)
         _has_side_effect = any(k in compact_full for k in _side_effect_kw)
         reason = (
             "recommended_two_stats"
@@ -1052,7 +1123,7 @@ def match_gacha_card_from_text(
             }
 
     # ── 14. 随机单属性 +80 (#106) ──
-    elif ("随机" in compact_full) and ((80 in nums_plus) or ("80" in body_ns) or tier_color == "gold"):
+    elif ("随机" in compact_full) and ((80 in nums_plus) or ("80" in body_ns) or tier_color == "gold") and not plus_ranges:
         base_id = 106
         reason = "rand_stat_80_106"
 
@@ -1064,7 +1135,9 @@ def match_gacha_card_from_text(
             base_id = 2
         else:
             base_id = 1
-        reason = "all_stat_1_2_3"
+        _classic_all_title = (not compact_title) or any(k in compact_title for k in ("全属性", "多维属性"))
+        _all_side = bool(plus_ranges) or any(k in compact_full for k in _GENERIC_SIDE_EFFECT_KW)
+        reason = "all_stat_1_2_3" if (_classic_all_title and not _all_side) else "all_stat_1_2_3_approx"
 
     # ── 16. 六维单属性直加系列 (#4..9蓝+30 / #10..15紫+48 / #16..21金+72 / #113..118彩+100) ──
     else:
@@ -1084,6 +1157,12 @@ def match_gacha_card_from_text(
             elif (30 in nums_plus) or tier_color == "blue":
                 base_id = 4 + d_off
                 reason = "stat_direct_blue_30"
+            if base_id > 0:
+                _title_has_dim = (not compact_title) or (_extract_stat_dim(title) is not None)
+                _body_dim_cnt = sum(1 for kw in _STAT_CN_BY_OFFSET if kw in body_ns)
+                _direct_side = bool(plus_ranges) or (_body_dim_cnt >= 2) or any(k in compact_full for k in _GENERIC_SIDE_EFFECT_KW)
+                if (not _title_has_dim) or _direct_side:
+                    reason = f"{reason}_approx"
         elif (
             "随机" in compact_full
             and "属性" in compact_full

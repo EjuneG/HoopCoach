@@ -35,6 +35,7 @@ data/learned_skills_staging.json
 dashboard/data/
 strategies/custom/*.json
 worker/.wrangler/
+worker/wrangler.local.toml
 *.log
 *.tmp
 docs/*_plan.md

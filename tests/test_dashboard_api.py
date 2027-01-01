@@ -454,11 +454,16 @@ class TestDashboardApiAndConcurrency(unittest.TestCase):
             self.assertEqual(ssr_by_id[cid]["action_card_style"], exp_style)
             self.assertFalse(ssr_by_id[cid]["needs_verify"])
         # 尚未核销的旧动作卡 SSR 仍须透传 needs_verify=True 与待核验提示
-        for cid in (13001, 13004):
+        for cid in (13001,):
             if cid in ssr_by_id:
                 self.assertEqual(ssr_by_id[cid]["action_card_style"], "待核验")
                 self.assertTrue(ssr_by_id[cid]["needs_verify"])
                 self.assertIn("动作卡属性色", ssr_by_id[cid]["verify_hint"])
+        # 2027-01-01 实机详情截图核销：13004 黑星瑜伽垫为防守者被动「疾影锁防」（非动作卡）
+        if 13004 in ssr_by_id:
+            self.assertFalse(ssr_by_id[13004]["tag_inferred"])
+            self.assertFalse(ssr_by_id[13004]["needs_verify"])
+            self.assertEqual(ssr_by_id[13004]["skill_name"], "疾影锁防")
         # 已完全实机验真的动作卡不应误标待核验
         for cid in (31003, 34003):
             self.assertIn(cid, ssr_by_id)

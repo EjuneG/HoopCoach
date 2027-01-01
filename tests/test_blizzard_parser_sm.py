@@ -503,6 +503,7 @@ class TestBlizzardParserAndStateMachine(unittest.TestCase):
         self.assertEqual(st["normal_store_buy_cnt"], 4)
         self.assertEqual(st["store_cur_buy_cnt"], 3)
         self.assertEqual(st["item_restock_tbl"], {31073: 1, 31077: 2})
+        self.assertEqual(st["last_store_buy_item_id"], 31077)
         self.assertEqual(st["store_ppa"], {2: 20, 3: 15})
         self.assertEqual(st["gasha_ppa"], {1: 55, 2: 55, 3: 45, 4: 45})
         self.assertEqual(st["minigame_ppa"], {1: 35, 2: 35, 3: 25, 4: 25})

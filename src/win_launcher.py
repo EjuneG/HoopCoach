@@ -4510,6 +4510,11 @@ class LQSNCoachDesktopApp:
         is_custom_strat = bool(strat_meta.get("is_custom", False))
         base_strat = str(strat_meta.get("base_strategy") or self.strategy_name)
         http_diag = http_scorer_client.get_safe_http_scorer_diag(strat_obj)
+        crowd_status = None
+        try:
+            crowd_status = crowd_dict.get_overlay_status()
+        except Exception:
+            crowd_status = None
         extra_snap = {
             "last_train_cmds_count": len(self.mirror.last_train_cmds) if self.mirror else 0,
             "last_train_cmds": list(self.mirror.last_train_cmds) if (self.mirror and self.mirror.last_train_cmds) else [],
@@ -4517,6 +4522,8 @@ class LQSNCoachDesktopApp:
             "is_custom_strategy": is_custom_strat,
             "base_strategy": base_strat,
         }
+        if isinstance(crowd_status, dict) and crowd_status:
+            extra_snap["crowd_dict_overlay"] = crowd_status
         if http_diag:
             extra_snap.update(http_diag)
         game_rect = self._resolve_feedback_game_rect()
@@ -4538,7 +4545,12 @@ class LQSNCoachDesktopApp:
             "focus_stat": fc.get("stat"),
             "focus_bonus": fc.get("bonus"),
             "log_path": (self.mirror.log_path if self.mirror else ""),
+            "log_dir": (
+                str(getattr(self, "log_dir", "") or "")
+                or (os.path.dirname(self.mirror.log_path) if (self.mirror and self.mirror.log_path) else "")
+            ),
             "hud_config": self.hud_cfg,
+            "crowd_dict_status": crowd_status,
             "state_snapshot": issue_reporter.build_state_snapshot(st, extra=extra_snap) if st else None,
             "runtime_error_path": os.path.join(pc.BASE_DIR, "runtime_error.log"),
             "game_rect": game_rect,
@@ -6866,7 +6878,8 @@ class LQSNCoachDesktopApp:
                 prev_log = self.mirror.log_path
                 evs = self.mirror.poll()
                 self._maybe_check_stale_log(had_activity=bool(evs) or self.mirror.log_path != prev_log)
-                self._sync_profile_revision_if_changed()
+                if evs or self.mirror.log_path != prev_log:
+                    self._sync_profile_revision_if_changed()
                 self._consume_mirror_profile_notice()
                 if self.mirror.log_path and self.mirror.log_path != prev_log:
                     self._invalidate_http_scorer(new_run=True)
