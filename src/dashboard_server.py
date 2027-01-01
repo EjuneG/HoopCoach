@@ -6091,8 +6091,38 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
+            if getattr(self, "close_connection", False):
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
+
+        def _graceful_close_after_early_response(self, max_drain_bytes: int = 2 * 1024 * 1024) -> None:
+            """提前返回 413 等错误后半关闭写端并有限排空输入缓冲，避免 Windows Winsock 发 TCP RST 截断响应。"""
+            import socket
+
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            conn = getattr(self, "connection", None)
+            if conn is None:
+                return
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            try:
+                prev_timeout = conn.gettimeout()
+                conn.settimeout(0.5)
+                drained = 0
+                while drained < max_drain_bytes:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+                conn.settimeout(prev_timeout)
+            except OSError:
+                pass
 
         def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
             body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -6176,6 +6206,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
             except PayloadTooLargeError as e:
                 self.close_connection = True
                 self._send_json({"ok": False, "error": str(e) or "请求体过大"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                self._graceful_close_after_early_response()
             except InvalidJsonError as e:
                 self._send_json({"ok": False, "error": str(e) or "无效的 JSON 请求体"}, HTTPStatus.BAD_REQUEST)
             except (ValueError, TypeError):

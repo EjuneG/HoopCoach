@@ -537,8 +537,6 @@ class TestDiagnosticUpgradeAndPrivacyGuards(unittest.TestCase):
     def test_extract_compact_run_log_recognition_and_budget_json_and_turn_debug_diag(self):
         import tempfile
         import zipfile
-        sys.path.insert(0, os.path.join(ROOT_DIR, "scripts"))
-        import turn_debug
 
         with tempfile.TemporaryDirectory() as tmp:
             log_fp = os.path.join(tmp, "Log_01_01_01_00_00.txt")
@@ -603,12 +601,20 @@ class TestDiagnosticUpgradeAndPrivacyGuards(unittest.TestCase):
                 self.assertIn("screenshot.jpg", names)
                 self.assertNotIn("NEVER_EXPORT", zf.read("hud_config_sanitized.json").decode("utf-8"))
 
-            report, _, _ = turn_debug.debug_diag_zip(zpath)
-            self.assertIn("配置摘要", report)
-            self.assertIn("子模块OCR", report)
-            self.assertIn("众包词典", report)
-            self.assertIn("扫描/池子", report)
-            self.assertIn("跨年/mtime与字典序不一致", report)
+            # turn_debug.py 仅存于主仓 scripts/，公开仓导出不含该调试脚本时跳过终端摘要断言
+            turn_debug_py = os.path.join(ROOT_DIR, "scripts", "turn_debug.py")
+            if os.path.isfile(turn_debug_py):
+                scripts_dir = os.path.join(ROOT_DIR, "scripts")
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                import turn_debug
+
+                report, _, _ = turn_debug.debug_diag_zip(zpath)
+                self.assertIn("配置摘要", report)
+                self.assertIn("子模块OCR", report)
+                self.assertIn("众包词典", report)
+                self.assertIn("扫描/池子", report)
+                self.assertIn("跨年/mtime与字典序不一致", report)
 
 
 if __name__ == "__main__":
