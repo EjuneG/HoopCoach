@@ -2211,21 +2211,22 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         self.assertGreater(lay["nh"], lay["th"])
         self.assertEqual(len(lay["measured_rows"]), 2)
         self.assertEqual(len(lay["measured_eqs"]), 3)
-        # 借用渠道清晰展示 [协会] 且底栏彻底移除过时的「阵型」文案
+        # 借用渠道清晰展示 [协会] 且底栏彻底移除过时的「阵型」与选人期「星愿」文案
         self.assertIn("[协会]", lay["measured_rows"][0]["main_mk"])
         self.assertIn("#B45309", lay["measured_rows"][0]["main_mk"])
         self.assertNotIn("阵型", lay["foot_mk"])
-        self.assertIn("星愿", lay["foot_mk"])
+        self.assertNotIn("星愿", lay["foot_mk"])
 
         card_friend = copy.deepcopy(card)
         card_friend["rows"][0]["borrow_source"] = "友"
-        card_friend["wish_short"] = ""
+        card_friend["wish_short"] = "豪门 → 爽文 → 权谋"
         card_friend["alerts"] = []
         lay_f = ldh.measure_pregame_card_cairo(
             cairo, Pango, PangoCairo, card_friend, gh=1372, focus_badge="◆ 投射", drag_status=""
         )
         self.assertIn("[好友]", lay_f["measured_rows"][0]["main_mk"])
         self.assertIn("#047857", lay_f["measured_rows"][0]["main_mk"])
+        self.assertNotIn("星愿", lay_f["foot_mk"])
         self.assertFalse(lay_f["has_footer"])
 
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, lay["win_w"], lay["win_h"])

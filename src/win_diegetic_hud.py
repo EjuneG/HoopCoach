@@ -1084,7 +1084,6 @@ def render_pregame_card_rgba(
     rows = [r for r in (card.get("rows") or []) if isinstance(r, dict)][:2]
     note_hint = _strip_unsupported_emoji(str(card.get("note_hint") or "").strip())
     equip_items = [it for it in (card.get("equip_items") or []) if isinstance(it, dict)][:5]
-    wish_short = _strip_unsupported_emoji(str(card.get("wish_short") or "").strip())
     is_generic_equip = bool(card.get("is_generic_equip", False))
     alerts = [
         {"tone": str(al.get("tone") or "amber"), "text": _strip_unsupported_emoji(str(al.get("text") or "").strip())}
@@ -1138,7 +1137,6 @@ def render_pregame_card_rgba(
             for a in (card.get("borrow_alts") or [])[:2]
             if isinstance(a, dict)
         ),
-        wish_short,
         is_generic_equip,
         tuple((a["tone"], a["text"]) for a in alerts),
         round(scale, 3),
@@ -1398,15 +1396,10 @@ def render_pregame_card_rgba(
         borrow_alts_w, borrow_alts_h, borrow_alts_top = _measure_runs(pdraw, borrow_alts_runs, foot_px, black=False)
         total_eq_w = max(total_eq_w, pad_x * 2 + borrow_alts_w)
 
-    # 4. 测量底栏（通用推荐 / 星愿 + 可选预警行；已移除过时的配装阵型展示）
+    # 4. 测量底栏（仅保留通用推荐说明 + 可选预警行；已移除过时的配装阵型与选人期星愿展示）
     foot_runs: list[tuple[str, str, float, bool]] = []
     if is_generic_equip:
         foot_runs.append(("通用毕业 5 卡推荐", "#1D4ED8", 1.0, True))
-    if wish_short:
-        if foot_runs:
-            foot_runs.append(("   |   ", "#CBD5E1", 0.95, False))
-        foot_runs.append(("星愿 ", "#7C3AED", 1.0, False))
-        foot_runs.append((wish_short, "#5B21B6", 1.0, True))
 
     foot_w, foot_h, foot_top = _measure_runs(pdraw, foot_runs, foot_px, black=False) if foot_runs else (0, 0, 0)
     footer_content_w = (pad_x * 2 + foot_w) if foot_runs else 0

@@ -1143,18 +1143,12 @@ def measure_pregame_card_cairo(
         borrow_alts_w, borrow_alts_h = _m_markup(borrow_alts_mk)
         total_eq_w = max(total_eq_w, pad_x * 2 + borrow_alts_w)
 
-    # 底栏（通用推荐 / 星愿 + 可选提醒；已移除过时的配装阵型展示）
-    wish_short = _clean_pregame_text(card.get("wish_short") or "")
+    # 底栏（仅保留通用推荐说明 + 可选提醒；已移除过时的配装阵型与选人期星愿展示）
     is_generic_equip = bool(card.get("is_generic_equip", False))
 
     foot_parts = []
     if is_generic_equip:
         foot_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='#1D4ED8'>通用毕业 5 卡推荐</span>")
-    if wish_short:
-        if foot_parts:
-            foot_parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#CBD5E1'>   |   </span>")
-        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Regular {pt_foot}' foreground='#7C3AED'>星愿 </span>")
-        foot_parts.append(f"<span font_desc='Noto Sans CJK SC Bold {pt_foot}' foreground='#5B21B6'>{html.escape(wish_short)}</span>")
     foot_mk = "".join(foot_parts)
     foot_w, foot_h = _m_markup(foot_mk) if foot_mk else (0, 0)
     footer_content_w = (pad_x * 2 + foot_w) if foot_mk else 0
@@ -2240,7 +2234,6 @@ class FloatingHUD(HUDControllerBase):
             len(card.get("equip_items") or ()),
             len(card.get("borrow_alts") or ()),
             card.get("formation_short"),
-            card.get("wish_short"),
             len(card.get("alerts") or ()),
             int(gh or 1080),
             focus_txt,

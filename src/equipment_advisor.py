@@ -2751,7 +2751,7 @@ def _format_hud_wish_short(wish_headline: str) -> str:
     if not raw:
         return ""
     s = re.sub(r"（.*?）", "", raw)
-    s = s.replace("星愿标签组合：首选", "").replace("星愿：", "").replace("✨", "").strip()
+    s = s.replace("🌟", "").replace("✨", "").replace("星愿标签组合：首选", "").replace("星愿：", "").strip()
     s = s.strip("【】[] ")
     return s
 
@@ -2855,7 +2855,8 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
                 "borrow_friends": list(item.get("borrow_friends") or []),
             })
 
-    wish_short = _format_hud_wish_short(rec.get("wish_headline", ""))
+    # 选人配装浮卡不再展示角色星愿口诀（改为局内命中心愿弹窗/分支时由 wish_guides 按需触发）
+    wish_short = ""
 
     cid = int(c.get("id", 0))
     for rule in rec["non_stacking_rules"]:
@@ -2872,17 +2873,11 @@ def build_equip_hud_summary(core_id: int, focus_stat: Any = _UNSET) -> dict:
                 ),
             })
 
-    # 拼装极简底栏 Pango 富文本：仅保留通用毕业说明 / 星愿（已移除过时的配装阵型展示），有预警时追加次行
+    # 拼装极简底栏 Pango 富文本：仅保留通用毕业说明（已移除过时的配装阵型与选人期星愿展示），有预警时追加次行
     footer_parts: list[str] = []
     if not used_owned:
         footer_parts.append(
             "<span size='small' foreground='#1D4ED8'>通用毕业 5 卡推荐</span>"
-        )
-
-    if wish_short:
-        footer_parts.append(
-            f"<span size='small' foreground='#7C3AED'>星愿：</span>"
-            f"<span size='small' foreground='#6D28D9' weight='bold'>{html.escape(wish_short)}</span>"
         )
 
     lines: list[str] = []
