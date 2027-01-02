@@ -75,6 +75,7 @@ NOTE_VISUAL_CACHE_FILE = os.path.join(BASE_DIR, "data", "note_visual_cache.json"
 NOTE_OVERRIDES_FILE = os.path.join(BASE_DIR, "config", "note_overrides.json")
 _DEFAULT_BASE_DIR = BASE_DIR
 _DEFAULT_NOTE_POOL_CACHE_FILE = NOTE_POOL_CACHE_FILE
+_DEFAULT_NOTE_VISUAL_CACHE_FILE = NOTE_VISUAL_CACHE_FILE
 _DEFAULT_NOTE_OVERRIDES_FILE = NOTE_OVERRIDES_FILE
 
 
@@ -83,6 +84,17 @@ def _get_note_pool_file(*, ensure_parent: bool = False) -> str:
         return NOTE_POOL_CACHE_FILE
     bdir = BASE_DIR if BASE_DIR != _DEFAULT_BASE_DIR else None
     return profile_store.get_note_pool_path(base_dir=bdir, ensure_parent=ensure_parent)
+
+
+def get_note_visual_cache_file(*, ensure_parent: bool = False, pool_file: Optional[str] = None) -> str:
+    """返回当前激活账号的旧版视觉笔记缓存路径（与 note_pool.json 同目录，自动多号隔离）。"""
+    if NOTE_VISUAL_CACHE_FILE != _DEFAULT_NOTE_VISUAL_CACHE_FILE:
+        return NOTE_VISUAL_CACHE_FILE
+    pool_f = pool_file or _get_note_pool_file(ensure_parent=ensure_parent)
+    parent = os.path.dirname(pool_f)
+    if ensure_parent and parent:
+        os.makedirs(parent, exist_ok=True)
+    return os.path.join(parent, "note_visual_cache.json")
 
 
 def get_note_overrides_file(*, ensure_parent: bool = False) -> str:
@@ -245,7 +257,7 @@ def cycle_char_pregame_target_pos(
 
 
 _ACCOUNT_SD_HINTS_LOCK = threading.Lock()
-_ACCOUNT_SD_HINTS_CACHE: dict[str, tuple[tuple[str, float, int], dict]] = {}
+_ACCOUNT_SD_HINTS_CACHE: dict[str, tuple[tuple[str, int, int], dict]] = {}
 
 
 def get_cached_account_supply_demand_hints(
@@ -253,7 +265,7 @@ def get_cached_account_supply_demand_hints(
     state: Optional[dict] = None,
 ) -> dict:
     """
-    轻量按文件 mtime+size 缓存当前账号 detailed_runs.json 的供需先验：
+    轻量按文件 mtime_ns+size 缓存当前账号 detailed_runs.json 的供需先验：
     返回 {"pace_prior_tbl": dict, "enhance_lv": Optional[int], "runs": list[dict]}。
     热路径命中纯内存字典（<0.01ms），切号时由 invalidate_profile_caches() 清空。
     """
@@ -261,9 +273,9 @@ def get_cached_account_supply_demand_hints(
     runs_path = profile_store.get_detailed_runs_path(base_dir=bdir)
     try:
         st = os.stat(runs_path)
-        sig = (runs_path, float(st.st_mtime), int(st.st_size))
+        sig = (runs_path, int(st.st_mtime_ns), int(st.st_size))
     except OSError:
-        sig = (runs_path, -1.0, -1)
+        sig = (runs_path, -1, -1)
 
     with _ACCOUNT_SD_HINTS_LOCK:
         hit = _ACCOUNT_SD_HINTS_CACHE.get(runs_path)
@@ -274,7 +286,7 @@ def get_cached_account_supply_demand_hints(
 
     if cached is None:
         raw_runs: list[dict] = []
-        if sig[1] >= 0.0:
+        if sig[1] >= 0:
             try:
                 with open(runs_path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
@@ -312,6 +324,9 @@ def invalidate_profile_caches(_old_id: str = "", _new_id: str = "") -> None:
     with _ACCOUNT_SD_HINTS_LOCK:
         _ACCOUNT_SD_HINTS_CACHE.clear()
     return None
+
+
+profile_store.register_profile_change_listener(invalidate_profile_caches)
 GEMINI_API_BIN = os.path.expanduser("~/.local/bin/gemini-api")
 
 _SKILL_CAT_CACHE: tuple[float, dict[int, dict], dict[str, dict]] = (-1.0, {}, {})
@@ -2020,7 +2035,8 @@ def sync_note_and_actor_pool(
     """
     pool_file = _get_note_pool_file(ensure_parent=True)
     overrides_file = _get_note_overrides_file()
-    with _CACHE_LOCK, storage_io.multi_path_lock([pool_file, overrides_file, NOTE_VISUAL_CACHE_FILE]):
+    vcache_file = get_note_visual_cache_file(pool_file=pool_file)
+    with _CACHE_LOCK, storage_io.multi_path_lock([pool_file, overrides_file, vcache_file]):
         active_docs_dir, active_log_dir = _resolve_active_game_dirs(docs_dir=docs_dir, log_dir=log_dir)
         has_valid_docs = bool(active_docs_dir and os.path.isdir(active_docs_dir))
         has_valid_logs = bool(active_log_dir and os.path.isdir(active_log_dir))
@@ -2596,6 +2612,7 @@ def sync_note_and_actor_pool(
                                 # 存在性水印判定：若早于对应桶最新完整视觉盘点且未命中任何活跃借用卡，绝不复活过时借卡
                                 prev_bor = borrowed_notes.get(nid_str)
                                 prev_srcs = _normalize_borrow_sources(prev_bor.get("borrow_sources")) if isinstance(prev_bor, dict) else []
+                                soft_rec = soft_archived_borrowed.get(nid_str)
                                 if log_bucket == "friend":
                                     eff_sweep_ts = friend_sweep_ts
                                 elif log_bucket == "guild":
@@ -2603,6 +2620,20 @@ def sync_note_and_actor_pool(
                                 elif prev_srcs:
                                     sweeps = [float((bucket_sweeps.get(s) or {}).get("mtime") or 0.0) for s in prev_srcs]
                                     eff_sweep_ts = min((x for x in sweeps if x > 0.0), default=0.0)
+                                elif isinstance(soft_rec, dict):
+                                    # 缺 source_type 的旧日志遇到已被某桶权威核销软归档的卡：
+                                    # 以软归档时间与相关桶最新扫描水印中的较大值为界，严防换协会后借旧日志复活！
+                                    soft_ts_cands = [float(soft_rec.get("archived_at") or 0.0)]
+                                    soft_note = soft_rec.get("note") if isinstance(soft_rec.get("note"), dict) else {}
+                                    soft_srcs = _normalize_borrow_sources(soft_note.get("borrow_sources"))
+                                    reason_str = str(soft_rec.get("reason") or "")
+                                    if ":" in reason_str:
+                                        r_bkt = reason_str.split(":", 1)[1].strip()
+                                        if r_bkt in ("friend", "guild") and r_bkt not in soft_srcs:
+                                            soft_srcs.append(r_bkt)
+                                    for s in soft_srcs:
+                                        soft_ts_cands.append(float((bucket_sweeps.get(s) or {}).get("mtime") or 0.0))
+                                    eff_sweep_ts = max(soft_ts_cands, default=0.0)
                                 elif friend_sweep_ts > 0.0 and guild_sweep_ts > 0.0:
                                     eff_sweep_ts = min(friend_sweep_ts, guild_sweep_ts)
                                 else:
@@ -2694,10 +2725,16 @@ def sync_note_and_actor_pool(
         # 无损合并保留来源/视觉元数据并删除临时 v_ 键，永不克隆分身
         promote_visual_notes_in_pool(own_notes, borrowed_notes, nickname_bindings=nickname_bindings)
 
-        # 叠加通过游戏画面视觉扫描 (data/note_visual_cache.json) 捕获的自备与好友借用笔记，
-        # 仅在尚未启用权威视觉盘点水印时兼容旧版视觉缓存
+        # 叠加通过游戏画面视觉扫描 (note_visual_cache.json) 捕获的自备与好友借用笔记，
+        # 仅在尚未启用权威视觉盘点水印时兼容旧版视觉缓存（已按账号隔离至与 note_pool.json 同目录）
         if own_sweep_ts <= 0.0 and friend_sweep_ts <= 0.0 and guild_sweep_ts <= 0.0:
-            _apply_visual_cache_to_pool(own_notes, borrowed_notes, chars, archived_ids=archived_ids)
+            _apply_visual_cache_to_pool(
+                own_notes,
+                borrowed_notes,
+                chars,
+                archived_ids=archived_ids,
+                visual_cache_file=vcache_file,
+            )
 
         # 二次兜底：确保借用笔记不混入自备笔记，且剔除任何已归档 ID
         for nid_str in list(own_notes.keys()):
@@ -2863,11 +2900,12 @@ def sync_note_and_actor_pool(
         return result
 
 
-def _load_visual_cache() -> dict:
-    if os.path.exists(NOTE_VISUAL_CACHE_FILE):
+def _load_visual_cache(visual_cache_file: Optional[str] = None) -> dict:
+    vcache_file = visual_cache_file or get_note_visual_cache_file()
+    if os.path.exists(vcache_file):
         try:
-            with storage_io.path_lock(NOTE_VISUAL_CACHE_FILE):
-                with open(NOTE_VISUAL_CACHE_FILE, "r", encoding="utf-8") as f:
+            with storage_io.path_lock(vcache_file):
+                with open(vcache_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
                     return data
@@ -2876,9 +2914,10 @@ def _load_visual_cache() -> dict:
     return {"own_notes": {}, "borrowed_notes": {}, "archived_own_keys": [], "updated_at": ""}
 
 
-def _save_visual_cache(cache: dict) -> None:
+def _save_visual_cache(cache: dict, visual_cache_file: Optional[str] = None) -> None:
     try:
-        storage_io.atomic_write_json(NOTE_VISUAL_CACHE_FILE, cache, indent=2, ensure_ascii=False)
+        vcache_file = visual_cache_file or get_note_visual_cache_file(ensure_parent=True)
+        storage_io.atomic_write_json(vcache_file, cache, indent=2, ensure_ascii=False)
     except Exception:
         pass
 
@@ -2932,8 +2971,9 @@ def _apply_visual_cache_to_pool(
     borrowed_notes: dict,
     chars: dict,
     archived_ids: Optional[set[str]] = None,
+    visual_cache_file: Optional[str] = None,
 ) -> None:
-    vcache = _load_visual_cache()
+    vcache = _load_visual_cache(visual_cache_file=visual_cache_file)
     arch_ids = set(str(x) for x in (archived_ids or set()))
     arch_keys = set(vcache.get("archived_own_keys") or [])
     if arch_keys:
@@ -4303,7 +4343,7 @@ def clear_visual_notes(
     - bucket in ("own", "friend", "guild", "borrow", "all")：按桶清理视觉笔记并同步清理旧版 note_visual_cache.json。
     """
     target_file = pool_file or _get_note_pool_file()
-    vcache_file = visual_cache_file if visual_cache_file is not None else NOTE_VISUAL_CACHE_FILE
+    vcache_file = visual_cache_file if visual_cache_file is not None else get_note_visual_cache_file(pool_file=target_file)
     bucket_norm = str(bucket or "all").strip().lower()
     if bucket_norm not in ("all", "own", "friend", "guild", "borrow"):
         return {"ok": False, "error": f"unsupported_bucket:{bucket_norm}"}
@@ -5602,7 +5642,7 @@ def load_live_note_borrow_quota(
 
         root = base_dir or BASE_DIR
         cf = cache_file or _ps.get_daily_status_path(base_dir=root)
-        prog = _dt.get_daily_progress(logs_dir=logs_dir, cache_file=cf)
+        prog = _dt.get_daily_progress(logs_dir=logs_dir, cache_file=cf, base_dir=root)
         if not isinstance(prog, dict):
             return None
         if not prog.get("logs_found") and not prog.get("has_manual_override"):

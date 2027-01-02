@@ -285,16 +285,29 @@ def _normalize_card_text_line(s: str) -> str:
 
 def _compute_three_card_boxes(w: int, h: int) -> list[tuple[int, int, int, int]]:
     """
-    基于 Unity Match-Height 居中对称几何计算左/中/右 3 张扭蛋卡裁切框：
-    - 实机多图校验 (1700x949 / 1920x1080 / 2560x1440 / 21:9 宽屏)：
-      卡片中心间距 = 0.445 * h，卡体半宽 = 0.185 * h，取 0.205 * h 完整兜住右上角「增强款↗ / 超增强款」浮标；
-    - 垂直区间 [0.22*h, 0.78*h] 同时兼容无标题栏游戏客户区与带 ~32px 窗口标题栏的离线截图。
+    基于 Unity Match-Height / 16:9 居中内容盒几何计算左/中/右 3 张扭蛋卡裁切框：
+    - 16:9 及宽屏（如 1920x1080 / 2560x1440 / 21:9 宽屏）：保持完整画高与原坐标 100% 一致，
+      卡片中心间距 = 0.445 * h_box，卡体半宽 = 0.205 * h_box，垂直区间 [0.220*h_box, 0.780*h_box]；
+    - 窄屏（4:3 / 16:10）：先取居中 16:9 内容盒 (ox, oy, w_box, h_box)，确保不裁切左右外侧卡且纵坐标对齐。
     """
-    cx = w * 0.50
-    step_x = h * 0.445
-    half_w = h * 0.205
-    y1 = max(0, int(round(h * 0.220)))
-    y2 = min(h, int(round(h * 0.780)))
+    if w <= 0 or h <= 0:
+        return []
+    target_ratio = 16.0 / 9.0
+    if (w / float(h)) < (target_ratio - 1e-4):
+        w_box = float(w)
+        h_box = w / target_ratio
+        ox = 0.0
+        oy = (h - h_box) * 0.5
+    else:
+        h_box = float(h)
+        w_box = h * target_ratio
+        ox = (w - w_box) * 0.5
+        oy = 0.0
+    cx = ox + w_box * 0.50
+    step_x = h_box * 0.445
+    half_w = h_box * 0.205
+    y1 = max(0, int(round(oy + h_box * 0.220)))
+    y2 = min(h, int(round(oy + h_box * 0.780)))
     boxes: list[tuple[int, int, int, int]] = []
     for cxi in (cx - step_x, cx, cx + step_x):
         x1 = max(0, int(round(cxi - half_w)))
@@ -675,15 +688,20 @@ def _compose_upgraded_cfg_id(base_id: int, upgrade_tier: int) -> int:
     """按游戏实机规律与 ev_engine.normalize_gashapon_cfg_id() 还原增强/超增强 cfg_id。"""
     if upgrade_tier <= 0:
         return int(base_id)
-    if base_id >= 1000:
+    bid = int(base_id)
+    # 雪原专属新蛋族（30301..30312）：增强 +12 (30313..30324)、超增强 +24 (30325..30336)
+    if 30301 <= bid <= 30312:
+        tier = 2 if upgrade_tier >= 2 else 1
+        return bid + 12 * tier
+    if bid >= 1000:
         # 实机日志实锤（12_10）：4/5 位基础 ID（如 1119..1127 / 10143 / 10151）增强款为末尾补 0（1123 -> 11230），
         # 超增强款统一末尾补 00（1127 -> 112700），与 ev_engine.normalize_gashapon_cfg_id() 100% 双向可逆！
         if upgrade_tier >= 2:
-            return int(base_id) * 100
-        return int(base_id) * 10
+            return bid * 100
+        return bid * 10
     if upgrade_tier >= 2:
-        return 11000 + int(base_id)
-    return 1000 + int(base_id)
+        return 11000 + bid
+    return 1000 + bid
 
 
 _STRONG_TITLE_TOKENS: tuple[str, ...] = (
@@ -1968,13 +1986,21 @@ def parse_blizzard_unknown_gacha_frame(
             except Exception:
                 ocr_price = None
         price_aligned = (ocr_price is not None) and (int(ocr_price) == orig_price)
+        price_mismatch = (orig_price >= 0) and (ocr_price is not None) and (int(ocr_price) != orig_price)
         parsed["idx"] = idx
         parsed["orig_cfg_id"] = orig_cid
         parsed["mates"] = orig_mates
         parsed["ocr_price"] = ocr_price
         parsed["price_aligned"] = price_aligned
+        parsed["price_mismatch"] = price_mismatch
         parsed["white_ratio"] = round(white_ratios[idx - 1], 3)
         parsed["raw_lines"] = raw_lines
+        if price_mismatch:
+            # 日志有有效 orig_price 且 OCR 读出冲突价格：严禁填入 resolved_by_idx、写学习表或上报 gasha_ocr（宁漏勿错）
+            parsed["matched"] = False
+            parsed["reason"] = "price_mismatch"
+            cards_diag.append(parsed)
+            continue
         cards_diag.append(parsed)
 
         if parsed.get("matched") and int(parsed.get("base_cfg_id", 0) or 0) > 0:
@@ -1990,6 +2016,9 @@ def parse_blizzard_unknown_gacha_frame(
                 "base_cfg_id": base_id,
                 "upgrade_tier": upg_tier,
                 "price": orig_price,
+                "ocr_price": ocr_price,
+                # 语义：True=OCR 价格与日志对齐；None=OCR 未读出价格（允许局部遮挡下本地参考）；False=显式冲突（硬拦）
+                "price_aligned": True if price_aligned else None,
                 "mates": orig_mates,
                 "visual_override": ovr,
                 "reason": str(parsed.get("reason") or ""),
@@ -2226,6 +2255,15 @@ def apply_visual_blizzard_unknown_gacha_to_state(
         if base_id <= 0 or not (30000 <= orig_cid < 40000):
             continue
         if entry_orig > 0 and entry_orig != orig_cid:
+            continue
+        # 显式价格冲突（price_aligned=False 或 price_mismatch=True）严禁本地绑定、写学习表或上报 gasha_ocr
+        if entry.get("price_aligned") is False or bool(entry.get("price_mismatch", False)):
+            continue
+        raw_title = str(entry.get("title") or "")
+        # 源头纵深防御：雪原专属新蛋族 (30301..30336) 严禁错映老扭蛋 ID (<30000)；污标题严禁落盘学习表与上报
+        if crowd_dict.is_blizzard_exclusive_gasha_id(orig_cid) and base_id < 30000:
+            continue
+        if crowd_dict.is_polluted_gasha_ocr_title(raw_title, cfg_id=orig_cid):
             continue
         ovr = dict(entry.get("visual_override") or {})
         ovr["resolved_base_id"] = base_id
@@ -2656,15 +2694,33 @@ class GachaChainAutoCaptureController:
             return
         total_budget = self.max_attempts + self.stale_probe_attempts
         ocr_fail_cnt = 0
+        # 配置了 is_foreground_fn 或走实机抓帧时启用抓帧前后双前台校验（兼容仅注入 capture_fn 的离线单测）
+        has_fg_guard = callable(self.is_foreground_fn) or not callable(self.capture_fn)
         for attempt in range(total_budget):
             if not self._is_still_active(seq_i, gen_i):
                 return
             in_stale_probe = attempt >= self.max_attempts
+            if has_fg_guard and not self._check_game_foreground():
+                self._record_diag(seq_i, attempt, {"ok": False, "reason": "not_foreground", "elapsed_ms": 0.0})
+                if attempt + 1 < total_budget:
+                    wait_s = self.stale_probe_interval_sec if in_stale_probe else self.retry_delay_sec
+                    if wait_s > 0 and not self._sleep_interruptible(wait_s, seq_i, gen_i):
+                        return
+                    continue
+                break
             try:
                 frame = self._capture_frame()
             except Exception:
                 return
             if frame is None:
+                if attempt + 1 < total_budget:
+                    wait_s = self.stale_probe_interval_sec if in_stale_probe else self.retry_delay_sec
+                    if wait_s > 0 and not self._sleep_interruptible(wait_s, seq_i, gen_i):
+                        return
+                    continue
+                break
+            if has_fg_guard and not self._check_game_foreground():
+                self._record_diag(seq_i, attempt, {"ok": False, "reason": "not_foreground", "elapsed_ms": 0.0})
                 if attempt + 1 < total_budget:
                     wait_s = self.stale_probe_interval_sec if in_stale_probe else self.retry_delay_sec
                     if wait_s > 0 and not self._sleep_interruptible(wait_s, seq_i, gen_i):

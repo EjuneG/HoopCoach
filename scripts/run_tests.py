@@ -114,6 +114,9 @@ ESTIMATED_WEIGHT_SEC = {
     "test_notify_discord_release.py": 1.2,
     "test_feedback_v2.py": 1.0,
     "test_gacha_visual_parser.py": 0.9,
+    "test_store_visual_parser.py": 0.9,
+    "test_unknown_season_survival.py": 1.2,
+    "test_cache_invalidation_invariants.py": 1.1,
     "test_bootstrap_rollback.py": 0.8,
     "test_hud_render.py": 0.8,
     "test_skill_advisor_v2.py": 0.8,
@@ -556,12 +559,18 @@ def map_changed_files_to_tests(changed_files: list[str], available_tests: list[s
                     "test_hud_render.py",
                     "test_blizzard_hud_badges.py",
                     "test_win_hud_interactions.py",
+                    "test_store_visual_parser.py",
+                    "test_unknown_season_survival.py",
                 ),
             )
             continue
 
         if rel == "src/gacha_visual_parser.py":
             selected |= _match_tests(pool, ("test_gacha_visual_parser.py",))
+            continue
+
+        if rel == "src/store_visual_parser.py":
+            selected |= _match_tests(pool, ("test_store_visual_parser.py",))
             continue
 
         if rel.startswith("src/note_"):
@@ -585,7 +594,27 @@ def map_changed_files_to_tests(changed_files: list[str], available_tests: list[s
             continue
 
         if rel == "src/crowd_dict.py":
-            selected |= _match_tests(pool, ("test_crowd_*.py",))
+            selected |= _match_tests(
+                pool,
+                (
+                    "test_crowd_*.py",
+                    "test_store_visual_parser.py",
+                    "test_gacha_visual_parser.py",
+                    "test_unknown_season_survival.py",
+                ),
+            )
+            continue
+
+        if rel in ("src/profile_store.py", "src/daily_tracker.py", "src/log_mirror.py", "src/box_scanner.py", "src/match_replay_analyzer.py"):
+            selected |= _match_tests(
+                pool,
+                (
+                    "test_profile_*.py",
+                    "test_cache_invalidation_invariants.py",
+                    "test_daily_tracker.py",
+                    "test_borrow_quota_recommend.py",
+                ),
+            )
             continue
 
         if rel == "scripts/run_tests.py":

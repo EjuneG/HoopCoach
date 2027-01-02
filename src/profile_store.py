@@ -899,6 +899,18 @@ def get_runs_dir(
     return resolve_profile_path("runs", profile_id=profile_id, base_dir=base_dir, ensure_parent=ensure_parent)
 
 
+def get_detailed_runs_path(
+    profile_id: Optional[str] = None,
+    base_dir: Optional[str] = None,
+    ensure_parent: bool = False,
+) -> str:
+    """返回目标账号 `detailed_runs.json` 绝对路径（位于该账号 `runs` 目录下）。"""
+    runs_dir = get_runs_dir(profile_id=profile_id, base_dir=base_dir, ensure_parent=ensure_parent)
+    if ensure_parent and runs_dir:
+        os.makedirs(runs_dir, exist_ok=True)
+    return os.path.join(runs_dir, "detailed_runs.json")
+
+
 def get_battles_dir(
     profile_id: Optional[str] = None,
     base_dir: Optional[str] = None,

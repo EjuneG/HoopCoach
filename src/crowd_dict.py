@@ -1254,7 +1254,7 @@ def _validate_single_gasha_spec_entry(
     if chapter_family == "blizzard":
         if not (30000 <= cid <= 39999):
             return None
-    elif chapter_family == "ch5":
+    elif chapter_family in ("ch5", "other"):
         if not (1 <= cid <= 999999):
             return None
     else:
@@ -1792,20 +1792,23 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
 
         clean_store: dict[str, dict[str, dict]] = {"blizzard": {}, "ch5": {}}
         skipped = 0
-        for fam in ("blizzard", "ch5"):
+        for fam in ("blizzard", "ch5", "other"):
             bucket = raw_store.get(fam)
             if bucket is None:
                 continue
             if not isinstance(bucket, dict):
                 skipped += 1
                 continue
+            target_bucket = clean_store.setdefault(fam, {}) if fam in ("blizzard", "ch5") else {}
             for raw_id, raw_entry in bucket.items():
                 res = _validate_single_store_overlay_entry(raw_id, raw_entry)
                 if res is None:
                     skipped += 1
                     continue
                 id_s, entry_clean = res
-                clean_store[fam][id_s] = entry_clean
+                target_bucket[id_s] = entry_clean
+            if fam == "other" and target_bucket:
+                clean_store["other"] = target_bucket
 
         clean_gasha: dict[str, dict] = {}
         for raw_id, raw_entry in raw_gasha.items():
@@ -1823,20 +1826,23 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
             if not isinstance(raw_gasha_specs, dict):
                 skipped += 1
             else:
-                for fam in ("blizzard", "ch5"):
+                for fam in ("blizzard", "ch5", "other"):
                     bucket = raw_gasha_specs.get(fam)
                     if bucket is None:
                         continue
                     if not isinstance(bucket, dict):
                         skipped += 1
                         continue
+                    target_bucket = clean_gasha_specs.setdefault(fam, {}) if fam in ("blizzard", "ch5") else {}
                     for raw_id, raw_entry in bucket.items():
                         res = _validate_single_gasha_spec_entry(raw_id, raw_entry, chapter_family=fam)
                         if res is None:
                             skipped += 1
                             continue
                         id_s, entry_clean = res
-                        clean_gasha_specs[fam][id_s] = entry_clean
+                        target_bucket[id_s] = entry_clean
+                    if fam == "other" and target_bucket:
+                        clean_gasha_specs["other"] = target_bucket
 
         clean_event_choices: dict[str, dict] = {}
         raw_event_choices = raw.get("event_choices")
@@ -2369,6 +2375,8 @@ def lookup_overlay_store_item(iid: int, chapter_family: str) -> Optional[dict]:
         elif fam == "ch5":
             if iid_i in cc.STORE_ITEM_CATALOG:
                 return None
+        elif fam == "other":
+            pass
         else:
             return None
 
@@ -2575,6 +2583,9 @@ def lookup_overlay_gasha_spec(
                 return None
         elif fam == "ch5":
             if cid_i <= 0 or cid_i in cc.GASHAPON_CFG_NOTES:
+                return None
+        elif fam == "other":
+            if cid_i <= 0:
                 return None
         else:
             return None
@@ -3311,6 +3322,11 @@ def _resolve_chapter_family(event: dict, state: Optional[dict]) -> str:
     if ch_i == 5:
         return "ch5"
     return "other"
+
+
+def chapter_family_from_state(state: Optional[dict]) -> str:
+    """公开入口：将运行态 `state` 归一化为剧本族（`'blizzard'` / `'ch5'` / `'other'`）。"""
+    return _resolve_chapter_family({}, state)
 
 
 def _extract_lineup_ids(event: dict, state: Optional[dict]) -> set[int]:

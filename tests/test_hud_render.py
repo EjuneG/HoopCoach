@@ -2389,6 +2389,131 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         )
         self.assertEqual([x["rarity"] for x in live_items], ["blue", "purple", "gold", "purple"])
 
+    def test_capped_stat_manual_empty_shop_hint_sync(self):
+        """货架存在买得起且对应单维已顶满的秘籍时，商店内外空栏胶囊与进店顶栏应同步提示「X已满·暂无必买」。"""
+        import live_coach as lc
+
+        st_r48 = {
+            "chapter_cfg_id": 6,
+            "exp_round": 48,
+            "round_type": 2,
+            "weekend_day": 1,
+            "gold": 269,
+            "stamina": 76,
+            "stamina_max": 100,
+            "props": {101: 2001, 102: 2561, 103: 2742, 104: 2337, 105: 2330, 106: 1454},
+            "prop_max": {101: 2262, 102: 2855, 103: 2742, 104: 3013, 105: 2330, 106: 2365},
+            "store_items": [
+                {"id": 31027, "num": 2, "price": 30},  # 防守秘籍（防守已满，买得起）
+                {"id": 31000, "num": 2, "price": 0},   # 精力饮料
+                {"id": 31061, "num": 1, "price": 20},  # 怪味饮料++
+            ],
+        }
+        wk_idle = {
+            "best_act": (3, 6),
+            "best_compact": "🎮街机【意识·普通(实+63)】(80金)",
+            "recommended_shop_buys": [],
+            "hud_shop_tip": "",
+            "hud_free_tip": "",
+            "top_candidates": [],
+        }
+
+        # 1) 周末外层入口（weekend_main / weekend_map）与进店顶栏同步显示「防守已满·暂无必买」
+        specs_wk, _ = hud_badges.build_badges_for_mode(
+            "weekend_main",
+            st_r48,
+            last_wk_adv=wk_idle,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        pill_wk = next(sp for sp in specs_wk if sp.get("left") == "商店")
+        self.assertEqual(pill_wk["right"], "防守已满·暂无必买")
+        self.assertEqual(pill_wk["style"], "muted")
+
+        _, tr_store = hud_badges.build_badges_for_mode(
+            "store",
+            st_r48,
+            last_wk_adv=wk_idle,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        self.assertEqual(tr_store, "商店｜防守已满·暂无必买")
+
+        # 2) 平日主界面（ycjm01）与训练界面（ycjm02）同样同步展示
+        st_wd = dict(st_r48, exp_round=46, round_type=1)
+        specs_01, _ = hud_badges.build_badges_for_mode(
+            "ycjm01",
+            st_wd,
+            last_turn_scored=[],
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lambda *a, **kw: "",
+            extract_weekday_shop_items_fn=lambda *a, **kw: [],
+        )
+        pill_01 = next(sp for sp in specs_01 if sp.get("left") == "商店")
+        self.assertEqual(pill_01["right"], "防守已满·暂无必买")
+        self.assertEqual(pill_01["style"], "muted")
+
+        specs_02, _ = hud_badges.build_badges_for_mode(
+            "ycjm02",
+            st_wd,
+            last_turn_scored=[],
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            extract_weekday_shop_badge_fn=lambda *a, **kw: "",
+            extract_weekday_shop_items_fn=lambda *a, **kw: [],
+        )
+        pill_02 = next(sp for sp in specs_02 if sp.get("left") == "商店")
+        self.assertEqual(pill_02["right"], "防守已满·暂无必买")
+        self.assertEqual(pill_02["style"], "muted")
+
+        # 3) 双维秘籍皆满时缩写为「防/运已满·暂无必买」
+        st_two = dict(
+            st_r48,
+            store_items=[
+                {"id": 31027, "num": 1, "price": 30},  # 防守秘籍
+                {"id": 31031, "num": 1, "price": 60},  # 运控秘籍（运控也满）
+            ],
+        )
+        _, tr_two = hud_badges.build_badges_for_mode(
+            "store",
+            st_two,
+            last_wk_adv=wk_idle,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        self.assertEqual(tr_two, "商店｜防/运已满·暂无必买")
+
+        # 4) 买不起 / 已售罄 / 已冻结 / 属性未满时不触发，保持「暂无必买」
+        for st_case in (
+            dict(st_r48, gold=20),  # 买不起 30 金防守秘籍
+            dict(st_r48, store_items=[{"id": 31027, "num": 0, "price": 30}]),  # 已售罄
+            dict(st_r48, store_items=[{"id": 31027, "num": 1, "price": 30, "frozen": True}]),  # 已冻结
+            dict(st_r48, props={**st_r48["props"], 103: 2741}),  # 差 1 点未满
+        ):
+            _, tr_c = hud_badges.build_badges_for_mode(
+                "store",
+                st_case,
+                last_wk_adv=wk_idle,
+                store_item_catalog=lc.STORE_ITEM_CATALOG,
+            )
+            self.assertEqual(tr_c, "商店｜暂无必买")
+
+        # 5) 延期标签（留决赛前买）优先级高于满属性提示，不被覆盖
+        wk_defer = dict(wk_idle, best_compact="🔨重打工(-25体+180金) + 决赛前🛒体能秘籍+(60金)")
+        _, tr_defer = hud_badges.build_badges_for_mode(
+            "store",
+            st_r48,
+            last_wk_adv=wk_defer,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+        )
+        self.assertEqual(tr_defer, "商店｜留决赛前买")
+
+        # 6) 决赛清仓（余金 > 0 且无推荐项）货架只剩满属性秘籍时，顶栏展示「决赛清仓｜余269金 · 防守已满」
+        st_final = dict(st_r48, exp_round=49, round_type=3)
+        _, tr_final = hud_badges.build_badges_for_mode(
+            "store",
+            st_final,
+            store_item_catalog=lc.STORE_ITEM_CATALOG,
+            plan_final_match_shop_clearance_fn=lambda *a, **kw: {"items": [], "cost": 0},
+        )
+        self.assertEqual(tr_final, "决赛清仓｜余269金 · 防守已满")
+
 
 if __name__ == "__main__":
     unittest.main()

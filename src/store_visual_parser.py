@@ -122,7 +122,9 @@ _RE_NOISE_TAG_LINE = re.compile(r"^(?:补给|特供|限定|热门|折扣|推荐|
 _FALLBACK_HUD_CAPSULE_RE = re.compile(
     r"(?:先买|暂无必买|必买|建议买|不建议|商品属性大幅提升|本期商店已补给|上新时间|能力详情|剩余\s*[:：]|已售罄)"
 )
-_FALLBACK_CODE_ONLY_RE = re.compile(r"^[\s#＃\d彐oO+\-—~～.,:：/\\|]+$")
+_FALLBACK_HUD_STATUS_RE = re.compile(r"(?:识卡中|识别中|解析中|加载中)")
+_FALLBACK_HASH_PLACEHOLDER_RE = re.compile(r"#\s*[3彐][0oO]|[3彐][0oO][0-9彐oO]{3}")
+_FALLBACK_CODE_ONLY_RE = re.compile(r"^[#\s0-9彐oO+\-._]+$")
 
 
 def _normalize_store_line(s: str) -> str:
@@ -148,23 +150,67 @@ def _is_polluted_title(title: Any, item_id: Optional[int] = None) -> bool:
         except Exception:
             pass
     s = str(title or "").strip()
-    if not s or len(s) < 2 or len(s) > 24:
+    if not s or len(s) < 2 or len(s) > 40:
+        return True
+    compact = re.sub(r"\s+", "", s)
+    if not compact:
         return True
     if _FALLBACK_HUD_CAPSULE_RE.search(s):
         return True
+    if _FALLBACK_HUD_STATUS_RE.search(compact):
+        return True
+    if _FALLBACK_HASH_PLACEHOLDER_RE.search(compact):
+        return True
+    if item_id is not None and int(item_id) >= 10000 and str(int(item_id)) in compact:
+        return True
     if _FALLBACK_CODE_ONLY_RE.fullmatch(s):
         return True
-    if item_id is not None and int(item_id) >= 10000 and str(int(item_id)) in re.sub(r"\s+", "", s):
-        return True
     return False
+
+
+def _is_symmetric_vertical_bars(img: Any, band_h: int) -> bool:
+    """判定上下各 `band_h` 像素带是否为色彩均匀且均值相近的对称留边（如 16:10 居中画面），防止误作标题栏裁切。"""
+    w, h = img.size
+    mh = min(max(4, int(band_h)), h // 4)
+    if w < 16 or h < 4 * mh:
+        return False
+    px = img.load()
+    step_x = max(1, w // 24)
+    step_y = max(1, mh // 6)
+
+    def _band_stats(y_start: int, y_end: int) -> tuple[float, float, float, float]:
+        rs: list[int] = []
+        gs: list[int] = []
+        bs: list[int] = []
+        for y in range(y_start, y_end, step_y):
+            for x in range(0, w, step_x):
+                r, g, b = px[x, y]
+                rs.append(r)
+                gs.append(g)
+                bs.append(b)
+        n = float(len(rs)) or 1.0
+        mr, mg, mb = sum(rs) / n, sum(gs) / n, sum(bs) / n
+        spread = (
+            (max(rs) - min(rs)) + (max(gs) - min(gs)) + (max(bs) - min(bs))
+            if rs
+            else 999.0
+        )
+        return mr, mg, mb, float(spread)
+
+    tr, tg, tb, tsp = _band_stats(0, mh)
+    br, bg, bb, bsp = _band_stats(h - mh, h)
+    if tsp > 35.0 or bsp > 35.0:
+        return False
+    return (abs(tr - br) + abs(tg - bg) + abs(tb - bb)) <= 24.0
 
 
 def normalize_store_frame(frame: Any) -> Any:
     """
     将原始窗口/截图规整为 16:9 RGB `PIL.Image`：
     - 兼容直接抓取的游戏客户区（16:9，零裁剪）；
-    - 兼容带操作系统顶部标题栏（20~64px）的整窗截图，自动去除顶部窗口标题栏后再走
-      `screen_capture.normalize_game_frame()`，防止垂直 ROI 漂移。
+    - 兼容带操作系统顶部标题栏（12~96px，含 HiDPI 72px 标题栏）的整窗截图，自动去除顶部窗口标题栏后直接返回，
+      避免再走 `screen_capture.normalize_game_frame()` 二次误裁顶部暗带；
+    - 16:10 / 4:3 等对称上下留边不误作标题栏裁切，交由 `normalize_game_frame()` 与 `_content_box_16_9()` 处理。
     """
     if frame is None:
         return None
@@ -174,8 +220,9 @@ def normalize_store_frame(frame: Any) -> Any:
         return im
     expected_16_9_h = int(round(w * 9.0 / 16.0))
     excess_h = h - expected_16_9_h
-    if 12 <= excess_h <= 64 and (w / float(h)) < 1.755:
-        im = im.crop((0, excess_h, w, h))
+    if 12 <= excess_h <= 96 and (w / float(h)) < 1.755:
+        if not _is_symmetric_vertical_bars(im, excess_h // 2):
+            return im.crop((0, excess_h, w, h))
     try:
         return sc.normalize_game_frame(im).convert("RGB")
     except Exception:
@@ -545,6 +592,14 @@ def parse_slot_bottom_ocr(
         nums = [int(x) for x in re.findall(r"\d+", ln)]
         price_nums.extend(nums)
 
+    # 防尾随极小噪点数字（如 `[50, 2]`）误判为折后价；保留合法 `0` 金折免及与实付价/候选价精确匹配的数值
+    if len(price_nums) >= 2:
+        a_chk, b_chk = price_nums[-2], price_nums[-1]
+        cand_chk = {int(p) for p in (candidate_unit_prices or []) if p is not None and int(p) >= 0}
+        exp_i = int(expected_unit_price) if (expected_unit_price is not None and expected_unit_price >= 0) else None
+        if 1 <= b_chk <= 4 and a_chk >= 10 and b_chk != exp_i and b_chk not in cand_chk:
+            price_nums = price_nums[:-1]
+
     orig_price: Optional[int] = None
     slot_price: Optional[int] = None
 
@@ -686,7 +741,7 @@ def parse_store_detail_text(
     body_lines: list[str] = []
     for idx, ln in enumerate(norm_lines):
         mp = _RE_PURE_PPA_BUBBLE.fullmatch(ln)
-        if mp and idx > 0 and ppa_bubble_val is None:
+        if mp and idx > 0 and ppa_bubble_val is None and has_ppa_bubble_color is not False:
             ppa_bubble_val = int(mp.group(1))
             continue
         body_lines.append(ln)
@@ -1123,10 +1178,61 @@ def collect_unknown_buyable_store_items(
     return unknowns, known_names
 
 
-def _title_collides_with_known(title: str, known_names: set[str]) -> bool:
+def collect_off_shelf_known_store_names(
+    state: Optional[dict[str, Any]],
+    unknown_ids: Optional[set[int]] = None,
+) -> set[str]:
+    """收集同章节离架静态唯一已知商品名与本机已学表原名（仅用于精确相等残影拦截，严禁参与模糊防撞）。
+
+    说明：
+    - 排除静态词典内多 ID 共用同名（如「神秘补给箱」「豪华补给箱」「买5赠礼」），防误杀同系列未收录新 ID；
+    - 仅走精确相等比对，避免离架商品间（如「苦味饮料」vs「酸味饮料」、8 字六维系列、罗马数字 I/II）因 0.75 模糊相似度互相误杀。
+    """
+    exact_names: set[str] = set()
+    if not isinstance(state, dict):
+        return exact_names
+    unk_set = set(unknown_ids or ())
+    static_cat = cc.BLIZZARD_STORE_ITEM_CATALOG if is_blizzard_chapter(state) else cc.STORE_ITEM_CATALOG
+    static_name_counts: dict[str, int] = {}
+    for s_meta in static_cat.values():
+        if isinstance(s_meta, dict):
+            snm = _norm_name_for_compare(s_meta.get("name", ""))
+            if snm:
+                static_name_counts[snm] = static_name_counts.get(snm, 0) + 1
+    for snm, cnt in static_name_counts.items():
+        if cnt == 1:
+            exact_names.add(snm)
+    learned_map = state.get("blizzard_store_learned_map")
+    if isinstance(learned_map, dict):
+        for lk, lv in learned_map.items():
+            if not isinstance(lv, dict):
+                continue
+            try:
+                liid = int(lv.get("item_id", lk) or 0)
+            except (TypeError, ValueError):
+                continue
+            if liid > 0 and liid in unk_set:
+                continue
+            lnm = _norm_name_for_compare(lv.get("name", ""))
+            if lnm:
+                exact_names.add(lnm)
+    return exact_names
+
+
+def _title_collides_with_known(
+    title: str,
+    known_names: set[str],
+    *,
+    exact_known_names: Optional[set[str]] = None,
+) -> bool:
     t_norm = _norm_name_for_compare(title)
     if not t_norm:
         return True
+    if exact_known_names:
+        for ekn_raw in exact_known_names:
+            ekn = _norm_name_for_compare(ekn_raw)
+            if ekn and t_norm == ekn:
+                return True
     t_tier = _title_tier_signature(t_norm)
     for kn_raw in known_names:
         kn = _norm_name_for_compare(kn_raw)
@@ -1153,18 +1259,19 @@ def match_store_detail_to_unknown_item(
     unit_price: Optional[int],
     unknown_items: list[dict[str, Any]],
     known_names: set[str],
+    exact_known_names: Optional[set[str]] = None,
     slot_price: Optional[int] = None,
     slot_stock: Optional[int] = None,
     slot_orig_price: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     将右侧详情面板严格唯一绑定到某个未知 `item_id`（宁漏勿错）：
-    1. 标题撞任何已知商品名 -> `selected_known_item`；
+    1. 标题撞在架已知品（支持 1 字模糊容错）或离架已知残影（仅精确相等） -> `selected_known_item`；
     2. 实付单价必须有效且与左侧选中格实付价一致；
     3. 按 `(price, num, orig_price)` 联合筛选未知候选项（含 2★ 白神原价固定 > 0 防 0★ 免费品误绑双保险）；
     4. 仅当候选项严格等于 1 个时允许绑定，多候选同价同库存坚决返回 `ambiguous_unknown_match`。
     """
-    if _title_collides_with_known(title, known_names):
+    if _title_collides_with_known(title, known_names, exact_known_names=exact_known_names):
         return {"ok": False, "reason": "selected_known_item", "item": None, "candidate_ids": []}
 
     if unit_price is None or unit_price < 0:
@@ -1266,6 +1373,10 @@ def parse_store_detail_frame(
             "reason": "no_unknown_items",
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+    exact_known_names = collect_off_shelf_known_store_names(
+        state,
+        unknown_ids={int(it.get("id", 0) or 0) for it in unknowns},
+    )
 
     norm = normalize_store_frame(frame)
     if norm is None:
@@ -1395,6 +1506,7 @@ def parse_store_detail_frame(
         unit_price=unit_price,
         unknown_items=unknowns,
         known_names=known_names,
+        exact_known_names=exact_known_names,
         slot_price=slot_bot.get("slot_price"),
         slot_stock=slot_bot.get("stock"),
         slot_orig_price=slot_bot.get("orig_price"),
@@ -1439,16 +1551,22 @@ def parse_store_detail_frame(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    # 综合置信度（取标题/正文/价格三者的保守最小值；按钮仅写「购买」时同步纳入左卡底栏置信度）
-    confs = [
-        float(title_res.get("confidence", 0.0) or 0.0),
-        float(desc_res.get("confidence", 0.0) or 0.0),
-        float(price_res.get("confidence", 0.0) or 0.0),
-    ]
+    # 综合置信度（取标题/正文/价格三者的保守最小值；按钮仅写「购买」时同步纳入左卡底栏置信度）。
+    # 严禁剔除 0.0 / 负值：标题或任一参与解析子项置信度 <= 0 时不得算出高综合置信度（宁漏勿错）。
+    confs: list[float] = []
+    for sub_res in (title_res, desc_res, price_res):
+        try:
+            c_val = float(sub_res.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            c_val = 0.0
+        confs.append(max(0.0, c_val))
     if price_source == "slot_bottom":
-        confs.append(float(slot_bot_res.get("confidence", 0.0) or 0.0))
-    valid_confs = [c for c in confs if c > 0]
-    overall_conf = round(min(valid_confs), 4) if valid_confs else 0.0
+        try:
+            c_bot = float(slot_bot_res.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            c_bot = 0.0
+        confs.append(max(0.0, c_bot))
+    overall_conf = round(min(confs), 4) if confs else 0.0
 
     # 推断原价：优先日志 orig_price -> 左侧选中格划线原价 -> 若无折扣则实付价
     orig_price = target_item.get("orig_price")
@@ -1719,6 +1837,7 @@ def apply_visual_store_detail_to_state(
     expected_shelf_sig: Optional[tuple] = None,
     persist_local_cache: bool = False,
     local_cache_path: Optional[str] = None,
+    foreground_verified: Optional[bool] = None,
 ) -> dict[str, Any]:
     """
     将 OCR 解析命中的未知商店商品安全回写到 `state["blizzard_store_learned_map"]` 并按门禁发射 `store_ocr` 事件：
@@ -1797,9 +1916,17 @@ def apply_visual_store_detail_to_state(
         except (TypeError, ValueError):
             has_neg_cap_delta = True
 
+    eff_fg_verified = (
+        foreground_verified
+        if foreground_verified is not None
+        else clean_entry.get("foreground_verified")
+    )
+    fg_blocked = eff_fg_verified is False
+
     if (
         not is_approx
         and not has_neg_cap_delta
+        and not fg_blocked
         and conf >= min_conf
         and not _is_polluted_title(clean_entry.get("name", ""), item_id=iid)
         and clean_entry.get("cat") in ("stat", "stamina", "gold", "special")
@@ -2076,9 +2203,15 @@ class StoreDetailAutoCaptureController:
                     last_parsed = {"ok": True, "reason": "all_unknowns_resolved"}
                     return
 
-                if not self._check_foreground_guard():
+                fg_before = self._check_foreground_guard()
+                if not fg_before:
                     polls_run += 1
-                    last_parsed = {"ok": False, "reason": "not_foreground", "elapsed_ms": 0.0}
+                    last_parsed = {
+                        "ok": False,
+                        "reason": "not_foreground",
+                        "foreground_verified": False,
+                        "elapsed_ms": 0.0,
+                    }
                     fail_counts["not_foreground"] = fail_counts.get("not_foreground", 0) + 1
                     fail_samples["not_foreground"] = dict(last_parsed)
                     fail_last_seq["not_foreground"] = polls_run
@@ -2095,6 +2228,8 @@ class StoreDetailAutoCaptureController:
                     storage_io.log_throttled_error("store_visual_parser.capture_frame", exc)
 
                 polls_run += 1
+                fg_after = self._check_foreground_guard() if (not capture_exc and frame is not None) else False
+                fg_verified = bool(fg_before and fg_after)
                 if capture_exc:
                     last_parsed = {"ok": False, "reason": "capture_exception", "elapsed_ms": 0.0}
                     fail_counts["capture_exception"] = fail_counts.get("capture_exception", 0) + 1
@@ -2103,6 +2238,16 @@ class StoreDetailAutoCaptureController:
                     if self._record_ocr_runtime_error():
                         last_parsed = {"ok": False, "reason": "ocr_circuit_broken", "elapsed_ms": 0.0}
                         return
+                elif frame is not None and not fg_verified:
+                    last_parsed = {
+                        "ok": False,
+                        "reason": "not_foreground",
+                        "foreground_verified": False,
+                        "elapsed_ms": 0.0,
+                    }
+                    fail_counts["not_foreground"] = fail_counts.get("not_foreground", 0) + 1
+                    fail_samples["not_foreground"] = dict(last_parsed)
+                    fail_last_seq["not_foreground"] = polls_run
                 elif frame is not None:
                     try:
                         parsed = parse_store_detail_frame(
@@ -2114,6 +2259,9 @@ class StoreDetailAutoCaptureController:
                     except Exception as exc:
                         storage_io.log_throttled_error("store_visual_parser.parse_frame", exc)
                         parsed = {"ok": False, "reason": "ocr_exception", "elapsed_ms": 0.0}
+                    parsed["foreground_verified"] = fg_verified
+                    if isinstance(parsed.get("learned_entry"), dict):
+                        parsed["learned_entry"]["foreground_verified"] = fg_verified
                     last_parsed = parsed
                     rsn_now = str(parsed.get("reason") or "")
                     with self._lock:

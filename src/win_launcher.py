@@ -277,6 +277,7 @@ def load_daily_memo_structured(
         prog = daily_tracker.get_daily_progress(
             logs_dir=(log_dir if has_dir else None),
             cache_file=cache_file,
+            base_dir=root_dir,
         )
     except Exception:
         return fallback
@@ -8557,6 +8558,9 @@ class LQSNCoachDesktopApp:
                         {
                             "chapter_cfg_id": st.get("chapter_cfg_id"),
                             "round": st.get("round"),
+                            "main_char_id": st.get("main_char_id"),
+                            "char_id": st.get("char_id"),
+                            "teammate_char_ids": list(st.get("teammate_char_ids") or ()),
                             "store_ppa": dict(st.get("store_ppa") or {}),
                             "blizzard_store_learned_map": dict(st.get("blizzard_store_learned_map") or {}),
                         },

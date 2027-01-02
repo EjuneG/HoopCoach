@@ -38,6 +38,22 @@ except ImportError:
     except ImportError:
         find_game_log_dir = None  # type: ignore
 
+try:
+    from src import profile_store as _profile_store
+except ImportError:
+    try:
+        import profile_store as _profile_store  # type: ignore
+    except ImportError:
+        _profile_store = None  # type: ignore
+
+try:
+    from src.edu_log_parser import RoleIdentityTracker as _RoleIdentityTracker
+except ImportError:
+    try:
+        from edu_log_parser import RoleIdentityTracker as _RoleIdentityTracker  # type: ignore
+    except ImportError:
+        _RoleIdentityTracker = None  # type: ignore
+
 
 SCHEMA_VERSION = 1
 DAILY_RESET_HOUR = 5  # 每日 05:00 重置
@@ -244,26 +260,81 @@ def _apply_borrow_counts(
         summary["equip_guild"] += 1
 
 
+def _resolve_role_filter(
+    *,
+    role_id: Optional[str] = None,
+    base_dir: Optional[str] = None,
+    cache_file: str = "",
+) -> Tuple[str, bool]:
+    """解析日常进度统计的账号隔离过滤条件 (target_role_id, is_primary_active)。
+
+    约定：
+    - 显式传 `role_id=""` 关闭账号过滤；显式传非空 `role_id` 精确按该账号过滤。
+    - 未传 `role_id` 时：仅当显式传入 `base_dir`、或 `cache_file` 为空/位于当前 profile `base_dir` 之下时，
+      读取 `profile_store` 当前活跃账号身份（防止隔离在临时目录中的单测误读宿主机 `profiles.json`）。
+    """
+    if _profile_store is None:
+        return ("", True)
+    if role_id is not None:
+        norm_rid = _profile_store.normalize_role_id(role_id)
+        if not norm_rid:
+            return ("", True)
+        try:
+            primary_rid = _profile_store.get_primary_role_id(base_dir=base_dir)
+        except Exception:
+            primary_rid = ""
+        is_primary = (not primary_rid) or (norm_rid == primary_rid)
+        return (norm_rid, is_primary)
+
+    if base_dir is None and cache_file:
+        try:
+            root_dir = os.path.abspath(_profile_store.get_base_dir())
+            cf_abs = os.path.abspath(cache_file)
+            if os.path.commonpath([root_dir, cf_abs]) != root_dir:
+                return ("", True)
+        except Exception:
+            return ("", True)
+
+    try:
+        active_rid = _profile_store.get_active_role_id(base_dir=base_dir)
+        if not active_rid:
+            return ("", True)
+        is_primary = bool(_profile_store.is_primary_profile(base_dir=base_dir))
+        return (active_rid, is_primary)
+    except Exception:
+        return ("", True)
+
+
 def _parse_log_file_incremental(
     file_path: str,
     day_start: datetime.datetime,
     day_end: datetime.datetime,
     prev_entry: Optional[Dict[str, Any]] = None,
+    *,
+    target_role_id: str = "",
+    is_primary_active: bool = True,
 ) -> Dict[str, Any]:
-    """流式增量解析单个日志文件中落在 [day_start, day_end) 内的日常事件。"""
+    """流式增量解析单个日志文件中落在 [day_start, day_end) 内的日常事件（支持同日/同日志多账号隔离）。"""
     st = os.stat(file_path)
     file_size = st.st_size
     mtime_ns = st.st_mtime_ns
     ref_dt = datetime.datetime.fromtimestamp(st.st_mtime)
 
+    role_filter_sig = f"{target_role_id}|{1 if is_primary_active else 0}"
     prev_summary = prev_entry.get("summary") if isinstance(prev_entry, dict) else None
     has_eid_field = isinstance(prev_summary, dict) and isinstance(prev_summary.get("note_borrowed_eids"), list)
+    same_role_sig = (
+        isinstance(prev_entry, dict)
+        and prev_entry.get("role_filter_sig") == role_filter_sig
+        and isinstance(prev_entry.get("cur_role_id"), str)
+    )
 
     if (
         prev_entry
         and prev_entry.get("size") == file_size
         and prev_entry.get("mtime_ns") == mtime_ns
         and has_eid_field
+        and same_role_sig
     ):
         return prev_entry
 
@@ -271,10 +342,12 @@ def _parse_log_file_incremental(
     summary = _empty_file_summary()
     pending_manual: Optional[Dict[str, Any]] = None
     last_auto_preview: Optional[Dict[str, Any]] = None
+    role_tracker = _RoleIdentityTracker() if (target_role_id and _RoleIdentityTracker is not None) else None
 
     if (
         prev_entry
         and has_eid_field
+        and same_role_sig
         and isinstance(prev_entry.get("offset"), int)
         and 0 < prev_entry["offset"] <= file_size
     ):
@@ -286,12 +359,26 @@ def _parse_log_file_incremental(
             pending_manual = dict(prev_entry["pending_manual"])
         if isinstance(prev_entry.get("last_auto_preview"), dict):
             last_auto_preview = dict(prev_entry["last_auto_preview"])
+        if role_tracker is not None:
+            role_tracker.role_id = str(prev_entry.get("cur_role_id") or "")
+            role_tracker.uid = str(prev_entry.get("cur_uid") or "")
 
     active_block: Optional[Dict[str, Any]] = None
+    role_pending_start_pos: Optional[int] = None
     committed_offset = start_offset
+
+    def _belongs_to_target() -> bool:
+        if not target_role_id or role_tracker is None:
+            return True
+        cur_rid = role_tracker.role_id
+        if cur_rid:
+            return cur_rid == target_role_id
+        return bool(is_primary_active)
 
     def _flush_block(blk: Dict[str, Any]) -> None:
         nonlocal pending_manual, last_auto_preview
+        if not _belongs_to_target():
+            return
         direction = blk["direction"]
         proto = blk["proto"]
         ts_epoch = blk["ts_epoch"]
@@ -374,36 +461,59 @@ def _parse_log_file_incremental(
         if start_offset > 0:
             fp.seek(start_offset)
         while True:
+            line_start_pos = fp.tell()
             raw_line = fp.readline()
             if not raw_line:
                 break
 
+            decoded_line: Optional[str] = None
             if active_block is not None:
-                line = raw_line.decode("utf-8", errors="ignore")
-                stripped = line.strip()
+                decoded_line = raw_line.decode("utf-8", errors="ignore")
+                stripped = decoded_line.strip()
                 if stripped.startswith("}"):
-                    active_block["lines"].append(line)
+                    active_block["lines"].append(decoded_line)
                     _flush_block(active_block)
                     active_block = None
                     committed_offset = fp.tell()
                     continue
-                if stripped.startswith("UnityEngine") or (line.startswith("[") and _TS_RE.match(line)):
+                if stripped.startswith("UnityEngine") or (decoded_line.startswith("[") and _TS_RE.match(decoded_line)):
                     _flush_block(active_block)
                     active_block = None
-                    # 继续检查当前行是否是新的协议头
+                    # 继续检查当前行是否是新的协议头或登录身份行
                 else:
-                    active_block["lines"].append(line)
+                    active_block["lines"].append(decoded_line)
                     if len(active_block["lines"]) >= 40:
                         _flush_block(active_block)
                         active_block = None
                         committed_offset = fp.tell()
                     continue
 
+            # 同日/同日志多账号身份追踪（不受 [NETWORK] 跳过影响，覆盖 cs_choose_role / sc_enter_game / CommitEvent）
+            if role_tracker is not None and (
+                role_tracker._pending_kind is not None
+                or b"cs_choose_role" in raw_line
+                or b"sc_enter_game" in raw_line
+                or b"CommitEvent" in raw_line
+            ):
+                if decoded_line is None:
+                    decoded_line = raw_line.decode("utf-8", errors="ignore")
+                prev_rid = role_tracker.role_id
+                was_pending = role_tracker._pending_kind is not None
+                role_tracker.feed_line(decoded_line)
+                if not was_pending and role_tracker._pending_kind is not None:
+                    role_pending_start_pos = line_start_pos
+                elif role_tracker._pending_kind is None:
+                    role_pending_start_pos = None
+                if role_tracker.role_id != prev_rid and prev_rid:
+                    # 同一日志中发生真实切号时立即清空挂起的开局/自动预览借用请求，杜绝跨号串配额
+                    pending_manual = None
+                    last_auto_preview = None
+
             # 字节级快速跳过无关行（避免对海量日志逐行 UTF-8 解码）
             if b"[NETWORK]" not in raw_line:
                 continue
 
-            line = raw_line.decode("utf-8", errors="ignore")
+            line = decoded_line if decoded_line is not None else raw_line.decode("utf-8", errors="ignore")
             m_proto = _NETWORK_PROTO_RE.search(line)
             if not m_proto:
                 continue
@@ -430,7 +540,7 @@ def _parse_log_file_incremental(
                 "ts_epoch": dt.timestamp(),
                 "in_day": day_start <= dt < day_end,
                 "lines": [line],
-                "start_pos": line_end_pos - len(raw_line),
+                "start_pos": line_start_pos,
             }
             # 单行完整表（如 `{challenge_count = 5}` 或 `nil` 或 `{}`）直接结束
             after_proto = line[m_proto.end():]
@@ -440,9 +550,11 @@ def _parse_log_file_incremental(
             else:
                 active_block = blk
 
-        # 如果文件末尾正好停在一个未闭合的多行块上，不推进 committed_offset，下次写入补全后再读
+        # 如果文件末尾正好停在一个未闭合的多行块或登录块上，不推进 committed_offset，下次写入补全后再读
         if active_block is not None:
             committed_offset = active_block["start_pos"]
+        elif role_tracker is not None and role_tracker._pending_kind is not None and role_pending_start_pos is not None:
+            committed_offset = role_pending_start_pos
         else:
             committed_offset = fp.tell()
 
@@ -450,6 +562,9 @@ def _parse_log_file_incremental(
         "size": file_size,
         "mtime_ns": mtime_ns,
         "offset": committed_offset,
+        "role_filter_sig": role_filter_sig,
+        "cur_role_id": role_tracker.role_id if role_tracker is not None else "",
+        "cur_uid": role_tracker.uid if role_tracker is not None else "",
         "summary": summary,
         "pending_manual": pending_manual,
         "last_auto_preview": last_auto_preview,
@@ -637,6 +752,9 @@ def _scan_and_aggregate(
     logs_dir: Optional[str],
     cache_file: str,
     now_dt: Optional[datetime.datetime] = None,
+    *,
+    role_id: Optional[str] = None,
+    base_dir: Optional[str] = None,
 ) -> Tuple[str, float, bool, int, Dict[str, Any], Dict[str, Any], datetime.datetime]:
     now = now_dt if now_dt is not None else datetime.datetime.now()
     if now.tzinfo is not None:
@@ -644,6 +762,11 @@ def _scan_and_aggregate(
     day_key, day_start, day_end = get_game_day_bounds(now)
     cache = _load_cache(cache_file, day_key)
     file_cache: Dict[str, Any] = cache["file_cache"]
+    target_role_id, is_primary_active = _resolve_role_filter(
+        role_id=role_id,
+        base_dir=base_dir,
+        cache_file=cache_file,
+    )
 
     resolved_dir = _resolve_logs_dir(logs_dir)
     log_files = _select_candidate_logs(resolved_dir or "", day_start)
@@ -658,7 +781,14 @@ def _scan_and_aggregate(
         active_names.add(bn)
         prev = file_cache.get(bn)
         try:
-            updated = _parse_log_file_incremental(path, day_start, day_end, prev)
+            updated = _parse_log_file_incremental(
+                path,
+                day_start,
+                day_end,
+                prev,
+                target_role_id=target_role_id,
+                is_primary_active=is_primary_active,
+            )
         except OSError:
             continue
         if updated is not prev:
@@ -705,6 +835,9 @@ def get_daily_progress(
     logs_dir: Optional[str] = None,
     cache_file: str = "",
     now_dt: Optional[datetime.datetime] = None,
+    *,
+    role_id: Optional[str] = None,
+    base_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """获取当前游戏日（05:00 重置）的 4 项核心日常与借用进度。"""
     with _LOCK:
@@ -712,6 +845,8 @@ def get_daily_progress(
             logs_dir=logs_dir,
             cache_file=cache_file,
             now_dt=now_dt,
+            role_id=role_id,
+            base_dir=base_dir,
         )
         return _compose_progress_payload(
             day_key=day_key,
@@ -730,6 +865,9 @@ def adjust_daily_progress(
     logs_dir: Optional[str] = None,
     cache_file: str = "",
     now_dt: Optional[datetime.datetime] = None,
+    *,
+    role_id: Optional[str] = None,
+    base_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     手动补记/微调当日某项进度（应对手机端完成等跨设备场景），次日 05:00 自动归零。
@@ -753,6 +891,8 @@ def adjust_daily_progress(
             logs_dir=logs_dir,
             cache_file=cache_file,
             now_dt=now_dt,
+            role_id=role_id,
+            base_dir=base_dir,
         )
         overrides: Dict[str, int] = cache["manual_overrides"]
 

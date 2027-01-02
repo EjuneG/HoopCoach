@@ -100,6 +100,7 @@ class LiveLogMirror:
     ):
         self.log_dir = log_dir
         self.log_path: Optional[str] = None
+        self._log_inode: int = 0
         self.fp = None
         self._profile_base_dir: Optional[str] = profile_base_dir
         # 安全默认：仅当调用方显式开启 track_profiles=True（正式运行态）或传入隔离 profile_base_dir（单测）时，
@@ -108,6 +109,7 @@ class LiveLogMirror:
             (profile_base_dir is not None) if track_profiles is None else bool(track_profiles)
         )
         self._role_tracker = RoleIdentityTracker()
+        self._last_applied_role_id: str = ""
         self.state = lc.make_initial_state()
         self._refresh_active_profile_info()
         self._init_visual_mirror_state()
@@ -208,6 +210,7 @@ class LiveLogMirror:
 
     def close(self) -> None:
         self._partial_line = b""
+        self._log_inode = 0
         if self.fp is not None:
             try:
                 self.fp.close()
@@ -321,6 +324,7 @@ class LiveLogMirror:
         if not rid:
             return None
         rname = str(ev.get("role_name") or "").strip()
+        prev_rid = self._last_applied_role_id
         try:
             res = profile_store.record_seen_profile(
                 rid,
@@ -331,6 +335,33 @@ class LiveLogMirror:
             info = profile_store.get_active_profile_info(base_dir=self._profile_base_dir)
         except Exception:
             return None
+        self._last_applied_role_id = rid
+
+        # 同日志半途切号防护：账号真实变化或自动切号且当前已带上一局残留状态时，彻底清空前号单局态，
+        # 防止新号读档/进大厅前持续残留旧号的商店、心愿、属性、主角色与训练指令。
+        switched = bool(res.get("switched"))
+        cur_story_val = self.state.get("cur_story")
+        has_active_story = bool(
+            (isinstance(cur_story_val, dict) and bool(cur_story_val))
+            or (
+                isinstance(cur_story_val, (tuple, list))
+                and len(cur_story_val) > 0
+                and str(cur_story_val[0] or "").strip() not in ("", "unknown")
+            )
+        )
+        has_dirty_run_state = bool(
+            self.has_edu_run
+            or self.cur_main_actor_id is not None
+            or self.last_train_cmds
+            or int(self.state.get("gold") or 0) > 0
+            or bool(self.state.get("props"))
+            or bool(self.state.get("store_items"))
+            or bool(self.state.get("active_wish_tasks"))
+            or has_active_story
+        )
+        if (prev_rid and prev_rid != rid) or (switched and has_dirty_run_state):
+            self._reset_for_new_run(clear_main_actor=True)
+
         self.state["active_profile_info"] = dict(info)
         if self._track_profiles:
             try:
@@ -340,7 +371,7 @@ class LiveLogMirror:
                 )
             except Exception:
                 pass
-        if not res.get("switched"):
+        if not switched:
             return None
         display_name = str(info.get("display_name") or res.get("role_name") or rname or rid).strip()
         msg = f"已自动切换账号：{display_name}"
@@ -416,17 +447,32 @@ class LiveLogMirror:
             return True
         return (now - self._last_dir_scan_ts) >= self._dir_scan_interval
 
+    def _is_current_log_truncated_or_replaced(self) -> bool:
+        if not self.log_path or self.fp is None:
+            return False
+        try:
+            st = os.stat(self.log_path)
+            cur_pos = self.fp.tell()
+            if st.st_size < cur_pos:
+                return True
+            if self._log_inode and st.st_ino and int(st.st_ino) != self._log_inode:
+                return True
+        except OSError:
+            return False
+        return False
+
     def attach_latest(self) -> bool:
         self._last_dir_scan_ts = time.monotonic()
         self._last_dir_mtime = self._get_log_dir_mtime()
         latest = self._find_latest_log()
         if not latest:
             return False
-        if self.log_path == latest and self.fp is not None:
+        if self.log_path == latest and self.fp is not None and not self._is_current_log_truncated_or_replaced():
             return True
         self.close()
         self.log_path = latest
         self._role_tracker.reset()
+        self._last_applied_role_id = ""
         self._reset_for_new_run(clear_main_actor=True)
         self.recent_lines.clear()
         self.recent_events.clear()
@@ -442,6 +488,10 @@ class LiveLogMirror:
                     self._role_tracker._verified_names[head_rid] = head_rname
                 self._apply_role_identity_event(head_ident, record_events=False)
         self.fp = open(latest, "rb")
+        try:
+            self._log_inode = int(os.fstat(self.fp.fileno()).st_ino or 0)
+        except OSError:
+            self._log_inode = 0
         if start_off > 0:
             self.fp.seek(start_off)
             if start_off > 1:
@@ -483,6 +533,8 @@ class LiveLogMirror:
             latest = self._find_latest_log()
             if latest and latest != self.log_path:
                 self.attach_latest()
+        if self.fp is not None and self._is_current_log_truncated_or_replaced():
+            self.attach_latest()
         if not self.fp:
             return []
         batch_events: list[dict] = []

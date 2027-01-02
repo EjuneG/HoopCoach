@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+import crowd_dict
 from coach_catalogs import (
     FACILITY_STAT_TOPOLOGY,
     FIXED_STAT_BASE_W,
@@ -47,6 +48,7 @@ from .primitives import (
     resolve_gasha_extra_ps_cap,
     resolve_gasha_upgrade_tier,
     trammel_comp_increment,
+    translate_gasha_spec_to_override,
 )
 from .strategy import (
     build_lineup_talent_readers,
@@ -374,6 +376,83 @@ def calc_gashapon_dynamic_ev(
         vis_unk_short = str((eff_vis_ovr or {}).get("short") or "").strip() if isinstance(eff_vis_ovr, dict) else ""
         unk_label_u = vis_unk_short or f"{unk_upg_pfx}{tier_ico_u}未收录#{orig_cid}"
         return round(base_ev_u + mates * mate_unit_u, 1), unk_label_u, 0
+
+    # 未来未知章节（chapter_family == "other"，非 ch5/ch6/ch7）扭蛋降级：
+    # 1) 优先查云端 overlay（"other" 桶）；2) 仍未收录时返回带 `未收录#{cid}` 的中性保守 EV（绝不伪装成老剧本 '🔵蓝蛋'）。
+    if not is_blz and isinstance(state, dict) and state.get("chapter_cfg_id") not in (None, 5):
+        try:
+            other_fam = str(crowd_dict.chapter_family_from_state(state) or "").strip().lower()
+        except Exception:
+            other_fam = ""
+        if other_fam == "other":
+            orig_cid_i = int(orig_cid or 0)
+            base_cid_o, _upg_o = resolve_gasha_upgrade_tier(orig_cid_i, visual_override)
+            has_explicit_ovr = isinstance(visual_override, dict) and any(
+                (
+                    int(visual_override.get("gain", 0) or 0) > 0,
+                    int(visual_override.get("ps_gain", 0) or 0) != 0,
+                    int(visual_override.get("ps_cap_delta", 0) or 0) != 0,
+                    int(visual_override.get("instant_gold", 0) or 0) > 0,
+                    int(visual_override.get("extra_gold", 0) or 0) > 0,
+                    int(visual_override.get("sure_success_days", 0) or 0) > 0,
+                )
+            )
+            if base_cid_o not in GASHAPON_CFG_NOTES and not has_explicit_ovr:
+                ov_hit_o = None
+                try:
+                    ov_trans = visual_override.get("trans_id_list") if isinstance(visual_override, dict) else None
+                    ov_hit_o = crowd_dict.lookup_overlay_gasha_spec(
+                        orig_cid_i, chapter_family="other", trans_id_list=ov_trans
+                    )
+                except Exception:
+                    ov_hit_o = None
+
+                resolved_o = False
+                prov_short_o = ""
+                if isinstance(ov_hit_o, tuple) and len(ov_hit_o) >= 2:
+                    ov_base_o = int(ov_hit_o[0] or 0)
+                    ov_tier_o = int(ov_hit_o[1] or 0)
+                    if ov_base_o in GASHAPON_CFG_NOTES:
+                        cid = ov_base_o
+                        if ov_tier_o > 0:
+                            merged_o = dict(visual_override or {})
+                            if not merged_o.get("upgrade_tier"):
+                                merged_o["upgrade_tier"] = ov_tier_o
+                            visual_override = merged_o
+                        resolved_o = True
+                elif isinstance(ov_hit_o, dict):
+                    if ov_hit_o.get("provisional"):
+                        prov_short_o = str(ov_hit_o.get("short") or ov_hit_o.get("name") or "").strip()
+                    else:
+                        spec_ovr_o = translate_gasha_spec_to_override(ov_hit_o, orig_cid_i)
+                        if "gain" in ov_hit_o and not spec_ovr_o.get("gain"):
+                            spec_ovr_o["gain"] = int(ov_hit_o.get("gain") or 0)
+                        if isinstance(visual_override, dict) and visual_override:
+                            merged_o = dict(spec_ovr_o)
+                            merged_o.update(visual_override)
+                            spec_ovr_o = merged_o
+                        visual_override = spec_ovr_o
+                        resolved_o = True
+
+                if not resolved_o:
+                    g_bucket_o, tier_ico_o, _ = infer_blizzard_gasha_tier_bucket(price, state)
+                    prior_o = float(BLIZZARD_UNKNOWN_GASHA_PRIOR_BY_BUCKET.get(g_bucket_o, 24.0))
+                    rem_tr_o = get_remaining_trains(state)
+                    g_strat_o = strategy if isinstance(strategy, dict) and "weights" in strategy else {
+                        "weights": {"stat_base_value": {str(k): 1.0 for k in range(101, 107)}}
+                    }
+                    ev_dims_o = [
+                        calc_stat_gain_ev(
+                            k, prior_o, props, prop_max, g_strat_o, round_num=round_num, apply_1200_discount=True, rem_trains=rem_tr_o
+                        )[0]
+                        for k in range(101, 107)
+                    ]
+                    base_ev_o = sum(ev_dims_o) / 6.0
+                    open_dim_o = sum(1 for k in range(101, 107) if props.get(k, 200) < prop_max.get(k, 1600))
+                    mate_unit_o = round(10.0 * (open_dim_o / 6.0) + 1.0, 1)
+                    vis_short_o = str((visual_override or {}).get("short") or "").strip() if isinstance(visual_override, dict) else ""
+                    unk_label_o = vis_short_o or prov_short_o or f"{tier_ico_o}未收录#{orig_cid}"
+                    return round(base_ev_o + mates * mate_unit_o, 1), unk_label_o, 0
 
     if is_blz and blz_base_id is not None:
         cid = blz_base_id

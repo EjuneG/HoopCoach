@@ -1859,6 +1859,146 @@ def _get_blizzard_deferred_gift_right_text(state: Optional[dict], catalog: Optio
     return badge or "赠礼留刷店前领"
 
 
+def _get_capped_stat_manual_hint(
+    state: Optional[dict],
+    catalog: Optional[dict] = None,
+    stat_names: Optional[dict] = None,
+) -> str:
+    """
+    当商店无必买项时，检测货架上是否存在「在售、未冻结、买得起、且对应单维属性已顶满」的属性秘籍。
+    返回精简短签（如 '防守已满' / '防/运已满' / '防/运等已满'），否则返回空串。
+    """
+    if not isinstance(state, dict):
+        return ""
+    props = state.get("props")
+    prop_max = state.get("prop_max")
+    store_items = state.get("store_items")
+    if not isinstance(props, dict) or not isinstance(prop_max, dict) or not store_items:
+        return ""
+
+    snames = stat_names or get_registered_hud_callback("stat_names") or DEFAULT_STAT_NAMES
+
+    def _read_stat_int(mapping: dict, sid: int) -> int:
+        val = mapping.get(sid)
+        if val is None:
+            val = mapping.get(str(sid))
+        try:
+            return int(val or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    capped_stat_ids = {
+        sid
+        for sid in range(101, 107)
+        if _read_stat_int(prop_max, sid) > 0 and _read_stat_int(props, sid) >= _read_stat_int(prop_max, sid)
+    }
+    if not capped_stat_ids:
+        return ""
+
+    has_gold_cap = ("gold" in state and state.get("gold") is not None)
+    try:
+        gold_now = int(state.get("gold") or 0) if has_gold_cap else 0
+    except (TypeError, ValueError):
+        gold_now = 0
+
+    cat_map = catalog if catalog is not None else (get_registered_hud_callback("store_item_catalog") or {})
+    eff_cat = _get_effective_store_catalog(cat_map, state)
+
+    hit_ids: list[int] = []
+    for it in store_items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            num = int(it.get("num", 0) or 0)
+        except (TypeError, ValueError):
+            num = 0
+        if num <= 0 or bool(it.get("frozen", False)):
+            continue
+        try:
+            iid = int(it.get("id", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        meta = eff_cat.get(iid) or {}
+        if str(meta.get("cat") or "") != "stat":
+            continue
+
+        raw_price = it.get("price")
+        if raw_price is None:
+            raw_price = meta.get("orig_price", 0)
+        try:
+            price = max(0, int(raw_price or 0))
+        except (TypeError, ValueError):
+            price = 0
+        if has_gold_cap and price > gold_now:
+            continue
+
+        stat_id = 0
+        mode = str(meta.get("mode") or "")
+        if mode == "single":
+            try:
+                stat_id = int(meta.get("stat") or 0)
+            except (TypeError, ValueError):
+                stat_id = 0
+        elif not mode:
+            nm = str(meta.get("name") or it.get("name") or "")
+            if "秘籍" in nm:
+                matched = [sid for sid in range(101, 107) if str(snames.get(sid) or "") and str(snames.get(sid)) in nm]
+                if len(matched) == 1:
+                    stat_id = matched[0]
+
+        if stat_id in capped_stat_ids and stat_id not in hit_ids:
+            hit_ids.append(stat_id)
+
+    if not hit_ids:
+        return ""
+    if len(hit_ids) == 1:
+        nm1 = str(snames.get(hit_ids[0]) or "")
+        return f"{nm1}已满" if nm1 else ""
+    short_names = [str(snames.get(sid) or "")[:1] for sid in hit_ids if str(snames.get(sid) or "")]
+    if not short_names:
+        return ""
+    if len(short_names) == 2:
+        return f"{short_names[0]}/{short_names[1]}已满"
+    return f"{short_names[0]}/{short_names[1]}等已满"
+
+
+def _resolve_empty_shop_right_text(
+    state: Optional[dict],
+    *,
+    catalog: Optional[dict] = None,
+    deferred_label: str = "",
+    stat_names: Optional[dict] = None,
+    blizzard_gift_label: Optional[str] = None,
+    prefer_blizzard_gift: bool = False,
+) -> str:
+    """
+    统一收口商店无即刻必买时的短签降级链（内外胶囊与进店顶栏同源）：
+    1) 明确延期标签（留决赛前买 / 留周一买）与雪原刻意延后的 0 金赠礼（赠礼留刷店前领）；
+    2) 货架上存在买得起的满属性单维秘籍（如 '防守已满·暂无必买'）；
+    3) 默认兜底 '暂无必买'。
+    """
+    defer = str(deferred_label or "").strip()
+    blz_gift = (
+        str(blizzard_gift_label or "").strip()
+        if blizzard_gift_label is not None
+        else _get_blizzard_deferred_gift_right_text(state, catalog=catalog)
+    )
+    if prefer_blizzard_gift:
+        if blz_gift:
+            return blz_gift
+        if defer:
+            return defer
+    else:
+        if defer:
+            return defer
+        if blz_gift:
+            return blz_gift
+    capped_hint = _get_capped_stat_manual_hint(state, catalog=catalog, stat_names=stat_names)
+    if capped_hint:
+        return f"{capped_hint}·暂无必买"
+    return "暂无必买"
+
+
 def _build_stacked_shop_specs(
     shop_badge: str,
     *,
@@ -2040,8 +2180,8 @@ def _build_stacked_shop_specs(
         grouped.append(("0金·速领" if free_urgent else "0金", " / ".join(free_parts)))
 
     if not grouped:
-        fallback_txt = strip_markup_to_clean_text(shop_badge) if shop_badge else "暂无必买"
-        grouped = [("商店", fallback_txt or "暂无必买")]
+        fallback_txt = strip_markup_to_clean_text(shop_badge) if shop_badge else empty_label
+        grouped = [("商店", fallback_txt or empty_label)]
 
     out_specs: list[dict] = []
     for idx, (lbl, txt) in enumerate(grouped):
@@ -2485,8 +2625,12 @@ def _build_weekend_stacked_side_specs(
             grouped.append(("0金·速领" if free_urgent else "0金", " / ".join(free_items), "shop"))
 
         if not (pot_items or shop_items or free_items):
-            defer_lbl = _detect_weekend_deferred_shop_label(wk) or _get_blizzard_deferred_gift_right_text(state, catalog=cat_map)
-            grouped.append(("商店", defer_lbl or "暂无必买", "muted"))
+            empty_lbl = _resolve_empty_shop_right_text(
+                state,
+                catalog=cat_map,
+                deferred_label=_detect_weekend_deferred_shop_label(wk),
+            )
+            grouped.append(("商店", empty_lbl, "muted"))
 
     out_specs: list[dict] = []
     for idx, (lbl, txt, sty) in enumerate(grouped):
@@ -3097,7 +3241,11 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
             font_scale_muted=0.90,
             step_ry=0.044,
             shop_items=wd_shop_items_01,
-            empty_right=_get_blizzard_deferred_gift_right_text(state) or "暂无必买",
+            empty_right=_resolve_empty_shop_right_text(
+                state,
+                catalog=ctx.get("catalog"),
+                stat_names=ctx.get("snames"),
+            ),
         )
     has_actionable_shop_01 = _has_actionable_shop_spec(shop_specs_01)
     is_refresh_eve_01 = _is_weekday_shop_refresh_eve(state)
@@ -3526,7 +3674,11 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
             font_scale_muted=0.88,
             step_ry=0.042,
             shop_items=wd_shop_items_02,
-            empty_right=_get_blizzard_deferred_gift_right_text(state) or "暂无必买",
+            empty_right=_resolve_empty_shop_right_text(
+                state,
+                catalog=ctx.get("catalog"),
+                stat_names=ctx.get("snames"),
+            ),
         )
     pot_rescue_02 = _extract_weekday_potion_rescue_info(shop_badge) if shop_badge else None
     shield_rescue_02 = (
@@ -5957,6 +6109,13 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
                     return all_specs, f"决赛清仓｜{first_verb}{first_nm} · 共{total_qty}件"
                 return all_specs, f"决赛清仓｜{first_verb}{first_nm}"
             if int(final_gold) > 0:
+                capped_hint_final = _get_capped_stat_manual_hint(
+                    state,
+                    catalog=catalog,
+                    stat_names=ctx.get("snames"),
+                )
+                if capped_hint_final:
+                    return all_specs, f"决赛清仓｜余{int(final_gold)}金 · {capped_hint_final}"
                 return all_specs, f"决赛清仓｜余{int(final_gold)}金 · 可开赛"
             return all_specs, "决赛清仓｜已清完"
         if ordered_items:
@@ -5964,11 +6123,19 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             if total_qty > 1:
                 return all_specs, f"商店｜{first_verb}{first_nm} · 共{total_qty}件"
             return all_specs, f"商店｜{first_verb}{first_nm}"
+        blz_gift_lbl = ""
         if blz_summary.get("has_deferred_gift"):
-            return all_specs, str(blz_summary.get("deferred_gift_badge") or "商店｜赠礼留刷店前领")
-        if deferred_shop_label:
-            return all_specs, f"商店｜{deferred_shop_label}"
-        return all_specs, "商店｜暂无必买"
+            raw_blz_b = str(blz_summary.get("deferred_gift_badge") or "商店｜赠礼留刷店前领")
+            blz_gift_lbl = raw_blz_b.split("｜", 1)[1].strip() if "｜" in raw_blz_b else raw_blz_b
+        empty_store_right = _resolve_empty_shop_right_text(
+            state,
+            catalog=catalog,
+            deferred_label=deferred_shop_label,
+            stat_names=ctx.get("snames"),
+            blizzard_gift_label=blz_gift_lbl,
+            prefer_blizzard_gift=True,
+        )
+        return all_specs, f"商店｜{empty_store_right}"
 
     # 1. 终局决赛清仓（走精确背包求解，只展示当前预算下唯一最优购买组合）
     if _is_final_match_round(state):

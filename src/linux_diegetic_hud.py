@@ -5036,6 +5036,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 {
                     "chapter_cfg_id": state.get("chapter_cfg_id"),
                     "round": state.get("round"),
+                    "main_char_id": state.get("main_char_id"),
+                    "char_id": state.get("char_id"),
+                    "teammate_char_ids": list(state.get("teammate_char_ids") or ()),
                     "store_ppa": dict(state.get("store_ppa") or {}),
                     "blizzard_store_learned_map": dict(state.get("blizzard_store_learned_map") or {}),
                 },

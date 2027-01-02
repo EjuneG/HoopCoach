@@ -222,7 +222,9 @@
     "tests/test_profile_hud_and_scanners.py",
     "tests/test_profile_identity_and_archives.py",
     "tests/test_run_tests_runner.py",
-    "tests/test_wish_primitives.py"
+    "tests/test_wish_primitives.py",
+    "tests/test_unknown_season_survival.py",
+    "tests/test_cache_invalidation_invariants.py"
   ],
   "protected_rel_paths": [
     "config/hud_config.json",

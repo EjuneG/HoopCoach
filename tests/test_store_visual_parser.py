@@ -427,7 +427,7 @@ class TestStoreVisualParser(unittest.TestCase):
 
         im = _make_synthetic_store_frame(selected_slot=2, rarity="gold", with_flame_bubble=True)
         fake_ocr = _FakeStoreOcrEngine([
-            {"ok": True, "text": "拉丝昆布汁", "lines": ["拉丝昆布汁"], "confidence": 0.99},
+            {"ok": True, "text": "测试昆布汁", "lines": ["测试昆布汁"], "confidence": 0.99},
             {"ok": True, "text": "20", "lines": ["20"], "confidence": 0.999},
             {"ok": True, "text": "1", "lines": ["1"], "confidence": 0.995},
             {"ok": True, "text": "剩余:1 5020", "lines": ["剩余:1", "5020"], "confidence": 0.99},
@@ -459,7 +459,7 @@ class TestStoreVisualParser(unittest.TestCase):
         # 查表立即可用且兼容 EV 引擎的 rand_1 模式
         meta = ev_prim.get_store_item_meta(39216, st)
         self.assertIsNotNone(meta)
-        self.assertEqual(meta["name"], "拉丝昆布汁")
+        self.assertEqual(meta["name"], "测试昆布汁")
         self.assertEqual(meta["mode"], "rand_1")
         self.assertEqual(meta["gain"], 55)
         self.assertTrue(crowd_dict.is_known_probabilistic_store_item(39216, meta))
@@ -501,7 +501,7 @@ class TestStoreVisualParser(unittest.TestCase):
 
         im = _make_synthetic_store_frame(selected_slot=2, rarity="gold", with_flame_bubble=True)
         fake_ocr = _FakeStoreOcrEngine([
-            {"ok": True, "text": "拉丝昆布汁", "lines": ["拉丝昆布汁"], "confidence": 0.99},
+            {"ok": True, "text": "测试昆布汁", "lines": ["测试昆布汁"], "confidence": 0.99},
             {"ok": True, "text": "20", "lines": ["20"], "confidence": 0.999},
             {"ok": True, "text": "1", "lines": ["1"], "confidence": 0.995},
             {"ok": True, "text": "剩余:1 5020", "lines": ["剩余:1", "5020"], "confidence": 0.99},
@@ -1187,6 +1187,266 @@ class TestStoreVisualParser(unittest.TestCase):
         self.assertTrue(svp._title_collides_with_known("白神特制饮科", {"白神特制饮料"}))
         self.assertTrue(svp._title_collides_with_known("超·白神特制饮科", {"超·白神特制饮料"}))
         self.assertTrue(svp._title_collides_with_known("投射秘笈", {"投射秘籍"}))
+
+    def test_e22_multires_matrix_hidpi_titlebar_and_letterbox(self) -> None:
+        """E-2.2：1080p/1440p/4K/HiDPI 72px 标题栏/21:9 黑边/4:3/16:10 多分辨率几何定位与防二次误裁回归。"""
+        # 1) 16:9 标准三档
+        for w, h in ((1920, 1080), (2560, 1440), (3840, 2160)):
+            with self.subTest(res=f"{w}x{h}"):
+                im = _make_synthetic_store_frame(width=w, height=h, selected_slot=3, rarity="purple")
+                norm = svp.normalize_store_frame(im)
+                self.assertEqual(norm.size, (w, h))
+                ok_p, _, _ = svp.detect_detail_panel_open(norm)
+                self.assertTrue(ok_p)
+                det = svp.detect_store_selected_slot(norm)
+                self.assertTrue(det["ok"], det)
+                self.assertEqual(det["slot_idx"], 3)
+
+        # 2) HiDPI 72px 标题栏（含客户区顶部暗带防 normalize_game_frame 二次误裁）
+        for w, h in ((1600, 900), (1920, 1080)):
+            with self.subTest(hidpi=f"{w}x{h}+72"):
+                im = _make_synthetic_store_frame(width=w, height=h, titlebar_px=72, selected_slot=1, rarity="gold")
+                draw = ImageDraw.Draw(im)
+                # 客户区顶部铺设 40px 暗带，若误二次裁切会破坏尺寸与选框纵坐标
+                draw.rectangle([0, 72, w, 112], fill=(8, 8, 10))
+                norm = svp.normalize_store_frame(im)
+                self.assertEqual(norm.size, (w, h))
+                ok_p, _, _ = svp.detect_detail_panel_open(norm)
+                self.assertTrue(ok_p)
+                det = svp.detect_store_selected_slot(norm)
+                self.assertTrue(det["ok"], det)
+                self.assertEqual(det["slot_idx"], 1)
+
+        # 3) 21:9 黑边（2560x1080 内嵌 1920x1080）
+        inner_21_9 = _make_synthetic_store_frame(width=1920, height=1080, selected_slot=5, rarity="blue")
+        canvas_21_9 = Image.new("RGB", (2560, 1080), (0, 0, 0))
+        canvas_21_9.paste(inner_21_9, (320, 0))
+        norm_21_9 = svp.normalize_store_frame(canvas_21_9)
+        self.assertEqual(norm_21_9.size, (1920, 1080))
+        self.assertTrue(svp.detect_detail_panel_open(norm_21_9)[0])
+        det_21_9 = svp.detect_store_selected_slot(norm_21_9)
+        self.assertTrue(det_21_9["ok"], det_21_9)
+        self.assertEqual(det_21_9["slot_idx"], 5)
+
+        # 4) 4:3（1280x960）与 16:10（1280x800 / 1440x900）对称留边（黑边 & 非黑边均不误作标题栏裁切）
+        for w, h, gw, gh, bg in (
+            (1280, 960, 1280, 720, (0, 0, 0)),
+            (1280, 960, 1280, 720, (65, 92, 128)),
+            (1280, 800, 1280, 720, (0, 0, 0)),
+            (1280, 800, 1280, 720, (65, 92, 128)),
+            (1440, 900, 1440, 810, (0, 0, 0)),
+        ):
+            with self.subTest(narrow=f"{w}x{h}", bg=bg):
+                inner_n = _make_synthetic_store_frame(width=gw, height=gh, selected_slot=4, rarity="purple")
+                canvas_n = Image.new("RGB", (w, h), bg)
+                canvas_n.paste(inner_n, (0, (h - gh) // 2))
+                norm_n = svp.normalize_store_frame(canvas_n)
+                self.assertTrue(svp.detect_detail_panel_open(norm_n)[0])
+                det_n = svp.detect_store_selected_slot(norm_n)
+                self.assertTrue(det_n["ok"], det_n)
+                self.assertEqual(det_n["slot_idx"], 4)
+
+    def test_e22_zero_conf_noise_and_foreground_verified_gates(self) -> None:
+        """E-2.2：纯噪声/无黄框 0 OCR、0 置信度标题禁绕过 0.85 门禁、双前台校验与 foreground_verified=False 禁报。"""
+        st = esm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["round"] = 22
+        st["store_items"] = [{"id": 39301, "num": 1, "price": 50, "orig_price": 50, "frozen": False}]
+        shelf_sig = svp.compute_store_shelf_signature(st)
+
+        # 1) 纯噪声图与无黄框图 -> 0 OCR 调用
+        noise_bytes = bytes((i * 73 + 19) % 256 for i in range(1280 * 720 * 3))
+        noise_img = Image.frombytes("RGB", (1280, 720), noise_bytes)
+        ocr_zero = _FakeStoreOcrEngine([])
+        res_noise = svp.parse_store_detail_frame(noise_img, store_items=st["store_items"], state=st, ocr_engine=ocr_zero)
+        self.assertFalse(res_noise["ok"])
+        self.assertEqual(ocr_zero.calls, 0)
+
+        no_box_img = _make_synthetic_store_frame(selected_slot=None)
+        res_nobox = svp.parse_store_detail_frame(no_box_img, store_items=st["store_items"], state=st, ocr_engine=ocr_zero)
+        self.assertFalse(res_nobox["ok"])
+        self.assertEqual(res_nobox["reason"], "no_selected_slot")
+        self.assertEqual(ocr_zero.calls, 0)
+
+        # 2) 标题 confidence=0.0 混高置信度 desc/price=0.95 -> 综合置信度必须为 0.0 且禁报 store_ocr
+        im = _make_synthetic_store_frame(selected_slot=0, rarity="gold", with_flame_bubble=False)
+        fake_ocr_zero_title = _FakeStoreOcrEngine([
+            {"ok": True, "text": "极光清饮", "lines": ["极光清饮"], "confidence": 0.0},
+            {"ok": True, "text": "50", "lines": ["50"], "confidence": 0.95},
+            {"ok": True, "text": "1", "lines": ["1"], "confidence": 0.95},
+            {"ok": True, "text": "剩余:1 50", "lines": ["剩余:1", "50"], "confidence": 0.95},
+            {"ok": True, "text": "投射+45", "lines": ["投射+45"], "confidence": 0.95},
+        ])
+        res_zt = svp.parse_store_detail_frame(im, store_items=st["store_items"], state=st, ocr_engine=fake_ocr_zero_title)
+        self.assertTrue(res_zt["ok"], res_zt)
+        self.assertEqual(res_zt["learned_entry"]["confidence"], 0.0)
+        app_zt = svp.apply_visual_store_detail_to_state(st, res_zt["learned_entry"], expected_shelf_sig=shelf_sig)
+        self.assertTrue(app_zt["applied"])
+        self.assertFalse(app_zt["emitted_crowd"])
+        self.assertFalse(st.get("_crowd_events"))
+
+        # 3) foreground_verified=False（参数或 entry 内）严禁 emit store_ocr
+        st_fg = esm.make_initial_state()
+        st_fg["chapter_cfg_id"] = 6
+        st_fg["round"] = 22
+        st_fg["store_items"] = [{"id": 39302, "num": 1, "price": 50, "orig_price": 50, "frozen": False}]
+        good_entry = {
+            "item_id": 39302,
+            "name": "极光特饮",
+            "cat": "stat",
+            "mode": "single",
+            "stat": 101,
+            "gain": 45,
+            "orig_price": 50,
+            "confidence": 0.97,
+            "approx": False,
+            "reason": "single_stat",
+            "foreground_verified": False,
+        }
+        r_fg_entry = svp.apply_visual_store_detail_to_state(st_fg, good_entry)
+        self.assertTrue(r_fg_entry["applied"])
+        self.assertFalse(r_fg_entry["emitted_crowd"])
+        r_fg_kw = svp.apply_visual_store_detail_to_state(
+            st_fg, {**good_entry, "foreground_verified": True}, foreground_verified=False
+        )
+        self.assertFalse(r_fg_kw["emitted_crowd"])
+
+        # 4) 控制器抓帧前 True、抓帧后 False（切窗瞬间）直接跳过 OCR 并记录 foreground_verified=False
+        st_dfg = esm.make_initial_state()
+        st_dfg["chapter_cfg_id"] = 6
+        st_dfg["round"] = 22
+        st_dfg["store_items"] = [{"id": 39303, "num": 1, "price": 50, "orig_price": 50, "frozen": False}]
+        fg_seq = iter([True, False, False, False])
+        done_dfg = threading.Event()
+        fin_dfg: dict = {}
+        ocr_should_not_run = _FakeStoreOcrEngine([])
+        ctrl_dfg = svp.StoreDetailAutoCaptureController(
+            is_still_pending=lambda _s: True,
+            get_parse_context=lambda _s: (st_dfg["store_items"], st_dfg),
+            capture_fn=lambda: im,
+            ocr_engine=ocr_should_not_run,
+            is_foreground_fn=lambda: next(fg_seq, False),
+            on_finished=lambda _s, m: (fin_dfg.update(m), done_dfg.set()),
+            initial_delay_sec=0.0,
+            poll_interval_sec=0.02,
+            max_polls=2,
+        )
+        self.assertTrue(ctrl_dfg.schedule_if_needed(svp.compute_store_shelf_signature(st_dfg)))
+        self.assertTrue(done_dfg.wait(2.0))
+        self.assertEqual(ocr_should_not_run.calls, 0)
+        self.assertEqual(fin_dfg.get("reason"), "not_foreground")
+        self.assertIs(fin_dfg.get("foreground_verified"), False)
+        ctrl_dfg.close()
+
+    def test_e22_known_ghost_generalization_shirakami_1045_and_robustness(self) -> None:
+        """E-2.2：非白神已知商品离架残影拦截、双端白神 1045 透传、[50,2] 噪点与无火焰泡独立 +25 防护。"""
+        import coach_catalogs as cc
+
+        # 1) 雪原/ch5 静态词典唯一原名与学习表已学（非当前待学）均纳入精确残影层，不混入在架模糊防撞池
+        sample_blz_id, sample_blz_meta = 31216, cc.BLIZZARD_STORE_ITEM_CATALOG[31216]
+        st_b = esm.make_initial_state()
+        st_b["chapter_cfg_id"] = 6
+        st_b["store_items"] = [{"id": 39309, "num": 1, "price": 50, "orig_price": 50, "frozen": False}]
+        st_b["blizzard_store_learned_map"] = {
+            39308: {"item_id": 39308, "name": "已买空旧品", "cat": "stat", "mode": "single", "stat": 101, "gain": 30},
+            39307: {"item_id": 39307, "name": "奇妙投射秘籍++", "cat": "stat", "mode": "single", "stat": 101, "gain": 60},
+        }
+        unk_b, kn_b = svp.collect_unknown_buyable_store_items(st_b["store_items"], st_b)
+        exact_b = svp.collect_off_shelf_known_store_names(st_b, unknown_ids={it["id"] for it in unk_b})
+        self.assertEqual([it["id"] for it in unk_b], [39309])
+        # 离架唯一品进 exact_known_names，不污染在架模糊 known_names
+        self.assertNotIn(svp._norm_name_for_compare(sample_blz_meta["name"]), kn_b)
+        self.assertIn(svp._norm_name_for_compare(sample_blz_meta["name"]), exact_b)
+        self.assertIn(svp._norm_name_for_compare("已买空旧品"), exact_b)
+        # 多 ID 共用同名（神秘补给箱/豪华补给箱/买5赠礼）不从离架静态表盲加，防误杀同系列新 ID
+        self.assertNotIn(svp._norm_name_for_compare("神秘补给箱"), exact_b)
+        self.assertNotIn(svp._norm_name_for_compare("豪华补给箱"), exact_b)
+        # 精确离架残影必须拦截
+        for ghost_title in (sample_blz_meta["name"], "已买空旧品"):
+            m_ghost = svp.match_store_detail_to_unknown_item(
+                title=ghost_title,
+                unit_price=50,
+                unknown_items=unk_b,
+                known_names=kn_b,
+                exact_known_names=exact_b,
+            )
+            self.assertFalse(m_ghost["ok"], ghost_title)
+            self.assertEqual(m_ghost["reason"], "selected_known_item")
+        # 阶梯变体与离架形近新品（4字差1字、8字六维系列差2字、罗马数字高阶）均绝不被离架表误杀
+        for legit_new_title in (
+            "超·" + str(sample_blz_meta["name"]),
+            "酸味饮料",
+            "新星弹跳秘籍++",
+        ):
+            m_legit = svp.match_store_detail_to_unknown_item(
+                title=legit_new_title,
+                unit_price=50,
+                unknown_items=unk_b,
+                known_names=kn_b,
+                exact_known_names=exact_b,
+            )
+            self.assertTrue(m_legit["ok"], f"title={legit_new_title} res={m_legit}")
+        # 即使学习表已录入 8 字系列首件「奇妙投射秘籍++」，同系列未知新品（非静态已知）亦绝不被模糊误杀
+        m_series = svp.match_store_detail_to_unknown_item(
+            title="奇妙护框秘籍++",
+            unit_price=50,
+            unknown_items=unk_b,
+            known_names=kn_b,
+            exact_known_names=exact_b,
+        )
+        self.assertTrue(m_series["ok"], f"res={m_series}")
+
+        # 2) 双端 `_get_store_parse_ctx` 均透传白神阵容三字段，且 main_char_id/char_id/teammate_char_ids=1045 生效
+        for rel_path in ("src/win_launcher.py", "src/linux_diegetic_hud.py"):
+            with open(os.path.join(ROOT, rel_path), "r", encoding="utf-8") as f:
+                src_txt = f.read()
+            idx = src_txt.find("def _get_store_parse_ctx" if "win_launcher" in rel_path else "def _get_linux_store_parse_ctx")
+            self.assertGreater(idx, 0, rel_path)
+            snippet = src_txt[idx : idx + 1000]
+            for field in ('"main_char_id"', '"char_id"', '"teammate_char_ids"'):
+                self.assertIn(field, snippet, f"{rel_path} missing {field}")
+        for key, val in (("main_char_id", 1045), ("char_id", 1045), ("teammate_char_ids", [1045])):
+            st_s = esm.make_initial_state()
+            st_s[key] = val
+            self.assertTrue(svp._state_has_shirakami(st_s))
+
+        # 3) `[50, 2]` 尾随极小噪点防误绑，但合法 `0` 金折免保留
+        self.assertEqual(
+            svp.parse_slot_bottom_ocr(["剩余:1", "50", "2"], expected_unit_price=None),
+            {"stock": 1, "orig_price": None, "slot_price": 50},
+        )
+        self.assertEqual(
+            svp.parse_slot_bottom_ocr(["剩余:1", "50", "2"], expected_unit_price=20),
+            {"stock": 1, "orig_price": None, "slot_price": None},
+        )
+        self.assertEqual(
+            svp.parse_slot_bottom_ocr(["剩余:1", "50", "0"], expected_unit_price=None),
+            {"stock": 1, "orig_price": 50, "slot_price": 0},
+        )
+
+        # 4) 独立行 `+25` 仅在 `has_ppa_bubble_color is not False` 时按火焰泡吞并
+        p_no_flame = svp.parse_store_detail_text(
+            "清凉果茶",
+            ["随机一个属性+30~80", "+25"],
+            store_ppa={4: 83},
+            has_ppa_bubble_color=False,
+        )
+        self.assertTrue(p_no_flame["ok"])
+        self.assertIsNone(p_no_flame["ppa_bubble_val"])
+        self.assertIn("+25", p_no_flame["desc"])
+        p_with_flame = svp.parse_store_detail_text(
+            "清凉果茶",
+            ["随机一个属性+30~80", "+25"],
+            store_ppa={4: 83},
+            has_ppa_bubble_color=True,
+        )
+        self.assertTrue(p_with_flame["ok"])
+        self.assertEqual(p_with_flame["ppa_bubble_val"], 25)
+
+        # 5) 污标题兜底与 crowd_dict 对齐（识卡中 / #30319 / 长度 25..40）
+        for s_bad in ("识卡中", "#30319", "a" * 41):
+            self.assertTrue(svp._is_polluted_title(s_bad), s_bad)
+            self.assertTrue(crowd_dict.is_polluted_store_ocr_title(s_bad), s_bad)
 
 
 if __name__ == "__main__":

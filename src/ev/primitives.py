@@ -99,6 +99,34 @@ def _lookup_local_learned_store_item(iid: int, state: Optional[dict], chapter_fa
     return _adapt_dynamic_store_meta(entry)
 
 
+def _resolve_non_blizzard_chapter_family(state: Optional[dict]) -> str:
+    """将非雪原章节归一化为 crowd_dict 剧本族（'ch5' / 'other'）。"""
+    if not isinstance(state, dict):
+        return "ch5"
+    try:
+        fam = str(crowd_dict.chapter_family_from_state(state) or "").strip().lower()
+        if fam:
+            return fam
+    except Exception:
+        pass
+    try:
+        ch_id = int(state.get("chapter_cfg_id", 5) or 5)
+    except (TypeError, ValueError):
+        return "ch5"
+    return "ch5" if ch_id == 5 else "other"
+
+
+def _lookup_overlay_store_item_safe(iid_i: int, chapter_family: str) -> Optional[dict]:
+    """查询公共词典商店 overlay（支持 blizzard / ch5 / other 桶），异常静默返回 None。"""
+    try:
+        ov = crowd_dict.lookup_overlay_store_item(iid_i, chapter_family)
+        if ov is not None:
+            return _adapt_dynamic_store_meta(ov)
+    except Exception:
+        return None
+    return None
+
+
 def get_store_item_meta(iid: int, state: Optional[dict] = None) -> Optional[dict]:
     """
     按剧本隔离读取商店道具目录（硬锁只补未知、绝不覆写静态表）：
@@ -109,25 +137,28 @@ def get_store_item_meta(iid: int, state: Optional[dict] = None) -> Optional[dict
         meta = BLIZZARD_STORE_ITEM_CATALOG.get(iid_i)
         if meta is not None:
             return meta
-        try:
-            ov = crowd_dict.lookup_overlay_store_item(iid_i, "blizzard")
-            if ov is not None:
-                return _adapt_dynamic_store_meta(ov)
-        except Exception:
-            pass
+        ov = _lookup_overlay_store_item_safe(iid_i, "blizzard")
+        if ov is not None:
+            return ov
         return _lookup_local_learned_store_item(iid_i, state, "blizzard")
+    # 热路径快速分支：常规 ch5（或未传 state）直接 O(1) 命中静态表，避免周末 DP 热循环频繁归一化剧本族
+    raw_ch = state.get("chapter_cfg_id") if isinstance(state, dict) else None
+    is_future_other = raw_ch is not None and raw_ch != 5
+    if is_future_other and (30000 <= iid_i <= 39999):
+        fam_o = _resolve_non_blizzard_chapter_family(state)
+        if fam_o == "other":
+            ov = _lookup_overlay_store_item_safe(iid_i, "other")
+            if ov is not None:
+                return ov
+            return _lookup_local_learned_store_item(iid_i, state, "other")
     meta = STORE_ITEM_CATALOG.get(iid_i)
     if meta is not None:
         return meta
-    if state is None or int(state.get("chapter_cfg_id", 5) or 5) == 5:
-        try:
-            ov = crowd_dict.lookup_overlay_store_item(iid_i, "ch5")
-            if ov is not None:
-                return _adapt_dynamic_store_meta(ov)
-        except Exception:
-            pass
-        return _lookup_local_learned_store_item(iid_i, state, "ch5")
-    return _lookup_local_learned_store_item(iid_i, state, "")
+    fam = _resolve_non_blizzard_chapter_family(state) if is_future_other else "ch5"
+    ov = _lookup_overlay_store_item_safe(iid_i, fam)
+    if ov is not None:
+        return ov
+    return _lookup_local_learned_store_item(iid_i, state, fam)
 
 
 def clean_store_item_display_name(name: str) -> str:

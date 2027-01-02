@@ -1341,5 +1341,188 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         self.assertNotIn("base_cfg_id", evs[0])
 
 
+class TestGachaVisualGuardsE22(unittest.TestCase):
+    """E-2.2：多分辨率几何、价格冲突硬拦、连抽双前台校验、雪原 303xx 升阶与源头纵深防御纯合成回归。"""
+
+    def test_compute_three_card_boxes_multires_matrix(self) -> None:
+        cases = (
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (2560, 1080),
+            (1280, 960),
+            (1280, 800),
+            (1440, 900),
+        )
+        for w, h in cases:
+            with self.subTest(res=f"{w}x{h}"):
+                boxes = gvp._compute_three_card_boxes(w, h)
+                self.assertEqual(len(boxes), 3)
+                for x1, y1, x2, y2 in boxes:
+                    self.assertGreaterEqual(x1, 0)
+                    self.assertGreaterEqual(y1, 0)
+                    self.assertLessEqual(x2, w)
+                    self.assertLessEqual(y2, h)
+                    self.assertGreater(x2 - x1, 0)
+                    self.assertGreater(y2 - y1, 0)
+                # 左右不重叠且三卡宽高一致
+                self.assertLess(boxes[0][2], boxes[1][0])
+                self.assertLess(boxes[1][2], boxes[2][0])
+                widths = [bx[2] - bx[0] for bx in boxes]
+                heights = [bx[3] - bx[1] for bx in boxes]
+                self.assertLessEqual(max(widths) - min(widths), 1)
+                self.assertEqual(len(set(heights)), 1)
+                # 窄屏（4:3 / 16:10）保持 16:9 居中比例且外侧卡留白不裁边
+                if (w / float(h)) < (16.0 / 9.0) - 1e-4:
+                    self.assertGreater(boxes[0][0], 0)
+                    self.assertLess(boxes[2][2], w)
+                    aspect = widths[1] / float(heights[1])
+                    self.assertAlmostEqual(aspect, 0.410 / 0.560, delta=0.02)
+
+    def test_price_mismatch_blocks_bind_and_gasha_ocr(self) -> None:
+        img = Image.new("RGB", (1280, 720), (242, 244, 248))
+
+        class _WrongPriceOcr:
+            def recognize_text(self, _crop, single_line: bool = False):
+                return {"ok": True, "lines": ["推荐属性+", "主力两项推荐属性各+24 +12", "100"]}
+
+        st = sm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 30055, "price": 80, "mates": 0},
+            {"idx": 2, "cfg_id": 30001, "price": 60, "mates": 0},
+            {"idx": 3, "cfg_id": 30004, "price": 60, "mates": 0},
+        ]
+        res = gvp.parse_blizzard_unknown_gacha_frame(
+            img,
+            base_pool=st["gashapon_list"],
+            target_slots={1},
+            ocr_engine=_WrongPriceOcr(),
+            foreground_verified=True,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["resolved_by_idx"], {})
+        self.assertEqual(res["card_observations_by_idx"], {})
+        self.assertEqual(res["cards"][0]["reason"], "price_mismatch")
+        self.assertFalse(res["cards"][0]["price_aligned"])
+        self.assertTrue(res["cards"][0]["price_mismatch"])
+
+        # 直接喂入 price_aligned=False 给 apply 函数也必须严禁本地绑定与上报 gasha_ocr
+        applied = gvp.apply_visual_blizzard_unknown_gacha_to_state(
+            st,
+            {
+                1: {
+                    "orig_cfg_id": 30055,
+                    "base_cfg_id": 1126,
+                    "price_aligned": False,
+                    "title": "推荐属性+",
+                    "reason": "recommended_two_stats",
+                    "confidence": 0.96,
+                    "foreground_verified": True,
+                }
+            },
+        )
+        self.assertFalse(applied)
+        self.assertNotIn(30055, st.get("blizzard_gasha_learned_map") or {})
+        self.assertFalse([e for e in (st.get("_crowd_events") or []) if e.get("type") == "gasha_ocr"])
+
+    def test_chain_controller_double_foreground_guard(self) -> None:
+        white_cards = Image.new("RGB", (1280, 720), (245, 245, 245))
+        diags: list[dict] = []
+        ocr_calls = {"n": 0}
+        fg_seq = iter([True, False, False, False])
+        done_ev = threading.Event()
+
+        class _NoCallOcr:
+            def recognize_text(self, _crop, single_line: bool = False):
+                ocr_calls["n"] += 1
+                return {"ok": True, "lines": ["弹跳专注", "消耗所有精力，训练主力获得弹跳+48", "60"]}
+
+        def _on_diag(d: dict) -> None:
+            diags.append(d)
+            if len(diags) >= 2:
+                done_ev.set()
+
+        ctrl = gvp.GachaChainAutoCaptureController(
+            on_diag=_on_diag,
+            is_event_still_pending=lambda _s: True,
+            get_parse_context=lambda _s: (
+                [
+                    {"idx": 1, "cfg_id": 30140, "price": 60, "mates": 0},
+                    {"idx": 2, "cfg_id": 30311, "price": 80, "mates": 0},
+                    {"idx": 3, "cfg_id": 30056, "price": 100, "mates": 0},
+                ],
+                {3},
+            ),
+            capture_fn=lambda: white_cards,
+            is_foreground_fn=lambda: next(fg_seq, False),
+            ocr_engine=_NoCallOcr(),
+            initial_delay_sec=0.0,
+            retry_delay_sec=0.01,
+            max_attempts=2,
+            stale_probe_attempts=0,
+        )
+        try:
+            self.assertTrue(ctrl.trigger_for_event(77))
+            self.assertTrue(done_ev.wait(timeout=2.0))
+            self.assertEqual(ocr_calls["n"], 0)
+            self.assertTrue(all(d.get("reason") == "not_foreground" for d in diags))
+        finally:
+            ctrl.close()
+
+    def test_apply_blizzard_unknown_source_blocks_exclusive_and_polluted(self) -> None:
+        st = sm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 30320, "price": 100, "mates": 0},
+            {"idx": 2, "cfg_id": 30055, "price": 80, "mates": 0},
+            {"idx": 3, "cfg_id": 30056, "price": 80, "mates": 0},
+        ]
+        applied = gvp.apply_visual_blizzard_unknown_gacha_to_state(
+            st,
+            {
+                1: {
+                    "orig_cfg_id": 30320,
+                    "base_cfg_id": 95,
+                    "title": "小游戏强化",
+                    "reason": "minigame_boost_95_96",
+                    "confidence": 0.96,
+                    "foreground_verified": True,
+                },
+                2: {
+                    "orig_cfg_id": 30055,
+                    "base_cfg_id": 95,
+                    "title": "识卡中",
+                    "reason": "minigame_boost_95_96",
+                    "confidence": 0.96,
+                    "foreground_verified": True,
+                },
+                3: {
+                    "orig_cfg_id": 30056,
+                    "base_cfg_id": 95,
+                    "title": "#30319",
+                    "reason": "minigame_boost_95_96",
+                    "confidence": 0.96,
+                    "foreground_verified": True,
+                },
+            },
+        )
+        self.assertFalse(applied)
+        self.assertEqual(st.get("blizzard_gasha_learned_map") or {}, {})
+        self.assertEqual([e for e in (st.get("_crowd_events") or []) if e.get("type") == "gasha_ocr"], [])
+
+    def test_compose_upgraded_cfg_id_blizzard_303xx(self) -> None:
+        self.assertEqual(gvp._compose_upgraded_cfg_id(30307, 0), 30307)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(30307, 1), 30319)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(30307, 2), 30331)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(30308, 0), 30308)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(30308, 1), 30320)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(30308, 2), 30332)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(30311, 1), 30323)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(30311, 2), 30335)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(1127, 1), 11270)
+        self.assertEqual(gvp._compose_upgraded_cfg_id(1127, 2), 112700)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2021,10 +2021,12 @@ class DashboardEngine:
         """清理视觉扫描写入的临时笔记（v_*），严格保留所有游戏日志真值笔记，并刷新作战室缓存。"""
         if self._note_live_scan.get("active"):
             self.stop_note_live_scan(commit=False)
+        pool_f = _get_note_pool_file(ensure_parent=True)
         res = note_advisor.clear_visual_notes(
             bucket=bucket,
             note_id=note_id,
-            pool_file=_get_note_pool_file(ensure_parent=True),
+            pool_file=pool_f,
+            visual_cache_file=note_advisor.get_note_visual_cache_file(pool_file=pool_f),
         )
         if res.get("ok"):
             self.invalidate_caches()
@@ -3924,6 +3926,7 @@ class DashboardEngine:
             return daily_tracker.get_daily_progress(
                 logs_dir=ld,
                 cache_file=_get_daily_status_file(),
+                base_dir=_base_override(),
             )
         except Exception as exc:
             return {
@@ -3946,6 +3949,7 @@ class DashboardEngine:
                 action=action,
                 logs_dir=ld,
                 cache_file=_get_daily_status_file(ensure_parent=True),
+                base_dir=_base_override(),
             )
             return {"ok": True, "daily_progress": data}
         except ValueError as exc:
