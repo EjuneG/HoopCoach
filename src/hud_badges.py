@@ -2720,8 +2720,9 @@ def _build_ycjm02_return_to_shop_spec(
     right_text: str = "明日刷店 · 先去商店",
 ) -> dict:
     """
-    刷店前夜未清仓却点进训练界面 (ycjm02) 时的折返引导胶囊：
-    紧贴右上角「返回」按钮左侧，用警示莓红提示先退回清仓，避免顺手点训练错过刷店窗口。
+    刷店前夜未清仓却点进训练界面 (ycjm02) 时的折返提醒胶囊：
+    紧贴右上角「返回」按钮左侧，用警示莓红提醒先退回清仓；
+    同时不遮蔽训练 EV 数值（Fail-Open 降级），避免商店判定偶发误报时把玩家卡死。
     """
     back_btn = (tr_a or {}).get("back_btn") or {"rx": 0.950, "ry": 0.045}
     brx = float(back_btn.get("rx", 0.950))
@@ -2744,11 +2745,13 @@ def _has_weekday_refresh_must_buy(
     shield_rescue: Optional[dict] = None,
 ) -> bool:
     """
-    判定刷店前夜（R09 / R44）是否存在「错过必亏」的强刚需未清仓项，用于分级软化主界面/训练页门控：
-    - 强刚需（返回 True，隐藏训练 EV 并提示退回清仓）：
-      0 金免费/速领、折 0 金、买药/赌药/囤药/保体线、庇佑救训、复利与特供项（bond/facility/buff/special/gold_arb）；
+    判定刷店前夜（R09 / R44）是否存在「错过必亏」的强刚需未清仓项，用于分级软化主界面入口门控与训练页退回提醒：
+    - 强刚需（返回 True）：
+      主界面 (ycjm01) 隐藏训练入口气泡引导先逛店；若玩家仍主动进入训练页 (ycjm02)，
+      保留「↩ 退回清仓」警示胶囊但照常显示训练 EV 数值（避免误判卡死）；
+      涵盖 0 金免费/速领、折 0 金、买药/赌药/囤药/保体线、庇佑救训、复利与特供项（bond/facility/buff/special/gold_arb）；
     - 仅剩普通付费纯属性书（全部为 kind == 'stat' 且 price > 0、非折0金）：
-      返回 False（不隐藏训练 EV，仅在右上角保留商店胶囊提示，避免低 PPA 属性书锁死训练节奏）。
+      返回 False（不隐藏主界面训练入口也不弹退回清仓，仅在右上角保留商店胶囊提示）。
     """
     if pot_rescue is not None or shield_rescue is not None:
         return True
@@ -3214,7 +3217,7 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         )
         if show_train and gate_by_shop_wk_02:
             specs.append(_build_ycjm02_return_to_shop_spec(tr_a, right_text="明日刷店 · 先去商店"))
-        elif show_train:
+        if show_train:
             max_n = 3 if show_sec else 1
             for rank_i, t_item in enumerate(sat_trains[:max_n]):
                 b_coord = btns.get(str(t_item["idx"]))
@@ -3347,32 +3350,14 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
         and _has_actionable_shop_spec(shop_specs_02)
         and _has_weekday_refresh_must_buy(shop_badge, wd_shop_items_02, pot_rescue_02, shield_rescue_02)
     )
-    if clear_before_train_02:
-        if show_train:
-            if pot_rescue_02 is not None:
-                ret_right = "明日刷店 · 先赌药清仓" if pot_rescue_02.get("is_gamble") else "明日刷店 · 先买药清仓"
-            elif shield_rescue_02 is not None:
-                ret_right = "明日刷店 · 先领庇佑清仓" if shield_rescue_02.get("is_free") else "明日刷店 · 先买庇佑清仓"
-            else:
-                ret_right = "明日刷店 · 先去商店"
-            specs.append(_build_ycjm02_return_to_shop_spec(tr_a, right_text=ret_right))
-        specs.extend(shop_specs_02)
-        if not show_train:
-            if shop_badge:
-                trough_line = f"商店｜<span foreground='#E03A12'>{html.escape(strip_markup_to_clean_text(shop_badge))}</span>"
+    if show_train and clear_before_train_02:
+        if pot_rescue_02 is not None:
+            ret_right = "明日刷店 · 先赌药清仓" if pot_rescue_02.get("is_gamble") else "明日刷店 · 先买药清仓"
+        elif shield_rescue_02 is not None:
+            ret_right = "明日刷店 · 先领庇佑清仓" if shield_rescue_02.get("is_free") else "明日刷店 · 先买庇佑清仓"
         else:
-            base_trough_02 = build_weekday_trough_line(
-                state,
-                official_scored_02,
-                include_shop=False,
-                format_weekday_hud_tips_fn=ctx["format_weekday_hud_tips_fn"],
-                get_whistle_step_fn=ctx["get_whistle_step_fn"],
-                check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
-                strategy=ctx.get("strategy"),
-            )
-            ret_prefix = "<span foreground='#F03E5A' weight='bold'>明日刷店 · 退回清仓</span>"
-            trough_line = f"{ret_prefix}｜{base_trough_02}" if base_trough_02 else ret_prefix
-        return specs, trough_line
+            ret_right = "明日刷店 · 先去商店"
+        specs.append(_build_ycjm02_return_to_shop_spec(tr_a, right_text=ret_right))
 
     zf_target_02 = (
         shield_rescue_02.get("target")
@@ -3454,6 +3439,9 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
                 check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
                 strategy=ctx.get("strategy"),
             )
+        if show_train and clear_before_train_02:
+            ret_prefix = "<span foreground='#F03E5A' weight='bold'>明日刷店 · 退回清仓</span>"
+            trough_line = f"{ret_prefix}｜{trough_line}" if trough_line else ret_prefix
         return specs, trough_line
 
     if show_train and scored:
@@ -3614,6 +3602,9 @@ def _build_badges_ycjm02(ctx: dict) -> tuple[list[dict], str]:
             check_lineup_and_equip_synergy_fn=ctx["check_lineup_and_equip_synergy_fn"],
             strategy=ctx.get("strategy"),
         )
+    if show_train and clear_before_train_02:
+        ret_prefix = "<span foreground='#F03E5A' weight='bold'>明日刷店 · 退回清仓</span>"
+        trough_line = f"{ret_prefix}｜{trough_line}" if trough_line else ret_prefix
     return specs, trough_line
 
 
@@ -4326,7 +4317,7 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
             stag = (
                 "笔记继承彩蛋"
                 if is_note_egg
-                else _truncate_badge_label(strip_markup_to_clean_text(g_it.get("short_tag", "")), 16)
+                else _truncate_badge_label(strip_markup_to_clean_text(g_it.get("short_tag", "")), 20)
             )
             if r_i == 0 and can_buy and not cont_stop:
                 shown_g_idxs.add(int(g_it["idx"]))
@@ -4412,7 +4403,7 @@ def _build_badges_weekend_gashapon(ctx: dict) -> tuple[list[dict], str]:
             best_nm = (
                 "笔记继承彩蛋"
                 if best_is_note
-                else _truncate_badge_label(strip_markup_to_clean_text(best_g.get("short_tag", "")), 16)
+                else _truncate_badge_label(strip_markup_to_clean_text(best_g.get("short_tag", "")), 20)
             )
             trough_g = f"🎰连抽#{cont_step}·买{best_nm}({best_g['price']}金·净{best_net:+.0f})"
     else:

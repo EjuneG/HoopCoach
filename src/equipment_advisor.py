@@ -1627,10 +1627,35 @@ def evaluate_skill_match(eq: dict, char_obj: dict) -> dict:
     roles = set(char_obj.get("role_type") or [])
     style = char_obj.get("style", "")
     name = eq.get("name", "")
+    skill_name = str(eq.get("skill_name") or "").strip()
+
+    # 统一局外配装与局内选技的双维进攻画像口径（#77）：
+    # 若器材专属金/动作技与角色站位/出手动作严重错配（如内线扣篮 PF 带三分动作卡「千金一掷/从容一箭」），
+    # 局内实战选技会判为 mismatch（错配慎选），局外严禁继续发「本命」或通用满额加分。
+    offense_fit_info: dict = {}
+    if skill_name and char_obj.get("id"):
+        try:
+            try:
+                import skill_advisor as _sa
+            except ImportError:
+                from src import skill_advisor as _sa
+            offense_fit_info = _sa.evaluate_skill_name_offense_fit(
+                char_obj.get("id"), skill_name, skill_mode="combat"
+            )
+        except Exception:
+            offense_fit_info = {}
+    is_offense_mismatch = offense_fit_info.get("offense_fit") == "mismatch"
 
     # 1. 通用类 / SR行为卡 / R过渡件 / 未分类基础件
     if tag.startswith("通用") or tag in ("行为卡(SR)", "过渡件(R)", "待确认"):
         rarity = eq.get("rarity", "SSR")
+        if is_offense_mismatch:
+            return {
+                "active": False,
+                "score": -8.0 if rarity == "SSR" else -4.0,
+                "badge": "",
+                "warn": "",
+            }
         if rarity == "SSR":
             bonus = 18.0
             badge = "✅通用生效"
@@ -1648,6 +1673,13 @@ def evaluate_skill_match(eq: dict, char_obj: dict) -> dict:
     # 2. 角色定位专属类
     base_role = tag.split("/")[0].split("+")[0]
     if base_role in roles:
+        if is_offense_mismatch:
+            return {
+                "active": False,
+                "score": -14.0,
+                "badge": "",
+                "warn": "",
+            }
         synergy_bonus = 24.0
         badge = f"✅{base_role}本命"
         # 细分卡色/打法微调
@@ -2868,8 +2900,9 @@ def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = 
         lines.append(
             f"  #{i} [{lv_str}] {eq['name']}{v_tag} (主练:{eq['preferred_training']} | 满级三维:{eq['lv50_composite']}·{eq['stat_tier']}档 | 实战榜:{eq['community_tier']})"
         )
+        badge_prefix = f"{sev['badge']} | " if sev.get("badge") else ""
         lines.append(
-            f"     └─ {sev['badge']} | 金技『{eq['skill_name']}』：{eq['skill_summary']}" + (f" （⚠️ {v_hint}）" if needs_v else "")
+            f"     └─ {badge_prefix}金技『{eq['skill_name']}』：{eq['skill_summary']}" + (f" （⚠️ {v_hint}）" if needs_v else "")
         )
     if rec["owned_benched"]:
         lines.append("  🚫 建议本局轮休换下：")
@@ -2888,8 +2921,9 @@ def format_terminal_report(core_id: int, mode: str = "score", focus_stat: Any = 
         lines.append(
             f"  👑 #{i} {eq['name']}{v_tag} (主练:{eq['preferred_training']} | 满级属性:+{eq['lv50_stat']} 综合{eq['lv50_composite']}·{eq['stat_tier']}档 | 实战:{eq['community_tier']})"
         )
+        badge_prefix = f"{sev['badge']} | " if sev.get("badge") else ""
         lines.append(
-            f"     └─ {sev['badge']} | 金技『{eq['skill_name']}』：{eq['community_note']}" + (f" （⚠️ {v_hint}）" if needs_v else "")
+            f"     └─ {badge_prefix}金技『{eq['skill_name']}』：{eq['community_note']}" + (f" （⚠️ {v_hint}）" if needs_v else "")
         )
 
     def _fmt_compact_cards(loadout: list[dict]) -> str:

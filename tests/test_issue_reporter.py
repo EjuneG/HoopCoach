@@ -616,6 +616,128 @@ class TestDiagnosticUpgradeAndPrivacyGuards(unittest.TestCase):
                 self.assertIn("扫描/池子", report)
                 self.assertIn("跨年/mtime与字典序不一致", report)
 
+    def test_scan_diag_default_profile_is_active_primary(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pf_dir = os.path.join(tmp, "data", "profiles")
+            os.makedirs(pf_dir, exist_ok=True)
+            with open(os.path.join(pf_dir, "profiles.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "primary_role_id": "10086",
+                        "active_profile_id": "default",
+                        "auto_switch_on_login": True,
+                        "profiles": {"10086": {"role_id": "10086", "name": "秘密昵称"}},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            diag = ir.build_scan_and_pool_diagnostic(base_dir=tmp)
+            self.assertIn("profiles", diag)
+            self.assertTrue(diag["profiles"]["has_primary"])
+            self.assertTrue(diag["profiles"]["is_active_primary"])
+            self.assertEqual(diag["profiles"]["profile_count"], 1)
+
+    def test_state_snapshot_exports_enhance_gold_task_and_recent_train_history(self):
+        st = {
+            "chapter_cfg_id": 6,
+            "round": 12,
+            "exp_round": 14,
+            "ps": 82,
+            "gold": 210,
+            "season_enhance_total_lv": 210,
+            "season_enhance_total_lv_inferred": 200,
+            "active_gold_task": {
+                "id": 116,
+                "target": 650,
+                "progress": 210,
+                "left_round": 17,
+                "deadline_round": 31,
+                "status": 1,
+            },
+            "recent_train_history": [
+                {
+                    "exp_round": 12,
+                    "round": 10,
+                    "ps": 90,
+                    "gold": 180,
+                    "chosen_idx": 3,
+                    "cmds": [
+                        {"idx": i, "stat_gain": 20 + i * 5, "ps": -20, "fail_rate": 0, "sup_cnt": 1 if i == 3 else 0, "crit_cnt": 1 if i == 3 else 0, "is_mgr": False, "currency_tbl": {21: 18} if i == 3 else {}}
+                        for i in range(1, 7)
+                    ],
+                }
+            ],
+        }
+        snap = ir.build_state_snapshot(st)
+        self.assertEqual(snap.get("season_enhance_total_lv"), 210)
+        self.assertEqual(snap.get("season_enhance_total_lv_inferred"), 200)
+        self.assertEqual(snap.get("active_gold_task", {}).get("target"), 650)
+        hist = snap.get("recent_train_history")
+        self.assertIsInstance(hist, list)
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["chosen_idx"], 3)
+        self.assertEqual(len(hist[0]["cmds"]), 6)
+        self.assertEqual(hist[0]["cmds"][2]["mat"], {"21": 18})
+
+    def test_extract_recent_train_history_falls_back_to_prev_log_and_backfills_zip(self):
+        import tempfile
+        import zipfile
+
+        sample_train_log = """[01-02 08:10:00]:[INFO][EDU_MODEL] 更新育成数据    {
+  experience_round = 4,
+  round_type = 1,
+  ps = 88,
+  currency_list = { {key = 1,value = 160} },
+  train_data = {
+    train_cmds = {
+      [1] = {idx = 1,train_type = 1,fail_rate = 0,is_edu_manager = false,ps = -22,before_bonus_property_tbl = { {key = 101,value = 24} },company_supactor_tbl = {},currency_tbl = { {key = 21,value = 17} }},
+      [2] = {idx = 2,train_type = 2,fail_rate = 0,is_edu_manager = false,ps = -20,before_bonus_property_tbl = { {key = 102,value = 20} },company_supactor_tbl = {}},
+      [3] = {idx = 3,train_type = 3,fail_rate = 0,is_edu_manager = false,ps = -18,before_bonus_property_tbl = { {key = 103,value = 26} },company_supactor_tbl = {}},
+      [4] = {idx = 4,train_type = 4,fail_rate = 0,is_edu_manager = false,ps = -20,before_bonus_property_tbl = { {key = 104,value = 22} },company_supactor_tbl = {}},
+      [5] = {idx = 5,train_type = 5,fail_rate = 0,is_edu_manager = false,ps = -18,before_bonus_property_tbl = { {key = 105,value = 28} },company_supactor_tbl = {}},
+      [6] = {idx = 6,train_type = 6,fail_rate = 0,is_edu_manager = false,ps = 8,before_bonus_property_tbl = { {key = 106,value = 16} },company_supactor_tbl = {}}
+    }
+  }
+}
+[01-02 08:10:05]:[INFO][t=1000ms][f=10]    [NETWORK]    request_call:    education.cs_train    {cmd_idx = 5}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "Logs")
+            os.makedirs(log_dir, exist_ok=True)
+            prev_log = os.path.join(log_dir, "01_01___22_00_00___log.txt")
+            latest_log = os.path.join(log_dir, "01_02___09_00_00___log.txt")
+            with open(prev_log, "w", encoding="utf-8") as f:
+                f.write(sample_train_log)
+            with open(latest_log, "w", encoding="utf-8") as f:
+                f.write("[01-02 09:00:01]:[INFO][UIManager]OpenUIView ui.view.lobby.lobby_main_view\n")
+            os.utime(prev_log, (1798800000, 1798800000))
+            os.utime(latest_log, (1798850000, 1798850000))
+
+            hist = ir.extract_recent_train_history_from_log(latest_log, log_dir=log_dir, max_rounds=5)
+            self.assertEqual(len(hist), 1)
+            self.assertEqual(hist[0]["exp_round"], 4)
+            self.assertEqual(hist[0]["ps"], 88)
+            self.assertEqual(hist[0]["gold"], 160)
+            self.assertEqual(hist[0]["chosen_idx"], 5)
+            self.assertEqual(len(hist[0]["cmds"]), 6)
+
+            zpath = ir.export_diagnostic_zip(
+                {"version": "v0.36.0"},
+                log_path=latest_log,
+                log_dir=log_dir,
+                out_dir=tmp,
+                state_snapshot={"chapter_cfg_id": 6, "round": 1, "last_train_cmds": []},
+                category_key="strategy",
+                include_scan_diag=False,
+            )
+            with zipfile.ZipFile(zpath, "r") as zf:
+                snap_in_zip = json.loads(zf.read("state_snapshot.json").decode("utf-8"))
+                self.assertEqual(len(snap_in_zip.get("recent_train_history") or []), 1)
+                self.assertEqual(snap_in_zip["recent_train_history"][0]["chosen_idx"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

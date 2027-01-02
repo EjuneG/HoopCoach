@@ -837,6 +837,295 @@ def _detect_screen_and_dpi() -> tuple[str, float]:
     return res_str, dpi_scale
 
 
+def _compact_recent_train_history(raw, *, max_rounds: int = 5) -> list[dict]:
+    """将最近若干次平日 6 训面板与玩家实选压缩为超紧凑脱敏列表（单条仅核心数值，零隐私信息）。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    limit = max(1, int(max_rounds or 5))
+    out: list[dict] = []
+    for rec in list(raw)[-limit:]:
+        if not isinstance(rec, dict):
+            continue
+        raw_cmds = rec.get("cmds")
+        if not isinstance(raw_cmds, (list, tuple)) or not raw_cmds:
+            continue
+        compact_cmds: list[dict] = []
+        for cmd in raw_cmds[:6]:
+            if not isinstance(cmd, dict):
+                continue
+            row: dict = {}
+            idx_val = cmd.get("i") if "i" in cmd else cmd.get("idx")
+            if idx_val is not None and not isinstance(idx_val, bool):
+                try:
+                    row["i"] = int(idx_val)
+                except (TypeError, ValueError):
+                    pass
+            gains_raw = cmd.get("gains")
+            if "sg" in cmd and cmd.get("sg") is not None and not isinstance(cmd.get("sg"), bool):
+                try:
+                    row["sg"] = int(cmd["sg"])
+                except (TypeError, ValueError):
+                    pass
+            else:
+                sg_val = cmd.get("stat_gain") if "stat_gain" in cmd else cmd.get("total_stat_gain")
+                if isinstance(sg_val, dict):
+                    row["sg"] = sum(int(v) for v in sg_val.values() if isinstance(v, int) and not isinstance(v, bool))
+                elif sg_val is not None and not isinstance(sg_val, bool):
+                    try:
+                        row["sg"] = int(sg_val)
+                    except (TypeError, ValueError):
+                        pass
+                elif isinstance(gains_raw, dict):
+                    row["sg"] = sum(int(v) for v in gains_raw.values() if isinstance(v, int) and not isinstance(v, bool))
+            if "ps" in cmd and cmd.get("ps") is not None and not isinstance(cmd.get("ps"), bool):
+                try:
+                    row["ps"] = int(cmd["ps"])
+                except (TypeError, ValueError):
+                    pass
+            for dst, src_keys in (
+                ("fr", ("fr", "fail_rate")),
+                ("sup", ("sup", "sup_cnt", "sup_count")),
+                ("crit", ("crit", "crit_cnt", "rainbow_count")),
+            ):
+                for sk in src_keys:
+                    val = cmd.get(sk)
+                    if val is not None and not isinstance(val, bool):
+                        try:
+                            iv = int(val)
+                            if iv != 0:
+                                row[dst] = iv
+                        except (TypeError, ValueError):
+                            pass
+                        break
+            for sk in ("mgr", "is_mgr", "is_manager"):
+                if sk in cmd and cmd.get(sk) is not None:
+                    if bool(cmd.get(sk)):
+                        row["mgr"] = True
+                    break
+            for dst, src_keys in (
+                ("mat", ("mat", "currency_tbl")),
+                ("nmat", ("nmat", "npc_currency_tbl")),
+            ):
+                for sk in src_keys:
+                    tbl = cmd.get(sk)
+                    if isinstance(tbl, dict) and tbl:
+                        clean_tbl = {
+                            str(k): int(v)
+                            for k, v in tbl.items()
+                            if isinstance(v, int) and not isinstance(v, bool) and v != 0
+                        }
+                        if clean_tbl:
+                            row[dst] = clean_tbl
+                        break
+            if row:
+                compact_cmds.append(row)
+        if not compact_cmds:
+            continue
+        item: dict = {}
+        for k in ("exp_round", "round", "ps", "gold"):
+            val = rec.get(k)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    item[k] = int(val)
+                except (TypeError, ValueError):
+                    pass
+        chosen = rec.get("chosen_idx")
+        if chosen is not None and not isinstance(chosen, bool):
+            try:
+                item["chosen_idx"] = int(chosen)
+            except (TypeError, ValueError):
+                pass
+        else:
+            item["chosen_idx"] = None
+        item["cmds"] = compact_cmds
+        out.append(item)
+    return out
+
+
+def _extract_train_history_from_single_log(log_path: str, *, max_rounds: int = 5, max_scan_bytes: int = 4 * 1024 * 1024) -> list[dict]:
+    """纯只读扫描单份游戏日志尾部，提取最近若干次平日 6 训面板与玩家实选（L0 解析，零上层依赖）。"""
+    if not log_path or not os.path.isfile(log_path):
+        return []
+    try:
+        try:
+            import edu_log_parser as _elp
+        except ImportError:
+            from src import edu_log_parser as _elp
+    except Exception:
+        return []
+
+    try:
+        fsize = os.path.getsize(log_path)
+        scan_bytes = min(fsize, max(256 * 1024, int(max_scan_bytes)))
+        with open(log_path, "rb") as f:
+            if fsize > scan_bytes:
+                f.seek(fsize - scan_bytes)
+                raw = f.read(scan_bytes)
+                nl = raw.find(b"\n")
+                if nl != -1:
+                    raw = raw[nl + 1 :]
+            else:
+                raw = f.read()
+        text = raw.decode("utf-8", errors="ignore")
+    except Exception:
+        return []
+
+    re_exp_round = re.compile(r"\bexperience_round\s*=\s*(\d+)")
+    re_round_type = re.compile(r"\bround_type\s*=\s*(\d+)")
+    re_top_ps = re.compile(r"(?:^|\n)\s{0,2}ps\s*=\s*(\d+)")
+    re_gold_cur = re.compile(r"key\s*=\s*1,\s*value\s*=\s*(\d+)")
+    re_cmd_idx = re.compile(r"cmd_idx\s*=\s*(\d+)")
+
+    history: list[dict] = []
+    cur_er = 0
+    cur_rt = 1
+    cur_ps = 0
+    cur_gold = 0
+    in_edu = False
+    edu_lines: list[str] = []
+    brace_depth = 0
+    edu_chars = 0
+
+    def _flush_edu_block() -> None:
+        nonlocal cur_er, cur_rt, cur_ps, cur_gold
+        if not edu_lines:
+            return
+        tok = "".join(edu_lines)
+        m_er = re_exp_round.search(tok)
+        if m_er:
+            cur_er = int(m_er.group(1))
+        m_rt = re_round_type.search(tok)
+        if m_rt:
+            cur_rt = int(m_rt.group(1))
+        m_ps = re_top_ps.search(tok)
+        if m_ps:
+            cur_ps = int(m_ps.group(1))
+        if "currency_list" in tok:
+            m_g = re_gold_cur.search(tok)
+            if m_g:
+                cur_gold = int(m_g.group(1))
+        if cur_rt == 1 and "train_cmds" in tok and "train_cmds = {}" not in tok and "train_cmds = {...}" not in tok:
+            cmds = _elp.parse_train_cmd_block(tok)
+            if len(cmds) == 6:
+                rec = {
+                    "exp_round": cur_er,
+                    "ps": cur_ps,
+                    "gold": cur_gold,
+                    "chosen_idx": None,
+                    "cmds": cmds,
+                }
+                if (
+                    history
+                    and int(history[-1].get("exp_round") or 0) == cur_er
+                    and history[-1].get("chosen_idx") is None
+                ):
+                    history[-1] = rec
+                else:
+                    history.append(rec)
+
+    for line in text.splitlines(keepends=True):
+        if in_edu:
+            if line.startswith("[") and brace_depth <= 0:
+                _flush_edu_block()
+                in_edu = False
+                edu_lines = []
+                brace_depth = 0
+                edu_chars = 0
+            else:
+                edu_lines.append(line)
+                edu_chars += len(line)
+                brace_depth += line.count("{") - line.count("}")
+                if brace_depth <= 0 or edu_chars > 120000:
+                    _flush_edu_block()
+                    in_edu = False
+                    edu_lines = []
+                    brace_depth = 0
+                    edu_chars = 0
+                continue
+
+        if "[EDU_MODEL] 更新育成数据" in line:
+            in_edu = True
+            edu_lines = [line]
+            brace_depth = line.count("{") - line.count("}")
+            edu_chars = len(line)
+            if brace_depth <= 0:
+                _flush_edu_block()
+                in_edu = False
+                edu_lines = []
+                brace_depth = 0
+                edu_chars = 0
+        elif "request_call:" in line and "education.cs_train" in line:
+            m_c = re_cmd_idx.search(line)
+            if m_c and history and history[-1].get("chosen_idx") is None:
+                c_idx = int(m_c.group(1))
+                if 1 <= c_idx <= 6:
+                    history[-1]["chosen_idx"] = c_idx
+        elif "request_call:" in line and "education.cs_decide" in line:
+            if re.search(r"decide_type\s*=\s*2\b", line) and history and history[-1].get("chosen_idx") is None:
+                history[-1]["chosen_idx"] = 0
+
+    if in_edu and edu_lines:
+        _flush_edu_block()
+
+    return _compact_recent_train_history(history, max_rounds=max_rounds)
+
+
+def extract_recent_train_history_from_log(
+    log_path: str = "",
+    *,
+    log_dir: str = "",
+    max_rounds: int = 5,
+    max_fallback_files: int = 2,
+) -> list[dict]:
+    """
+    从最新游戏日志提取最近若干次训练回合摘要；若最新日志刚启动/停在大厅不含训练记录，
+    则按 mtime_ns 倒序最多回看 log_dir 内最近 2 份历史日志，补齐策略反馈的训练上下文。
+    """
+    candidates: list[str] = []
+    seen_real: set[str] = set()
+    if log_path and os.path.isfile(log_path):
+        rp = os.path.realpath(log_path)
+        candidates.append(log_path)
+        seen_real.add(rp)
+
+    eff_dir = str(log_dir or (os.path.dirname(log_path) if log_path else "")).strip()
+    if eff_dir and os.path.isdir(eff_dir) and max_fallback_files > 0:
+        ranked: list[tuple[int, str, str]] = []
+        try:
+            with os.scandir(eff_dir) as it:
+                for ent in it:
+                    if not ent.name.lower().endswith(".txt"):
+                        continue
+                    try:
+                        if not ent.is_file():
+                            continue
+                        st = ent.stat()
+                    except OSError:
+                        continue
+                    if st.st_size <= 0:
+                        continue
+                    ranked.append((int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), ent.name, ent.path))
+        except OSError:
+            ranked = []
+        ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        added = 0
+        for _mt, _nm, fpath in ranked:
+            rp = os.path.realpath(fpath)
+            if rp in seen_real:
+                continue
+            seen_real.add(rp)
+            candidates.append(fpath)
+            added += 1
+            if added >= max_fallback_files:
+                break
+
+    for cpath in candidates:
+        hist = _extract_train_history_from_single_log(cpath, max_rounds=max_rounds)
+        if hist:
+            return hist
+    return []
+
+
 def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) -> dict:
     """提取脱敏后的实时育成内存状态快照，帮助快速定位状态机/雪原新剧本/事件/器材/商店类 Bug。"""
     if not isinstance(state, dict):
@@ -925,6 +1214,7 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
 
     extra_dict = dict(extra) if isinstance(extra, dict) else {}
     raw_train_cmds = extra_dict.pop("last_train_cmds", state.get("last_train_cmds"))
+    raw_train_history = extra_dict.pop("recent_train_history", state.get("recent_train_history"))
     raw_gasha_ocr = extra_dict.pop("gasha_ocr_items", state.get("gasha_ocr_items"))
 
     chapter_cfg_id = int(state.get("chapter_cfg_id") or 5)
@@ -1012,10 +1302,37 @@ def build_state_snapshot(state: Optional[dict], extra: Optional[dict] = None) ->
     gasha_ocr_compact = _compact_gasha_ocr_items(raw_gasha_ocr)
     if gasha_ocr_compact:
         snap["gasha_ocr_items"] = gasha_ocr_compact
+    recent_hist_compact = _compact_recent_train_history(raw_train_history, max_rounds=5)
+    if recent_hist_compact:
+        snap["recent_train_history"] = recent_hist_compact
     if chapter_cfg_id in (6, 7) or state.get("temperature") is not None:
         snap["temperature"] = state.get("temperature")
         snap["temperature_tier"] = str(state.get("temperature_tier") or "")
         snap["witch_burst"] = bool(state.get("witch_burst", False))
+    enh_lv = state.get("season_enhance_total_lv")
+    enh_lv_inf = state.get("season_enhance_total_lv_inferred")
+    if enh_lv is not None and not isinstance(enh_lv, bool):
+        try:
+            snap["season_enhance_total_lv"] = int(enh_lv)
+        except (TypeError, ValueError):
+            pass
+    if enh_lv_inf is not None and not isinstance(enh_lv_inf, bool):
+        try:
+            snap["season_enhance_total_lv_inferred"] = int(enh_lv_inf)
+        except (TypeError, ValueError):
+            pass
+    raw_gt = state.get("active_gold_task")
+    if isinstance(raw_gt, dict) and raw_gt:
+        gt_out: dict = {}
+        for k in ("id", "target", "progress", "left_round", "deadline_round", "status"):
+            val = raw_gt.get(k)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    gt_out[k] = int(val)
+                except (TypeError, ValueError):
+                    pass
+        if gt_out:
+            snap["active_gold_task"] = gt_out
     try:
         import local_ocr as _local_ocr
 
@@ -1480,7 +1797,11 @@ def build_scan_and_pool_diagnostic(
                 "profile_count": len(raw_profiles) if isinstance(raw_profiles, dict) else 0,
                 "auto_switch_on_login": bool(pf_data.get("auto_switch_on_login", False)),
                 "has_primary": bool(primary_id),
-                "is_active_primary": bool(not active_id or (primary_id and active_id == primary_id)),
+                "is_active_primary": bool(
+                    not active_id
+                    or active_id.lower() == "default"
+                    or (primary_id and active_id == primary_id)
+                ),
             }
     except Exception as e:
         out["profiles"] = {"_err": type(e).__name__}
@@ -1605,9 +1926,12 @@ def _compact_json_for_budget(obj: dict, max_chars: int) -> str:
         if len(compact) <= max_chars:
             return compact
 
-    for big_k in ("store_ocr_diag", "gasha_blizzard_learned_diag", "active_ui_views", "last_train_cmds"):
+    for big_k in ("store_ocr_diag", "gasha_blizzard_learned_diag", "active_ui_views", "recent_train_history", "last_train_cmds"):
         val = shrunk.get(big_k)
-        if isinstance(val, list) and len(val) > 4:
+        if big_k == "recent_train_history" and isinstance(val, list) and len(val) > 3:
+            shrunk[big_k] = val[-3:]
+            shrunk["_budget_trimmed"] = True
+        elif isinstance(val, list) and len(val) > 4:
             shrunk[big_k] = val[:4]
             shrunk["_budget_trimmed"] = True
         elif isinstance(val, dict) and len(val) > 4:
@@ -1900,9 +2224,20 @@ def export_diagnostic_zip(
             json.dumps(safe_diag, indent=2, ensure_ascii=False) + "\n",
         )
         if isinstance(state_snapshot, dict) and state_snapshot:
+            snap_to_write = dict(state_snapshot)
+            if (
+                not snap_to_write.get("recent_train_history")
+                and str(category_key or "").strip().lower() not in ("feature", "recognition")
+            ):
+                try:
+                    fb_hist = extract_recent_train_history_from_log(log_path, log_dir=eff_log_dir, max_rounds=5)
+                    if fb_hist:
+                        snap_to_write["recent_train_history"] = fb_hist
+                except Exception:
+                    pass
             zf.writestr(
                 "state_snapshot.json",
-                json.dumps(_sanitize_recursive(state_snapshot), indent=2, ensure_ascii=False) + "\n",
+                json.dumps(_sanitize_recursive(snap_to_write), indent=2, ensure_ascii=False) + "\n",
             )
         if isinstance(eff_scan_diag, dict) and eff_scan_diag:
             zf.writestr(
@@ -2151,12 +2486,23 @@ def submit_feedback_via_worker(
     }
     if include_diag:
         payload["env_markdown"] = _format_env_lines(diag_info)
+        eff_ld = str(log_dir or (os.path.dirname(log_path) if log_path else "")).strip()
         if isinstance(state_snapshot, dict) and state_snapshot:
             trimmed_snap = _trim_state_snapshot_for_category(state_snapshot, category_key)
+            if (
+                not trimmed_snap.get("recent_train_history")
+                and str(category_key or "").strip().lower() not in ("feature", "recognition")
+            ):
+                try:
+                    fb_hist = extract_recent_train_history_from_log(log_path, log_dir=eff_ld, max_rounds=5)
+                    if fb_hist:
+                        trimmed_snap = dict(trimmed_snap)
+                        trimmed_snap["recent_train_history"] = fb_hist
+                except Exception:
+                    pass
             payload["state_snapshot"] = _compact_json_for_budget(trimmed_snap, 13500)
         eff_scan_diag = scan_diag
         if eff_scan_diag is None and str(category_key or "").strip().lower() != "feature":
-            eff_ld = str(log_dir or (os.path.dirname(log_path) if log_path else "")).strip()
             try:
                 eff_scan_diag = build_scan_and_pool_diagnostic(
                     log_dir=eff_ld,

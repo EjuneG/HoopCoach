@@ -74,7 +74,8 @@ _SALT_HEX_RE = re.compile(r"^[0-9a-f]{1,32}$")
 _APP_VERSION_RE = re.compile(r"^v?([0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,3}(?:[-+][A-Za-z0-9._-]{1,24})?)$")
 _SEMVER_CORE_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
 _POS_INT_STR_RE = re.compile(r"^[1-9][0-9]{0,8}$")
-_OBS_KEY_RE = re.compile(r"^(?:store|gasha|event|state|equip|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}$")
+_OBS_KEY_RE = re.compile(r"^(?:store|gasha|event|state|equip|wish|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}(?:_[0-9]{1,4})?$")
+_SIG_STR_RE = re.compile(r"^[A-Za-z0-9+/=._:-]{0,256}$")
 _POLLUTED_GASHA_HASH_PLACEHOLDER_RE = re.compile(r"#\s*[3彐][0oO]|[3彐][0oO][0-9彐oO]{3}")
 _POLLUTED_GASHA_CODE_ONLY_RE = re.compile(r"^[#\s0-9彐oO+\-._]+$")
 _POLLUTED_OCR_HUD_STATUS_RE = re.compile(r"(?:识卡中|识别中|解析中|加载中)")
@@ -137,11 +138,20 @@ OBSERVE_ITEM_ALLOWED_KEYS = frozenset({
     "payload",
 })
 
-OBSERVE_KINDS = frozenset({"unknown_id", "store_diff", "store_ocr", "gasha_ocr", "gasha_diff"})
+OBSERVE_KINDS = frozenset({
+    "unknown_id",
+    "store_diff",
+    "store_ocr",
+    "gasha_ocr",
+    "gasha_diff",
+    "gasha_card",
+    "event_branch_diff",
+    "wish_task_obs",
+})
 CHAPTER_FAMILIES = frozenset({"blizzard", "ch5", "other"})
 CLEAN_GRADES = frozenset({"gold", "silver", "info_only"})
 
-# 与 Worker 端 POST /api/dict/observe 严格一致的 payload 白名单（含 store_ocr 字段）
+# 与 Worker 端 POST /api/dict/observe 严格一致的 payload 白名单（含 v2 gasha_card / event_branch_diff / wish_task_obs）
 OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "item_id",
     "cfg_id",
@@ -162,6 +172,7 @@ OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "ps",
     "max_ps",
     "stat_deltas",
+    "prop_deltas",
     "prop_max_deltas",
     "states_added",
     "ppa_bucket",
@@ -173,10 +184,25 @@ OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "base_lo",
     "base_hi",
     "gain",
+    "per_stat_gain",
     "gain_min",
     "gain_max",
     "stat",
+    "stats",
     "per_stat",
+    "rec_one_stat",
+    "rec_two_stats",
+    "ps_gain",
+    "ps_cap_delta",
+    "drain_all_ps",
+    "no_drain_ps",
+    "extra_gold",
+    "instant_gold",
+    "train_ps_cost_pct",
+    "train_ps_cost_turns",
+    "sure_success_days",
+    "gasha_high_tier_prob_pct",
+    "gasha_price_add",
     "cat",
     "mode",
     "inferred_mode",
@@ -194,6 +220,8 @@ OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "tier_color",
     "name",
     "title",
+    "card_title",
+    "card_desc",
     "reason",
     "confidence",
     "known_probabilistic",
@@ -202,11 +230,34 @@ OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "clean_ps",
     "has_cashback",
     "has_ponto",
+    "atomic_clean",
+    "main_char_id",
+    "event_id",
+    "branch_idx",
+    "task_cfg_id",
+    "obs_phase",
+    "progress_before",
+    "progress_after",
+    "left_round",
+    "inferred_kind",
+    "inferred_stat_id",
+    "reward_ps_delta",
+    "reward_gold_delta",
+    "reward_prop_deltas",
+    "reward_prop_max_deltas",
+    "reward_states_added",
 })
 
 # 字段级强类型白名单（与 Worker POST /api/dict/observe 100% 对齐）
-_OBSERVE_PAYLOAD_STAT_DICT_KEYS = frozenset({"stat_deltas", "prop_max_deltas"})
-_OBSERVE_PAYLOAD_INT_LIST_KEYS = frozenset({"states_added", "trans_id_list"})
+_OBSERVE_PAYLOAD_STAT_DICT_KEYS = frozenset({
+    "stat_deltas",
+    "prop_deltas",
+    "prop_max_deltas",
+    "reward_prop_deltas",
+    "reward_prop_max_deltas",
+})
+_OBSERVE_PAYLOAD_INT_LIST_KEYS = frozenset({"states_added", "trans_id_list", "reward_states_added"})
+_OBSERVE_PAYLOAD_STATS_LIST_KEYS = frozenset({"stats"})
 _OBSERVE_PAYLOAD_BOOL_KEYS = frozenset({
     "price_clean",
     "known_probabilistic",
@@ -216,6 +267,11 @@ _OBSERVE_PAYLOAD_BOOL_KEYS = frozenset({
     "clean_ps",
     "has_cashback",
     "has_ponto",
+    "rec_one_stat",
+    "rec_two_stats",
+    "drain_all_ps",
+    "no_drain_ps",
+    "atomic_clean",
 })
 _OBSERVE_PAYLOAD_INT_KEYS = frozenset({
     "item_id",
@@ -242,10 +298,20 @@ _OBSERVE_PAYLOAD_INT_KEYS = frozenset({
     "base_lo",
     "base_hi",
     "gain",
+    "per_stat_gain",
     "gain_min",
     "gain_max",
     "stat",
     "per_stat",
+    "ps_gain",
+    "ps_cap_delta",
+    "extra_gold",
+    "instant_gold",
+    "train_ps_cost_pct",
+    "train_ps_cost_turns",
+    "sure_success_days",
+    "gasha_high_tier_prob_pct",
+    "gasha_price_add",
     "inferred_stat",
     "inferred_per_stat_lo",
     "inferred_per_stat_hi",
@@ -254,6 +320,16 @@ _OBSERVE_PAYLOAD_INT_KEYS = frozenset({
     "mates",
     "base_cfg_id",
     "upgrade_tier",
+    "main_char_id",
+    "event_id",
+    "branch_idx",
+    "task_cfg_id",
+    "progress_before",
+    "progress_after",
+    "left_round",
+    "inferred_stat_id",
+    "reward_ps_delta",
+    "reward_gold_delta",
 })
 _OBSERVE_PAYLOAD_SCALAR_NUM_KEYS = frozenset({"confidence", "local_expected"})
 _OBSERVE_PAYLOAD_STR_KEYS = frozenset({
@@ -265,10 +341,25 @@ _OBSERVE_PAYLOAD_STR_KEYS = frozenset({
     "tier_color",
     "name",
     "title",
+    "card_title",
+    "card_desc",
     "reason",
+    "obs_phase",
+    "inferred_kind",
 })
 _STAT_DELTA_ALLOWED_KEYS = frozenset({"101", "102", "103", "104", "105", "106"})
 _ENTITY_KINDS = frozenset({"event", "state", "equip"})
+WISH_TASK_KINDS = frozenset({
+    "gold_hold",
+    "stat_gain",
+    "train_count",
+    "shop_buy",
+    "gasha_buy",
+    "teammate_count",
+    "custom",
+})
+WISH_TASK_OBS_INFERRED_KINDS = WISH_TASK_KINDS | frozenset({"unknown"})
+WISH_TASK_OBS_PHASES = frozenset({"progress", "completed", "failed"})
 
 _PRIVACY_STRING_DENY_PATTERNS = (
     re.compile(r"[A-Za-z]:\\+Users\\+", re.IGNORECASE),
@@ -279,7 +370,56 @@ _PRIVACY_STRING_DENY_PATTERNS = (
     re.compile(r"\bob_\d+"),
     re.compile(r"\bwx_[A-Za-z0-9_-]+", re.IGNORECASE),
     re.compile(r"\b(?:gh[pousr]_|github_pat_)\S+"),
+    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    re.compile(r"(?:https?://|www\.)", re.IGNORECASE),
+    re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
     re.compile(r"(?<!\d)\d{9,12}(?!\d)"),
+)
+
+_CARD_TEXT_CHAT_DENY_PATTERNS = (
+    re.compile(r"\d{1,2}:\d{2}"),
+    re.compile(r"@"),
+    re.compile(r"[!?！？。.]{3,}"),
+    re.compile(r"^\s*(?!(?:效果|条件|说明|强化|增强|超增强)\s*[:：])\S{1,16}\s*[:：]"),
+)
+_CARD_TITLE_CHAT_COLON_RE = re.compile(r"[:：]")
+_CARD_DESC_ALLOWED_CHARS_RE = re.compile(
+    r"^[\u4e00-\u9fffA-Za-z0-9\s+\-%~～·.,，。()（）\[\]【】/:：、]+$"
+)
+_CARD_DESC_GAME_ANCHOR_WORDS = (
+    "属性",
+    "精力",
+    "体力",
+    "金币",
+    "零用钱",
+    "训练",
+    "推荐",
+    "随机",
+    "体能",
+    "弹跳",
+    "防守",
+    "投射",
+    "运控",
+    "意识",
+    "上限",
+    "提升",
+    "恢复",
+    "获得",
+    "消耗",
+    "小游戏",
+    "商店",
+    "扭蛋",
+    "成功率",
+    "必定",
+    "失败",
+    "回合",
+    "天",
+    "周",
+    "设施",
+    "等级",
+    "概率",
+    "价格",
+    "额外",
 )
 
 STORE_OVERLAY_ALLOWED_KEYS = frozenset({
@@ -333,6 +473,65 @@ GASHA_OVERLAY_ALLOWED_KEYS = frozenset({
     "tier_color",
     "notes",
 })
+
+# 统一 Data Pack v2：自描述扭蛋规格白名单（严禁使用有歧义的 gain，统一 per_stat_gain 表示每维基础增量）
+GASHA_SPEC_ALLOWED_KEYS = frozenset({
+    "name",
+    "short",
+    "tier_color",
+    "orig_price",
+    "upgrade_tier",
+    "ppa_bucket",
+    "stat",
+    "stats",
+    "per_stat_gain",
+    "gain_min",
+    "gain_max",
+    "rec_one_stat",
+    "rec_two_stats",
+    "ps_gain",
+    "ps_cap_delta",
+    "drain_all_ps",
+    "no_drain_ps",
+    "extra_gold",
+    "instant_gold",
+    "train_ps_cost_pct",
+    "train_ps_cost_turns",
+    "sure_success_days",
+    "gasha_high_tier_prob_pct",
+    "gasha_price_add",
+    "provisional",
+    "notes",
+})
+
+EVENT_CHOICE_ALLOWED_KEYS = frozenset({"name", "branches"})
+EVENT_BRANCH_ALLOWED_KEYS = frozenset({"ps", "coins", "props", "max_props", "label"})
+WISH_TASK_ALLOWED_KEYS = frozenset({
+    "char_id",
+    "name",
+    "kind",
+    "target",
+    "stat_id",
+    "reward_ev",
+    "reward_mode",
+    "short",
+})
+WISH_GUIDE_ALLOWED_KEYS = frozenset({
+    "wish_name",
+    "headline",
+    "short",
+    "trigger_views",
+})
+VERIFIED_OVERRIDE_BUCKETS = frozenset({
+    "store_items",
+    "gasha_specs",
+    "event_choices",
+    "wish_tasks",
+})
+MAX_EVENT_CHOICES_ENTRIES = 500
+MAX_WISH_TASKS_ENTRIES = 300
+MAX_WISH_GUIDES_ENTRIES = 200
+MAX_VERIFIED_OVERRIDES_PER_BUCKET = 100
 
 GASHA_TIER_COLORS = frozenset({"", "white", "blue", "purple", "gold", "rainbow"})
 
@@ -697,8 +896,9 @@ def build_empty_overlay(
     min_client_version: str = "0.32.0",
     published_at: str = "",
     notes: str = "",
+    sig: str = "",
 ) -> dict:
-    """构造合法的空 v1 叠加层字典（带自洽 canonical sha256）。"""
+    """构造合法的空统一 Data Pack（schema=1 零破坏兼容，带自洽 canonical sha256）。"""
     obj: dict[str, Any] = {
         "schema": OVERLAY_SCHEMA_VERSION,
         "dict_version": str(dict_version or "0"),
@@ -706,8 +906,14 @@ def build_empty_overlay(
         "min_client_version": _normalize_app_version(min_client_version),
         "published_at": str(published_at or ""),
         "notes": str(notes or ""),
+        "sig": str(sig or ""),
         "store_items": {"blizzard": {}, "ch5": {}},
         "blizzard_gashapon": {},
+        "gasha_specs": {"blizzard": {}, "ch5": {}},
+        "event_choices": {},
+        "wish_tasks": {},
+        "wish_guides": {},
+        "verified_overrides": {},
     }
     obj["sha256"] = compute_overlay_sha256(obj)
     return obj
@@ -850,12 +1056,365 @@ def _validate_single_gasha_overlay_entry(raw_id: Any, raw_entry: Any) -> Optiona
     return id_str, clean
 
 
+def _validate_single_gasha_spec_entry(
+    raw_id: Any,
+    raw_entry: Any,
+    *,
+    chapter_family: str = "blizzard",
+) -> Optional[tuple[str, dict]]:
+    """
+    逐条白名单校验 `gasha_specs` 自描述扭蛋条目（与 Worker 端 Schema 字节级对齐）：
+    - 严禁出现有歧义的 `gain` 键名，统一采用 `per_stat_gain` 表示每维基础增量；
+    - 全六维以 `stats: [101, 102, 103, 104, 105, 106]` 表达；
+    - 合法返回 `(id_str, clean_entry)`，非法返回 `None`。
+    """
+    id_str = str(raw_id or "").strip()
+    if not _POS_INT_STR_RE.match(id_str):
+        return None
+    cid = int(id_str)
+    if chapter_family == "blizzard":
+        if not (30000 <= cid <= 39999):
+            return None
+    elif chapter_family == "ch5":
+        if not (1 <= cid <= 999999):
+            return None
+    else:
+        return None
+    if not isinstance(raw_entry, dict) or not raw_entry:
+        return None
+    if not set(raw_entry.keys()).issubset(GASHA_SPEC_ALLOWED_KEYS):
+        return None
+
+    clean: dict[str, Any] = {}
+
+    str_limits = (("name", 40), ("short", 24), ("notes", 100))
+    for k, max_len in str_limits:
+        if k in raw_entry and raw_entry[k] is not None:
+            v = raw_entry[k]
+            if not isinstance(v, str) or len(v.strip()) > max_len or not _is_privacy_clean_str(v):
+                return None
+            clean[k] = v.strip()
+
+    if "tier_color" in raw_entry and raw_entry["tier_color"] is not None:
+        tc = raw_entry["tier_color"]
+        if not isinstance(tc, str) or tc not in GASHA_TIER_COLORS:
+            return None
+        clean["tier_color"] = tc
+
+    int_bounds = {
+        "orig_price": (0, 300),
+        "upgrade_tier": (0, 2),
+        "ppa_bucket": (0, 4),
+        "per_stat_gain": (0, 300),
+        "gain_min": (0, 300),
+        "gain_max": (0, 300),
+        "ps_gain": (-120, 200),
+        "ps_cap_delta": (-50, 50),
+        "extra_gold": (0, 500),
+        "instant_gold": (0, 500),
+        "train_ps_cost_pct": (-50, 100),
+        "train_ps_cost_turns": (0, 30),
+        "sure_success_days": (0, 20),
+        "gasha_high_tier_prob_pct": (0, 100),
+        "gasha_price_add": (0, 100),
+    }
+    for k, (lo_b, hi_b) in int_bounds.items():
+        if k in raw_entry and raw_entry[k] is not None:
+            v = raw_entry[k]
+            if not _is_strict_int(v) or not (lo_b <= v <= hi_b):
+                return None
+            clean[k] = v
+
+    if "stat" in raw_entry and raw_entry["stat"] is not None:
+        st_v = raw_entry["stat"]
+        if not _is_strict_int(st_v) or st_v not in (0, 101, 102, 103, 104, 105, 106):
+            return None
+        clean["stat"] = st_v
+
+    if "stats" in raw_entry and raw_entry["stats"] is not None:
+        sts = raw_entry["stats"]
+        if not isinstance(sts, list) or not (2 <= len(sts) <= 6):
+            return None
+        seen_st: set[int] = set()
+        clean_sts: list[int] = []
+        for elem in sts:
+            if not _is_strict_int(elem) or not (101 <= elem <= 106) or elem in seen_st:
+                return None
+            seen_st.add(elem)
+            clean_sts.append(elem)
+        clean["stats"] = clean_sts
+
+    for bk in ("rec_one_stat", "rec_two_stats", "drain_all_ps", "no_drain_ps", "provisional"):
+        if bk in raw_entry and raw_entry[bk] is not None:
+            bv = raw_entry[bk]
+            if not isinstance(bv, bool):
+                return None
+            clean[bk] = bv
+
+    if clean.get("rec_one_stat") and clean.get("rec_two_stats"):
+        return None
+    if clean.get("drain_all_ps") and clean.get("no_drain_ps"):
+        return None
+    if "gain_min" in clean and "gain_max" in clean and clean["gain_min"] > clean["gain_max"]:
+        return None
+    # 属性目标互斥校验：单维 stat / 固定多维 stats / 随机推荐 rec_one_stat / rec_two_stats 至多启用一种
+    stat_mode_cnt = (
+        (1 if int(clean.get("stat", 0) or 0) in (101, 102, 103, 104, 105, 106) else 0)
+        + (1 if clean.get("stats") else 0)
+        + (1 if clean.get("rec_one_stat") else 0)
+        + (1 if clean.get("rec_two_stats") else 0)
+    )
+    if stat_mode_cnt > 1:
+        return None
+
+    return id_str, clean
+
+
+def _validate_single_event_choice_entry(raw_id: Any, raw_entry: Any) -> Optional[tuple[str, dict]]:
+    """逐条校验 `event_choices` 剧情/心愿分支热更条目。"""
+    id_str = str(raw_id or "").strip()
+    if not _POS_INT_STR_RE.match(id_str):
+        return None
+    if not isinstance(raw_entry, dict) or not raw_entry:
+        return None
+    if not set(raw_entry.keys()).issubset(EVENT_CHOICE_ALLOWED_KEYS):
+        return None
+    raw_branches = raw_entry.get("branches")
+    if not isinstance(raw_branches, dict) or not (1 <= len(raw_branches) <= 10):
+        return None
+
+    clean: dict[str, Any] = {}
+    if "name" in raw_entry and raw_entry["name"] is not None:
+        nm = raw_entry["name"]
+        if not isinstance(nm, str) or len(nm.strip()) > 32 or not _is_privacy_clean_str(nm):
+            return None
+        clean["name"] = nm.strip()
+
+    clean_branches: dict[str, dict] = {}
+    for b_key, b_val in raw_branches.items():
+        bk_str = str(b_key or "").strip()
+        if not _POS_INT_STR_RE.match(bk_str):
+            return None
+        bk_int = int(bk_str)
+        if not (1 <= bk_int <= 10):
+            return None
+        if not isinstance(b_val, dict):
+            return None
+        if not set(b_val.keys()).issubset(EVENT_BRANCH_ALLOWED_KEYS):
+            return None
+        cb: dict[str, Any] = {}
+        if "ps" in b_val and b_val["ps"] is not None:
+            v = b_val["ps"]
+            if not _is_strict_int(v) or not (-120 <= v <= 200):
+                return None
+            cb["ps"] = v
+        if "coins" in b_val and b_val["coins"] is not None:
+            v = b_val["coins"]
+            if not _is_strict_int(v) or not (-500 <= v <= 800):
+                return None
+            cb["coins"] = v
+        for pk, (lo_p, hi_p) in (("props", (-100, 200)), ("max_props", (0, 300))):
+            if pk in b_val and b_val[pk] is not None:
+                pmap = b_val[pk]
+                if not isinstance(pmap, dict) or len(pmap) > 6:
+                    return None
+                cpmap: dict[str, int] = {}
+                for sk, sv in pmap.items():
+                    if not isinstance(sk, str) or sk not in _STAT_DELTA_ALLOWED_KEYS:
+                        return None
+                    if not _is_strict_int(sv) or not (lo_p <= sv <= hi_p):
+                        return None
+                    cpmap[sk] = sv
+                cb[pk] = cpmap
+        if "label" in b_val and b_val["label"] is not None:
+            lb = b_val["label"]
+            if not isinstance(lb, str) or len(lb.strip()) > 48 or not _is_privacy_clean_str(lb):
+                return None
+            cb["label"] = lb.strip()
+        clean_branches[bk_str] = cb
+
+    clean["branches"] = clean_branches
+    return id_str, clean
+
+
+def _validate_single_wish_task_entry(raw_id: Any, raw_entry: Any) -> Optional[tuple[str, dict]]:
+    """逐条校验 `wish_tasks` 心愿目标任务参数条目。"""
+    id_str = str(raw_id or "").strip()
+    if not _POS_INT_STR_RE.match(id_str):
+        return None
+    if not isinstance(raw_entry, dict) or not raw_entry:
+        return None
+    if not set(raw_entry.keys()).issubset(WISH_TASK_ALLOWED_KEYS):
+        return None
+
+    kind = raw_entry.get("kind")
+    if not isinstance(kind, str) or kind not in WISH_TASK_KINDS:
+        return None
+    target = raw_entry.get("target")
+    if not _is_strict_int(target) or not (1 <= target <= 5000):
+        return None
+
+    clean: dict[str, Any] = {"kind": kind, "target": target}
+    if "char_id" in raw_entry and raw_entry["char_id"] is not None:
+        cid_v = raw_entry["char_id"]
+        if not _is_strict_int(cid_v) or not (0 <= cid_v <= 100000):
+            return None
+        clean["char_id"] = cid_v
+    if "stat_id" in raw_entry and raw_entry["stat_id"] is not None:
+        st_v = raw_entry["stat_id"]
+        if not _is_strict_int(st_v) or st_v not in (0, 101, 102, 103, 104, 105, 106):
+            return None
+        clean["stat_id"] = st_v
+    if "reward_ev" in raw_entry and raw_entry["reward_ev"] is not None:
+        rev = raw_entry["reward_ev"]
+        if not _is_strict_int(rev) or not (0 <= rev <= 800):
+            return None
+        clean["reward_ev"] = rev
+    for sk, max_len in (("name", 24), ("reward_mode", 32), ("short", 40)):
+        if sk in raw_entry and raw_entry[sk] is not None:
+            sv = raw_entry[sk]
+            if not isinstance(sv, str) or len(sv.strip()) > max_len or not _is_privacy_clean_str(sv):
+                return None
+            clean[sk] = sv.strip()
+
+    return id_str, clean
+
+
+def _validate_single_wish_guide_entry(raw_id: Any, raw_entry: Any) -> Optional[tuple[str, dict]]:
+    """逐条校验 `wish_guides` 交互小游戏/配方型心愿纯文本攻略卡条目。"""
+    id_str = str(raw_id or "").strip()
+    if not _POS_INT_STR_RE.match(id_str):
+        return None
+    if not isinstance(raw_entry, dict) or not raw_entry:
+        return None
+    if not set(raw_entry.keys()).issubset(WISH_GUIDE_ALLOWED_KEYS):
+        return None
+
+    headline = raw_entry.get("headline")
+    if (
+        not isinstance(headline, str)
+        or not headline.strip()
+        or len(headline.strip()) > 120
+        or not _is_privacy_clean_str(headline)
+    ):
+        return None
+
+    clean: dict[str, Any] = {"headline": headline.strip()}
+    for sk, max_len in (("wish_name", 24), ("short", 48)):
+        if sk in raw_entry and raw_entry[sk] is not None:
+            sv = raw_entry[sk]
+            if not isinstance(sv, str) or len(sv.strip()) > max_len or not _is_privacy_clean_str(sv):
+                return None
+            clean[sk] = sv.strip()
+
+    if "trigger_views" in raw_entry and raw_entry["trigger_views"] is not None:
+        tvs = raw_entry["trigger_views"]
+        if not isinstance(tvs, list) or len(tvs) > 16:
+            return None
+        clean_tvs: list[str] = []
+        for tv in tvs:
+            if (
+                not isinstance(tv, str)
+                or not tv.strip()
+                or len(tv.strip()) > 64
+                or not _is_privacy_clean_str(tv)
+            ):
+                return None
+            clean_tvs.append(tv.strip())
+        clean["trigger_views"] = clean_tvs
+
+    return id_str, clean
+
+
+def _validate_verified_overrides(raw_overrides: Any) -> tuple[dict[str, Any], int]:
+    """
+    逐条校验管理员勘误热修通道 `verified_overrides`：
+    - 允许分桶：`store_items`、`gasha_specs`、`event_choices`、`wish_tasks`；
+    - 每条必须声明合法 `max_client_version`，主体复用对应主表物理护栏校验；
+    - 单条非法跳过计入 skipped，绝不导致整包失效。
+    """
+    if not isinstance(raw_overrides, dict):
+        return {}, (1 if raw_overrides is not None else 0)
+    clean_ov: dict[str, Any] = {}
+    skipped = 0
+
+    for b_name, b_val in raw_overrides.items():
+        if b_name not in VERIFIED_OVERRIDE_BUCKETS:
+            skipped += 1
+            continue
+        if not isinstance(b_val, dict):
+            skipped += 1
+            continue
+        if b_name in ("store_items", "gasha_specs"):
+            clean_sub: dict[str, dict[str, dict]] = {}
+            for fam, fam_dict in b_val.items():
+                if fam not in ("blizzard", "ch5") or not isinstance(fam_dict, dict):
+                    skipped += 1
+                    continue
+                fam_clean: dict[str, dict] = {}
+                for raw_id, raw_entry in fam_dict.items():
+                    if len(fam_clean) >= MAX_VERIFIED_OVERRIDES_PER_BUCKET:
+                        skipped += 1
+                        continue
+                    if not isinstance(raw_entry, dict):
+                        skipped += 1
+                        continue
+                    max_ver_raw = raw_entry.get("max_client_version")
+                    if not isinstance(max_ver_raw, str) or not _APP_VERSION_RE.match(max_ver_raw.strip()):
+                        skipped += 1
+                        continue
+                    body = {k: v for k, v in raw_entry.items() if k != "max_client_version"}
+                    if b_name == "store_items":
+                        res = _validate_single_store_overlay_entry(raw_id, body)
+                    else:
+                        res = _validate_single_gasha_spec_entry(raw_id, body, chapter_family=fam)
+                    if res is None:
+                        skipped += 1
+                        continue
+                    id_s, entry_clean = res
+                    entry_clean["max_client_version"] = _normalize_app_version(max_ver_raw)
+                    fam_clean[id_s] = entry_clean
+                if fam_clean:
+                    clean_sub[fam] = fam_clean
+            if clean_sub:
+                clean_ov[b_name] = clean_sub
+        else:
+            flat_clean: dict[str, dict] = {}
+            for raw_id, raw_entry in b_val.items():
+                if len(flat_clean) >= MAX_VERIFIED_OVERRIDES_PER_BUCKET:
+                    skipped += 1
+                    continue
+                if not isinstance(raw_entry, dict):
+                    skipped += 1
+                    continue
+                max_ver_raw = raw_entry.get("max_client_version")
+                if not isinstance(max_ver_raw, str) or not _APP_VERSION_RE.match(max_ver_raw.strip()):
+                    skipped += 1
+                    continue
+                body = {k: v for k, v in raw_entry.items() if k != "max_client_version"}
+                if b_name == "event_choices":
+                    res = _validate_single_event_choice_entry(raw_id, body)
+                else:
+                    res = _validate_single_wish_task_entry(raw_id, body)
+                if res is None:
+                    skipped += 1
+                    continue
+                id_s, entry_clean = res
+                entry_clean["max_client_version"] = _normalize_app_version(max_ver_raw)
+                flat_clean[id_s] = entry_clean
+            if flat_clean:
+                clean_ov[b_name] = flat_clean
+
+    return clean_ov, skipped
+
+
 def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
     """
-    全量校验并清洗 overlay JSON：
+    全量校验并清洗统一 Data Pack (`overlay.json`，保持 `schema == 1` 零破坏兼容)：
     - 整包体积 <= 256 KB，必含 `schema == 1`、`dict_version`、`sha256` 且 canonical SHA-256 严格吻合；
-    - 顶层未知字段（v2 预留如 `events`/`overrides`）在 SHA-256 校验通过后静默忽略，不报错；
-    - 逐条白名单校验 `store_items.blizzard/ch5` 与 `blizzard_gashapon`，单条非法仅跳过并累计 `skipped_items`，
+    - 顶层未知字段（未来扩展字段）在 SHA-256 校验通过后静默忽略，不报错；
+    - 逐条白名单校验 `store_items`、`blizzard_gashapon`、`gasha_specs`、`event_choices`、
+      `wish_tasks`、`wish_guides`、`verified_overrides` 与 `sig`，单条非法仅跳过并累计 `skipped_items`，
       绝不崩溃、绝不整包抛弃。
     返回 `(sanitized_overlay_or_None, stats_dict)`。
     """
@@ -868,6 +1427,12 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
         "accepted_store_blizzard": 0,
         "accepted_store_ch5": 0,
         "accepted_gasha": 0,
+        "accepted_gasha_specs_blizzard": 0,
+        "accepted_gasha_specs_ch5": 0,
+        "accepted_event_choices": 0,
+        "accepted_wish_tasks": 0,
+        "accepted_wish_guides": 0,
+        "accepted_verified_overrides": 0,
         "skipped_items": 0,
     }
     try:
@@ -899,7 +1464,7 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
             stats["reason"] = "invalid_sha256_format"
             return None, stats
 
-        # SHA-256 必须按原始去 sha256 后的完整字典执行（兼容 v2 未知顶层字段）
+        # SHA-256 必须按原始去 sha256 后的完整字典执行（兼容旧包与未来未知顶层字段）
         computed_sha = compute_overlay_sha256(raw)
         if computed_sha != raw_sha:
             stats["reason"] = "sha256_mismatch"
@@ -922,6 +1487,15 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
         notes = raw.get("notes", "")
         if not isinstance(notes, str):
             notes = ""
+
+        raw_sig = raw.get("sig", "")
+        if raw_sig is None:
+            clean_sig = ""
+        elif isinstance(raw_sig, str) and _SIG_STR_RE.match(raw_sig):
+            clean_sig = raw_sig
+        else:
+            stats["reason"] = "invalid_sig"
+            return None, stats
 
         raw_store = raw.get("store_items")
         if raw_store is None:
@@ -963,6 +1537,90 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
             id_s, entry_clean = res
             clean_gasha[id_s] = entry_clean
 
+        # 统一 Data Pack 扩展块：gasha_specs / event_choices / wish_tasks / wish_guides / verified_overrides
+        clean_gasha_specs: dict[str, dict[str, dict]] = {"blizzard": {}, "ch5": {}}
+        raw_gasha_specs = raw.get("gasha_specs")
+        if raw_gasha_specs is not None:
+            if not isinstance(raw_gasha_specs, dict):
+                skipped += 1
+            else:
+                for fam in ("blizzard", "ch5"):
+                    bucket = raw_gasha_specs.get(fam)
+                    if bucket is None:
+                        continue
+                    if not isinstance(bucket, dict):
+                        skipped += 1
+                        continue
+                    for raw_id, raw_entry in bucket.items():
+                        res = _validate_single_gasha_spec_entry(raw_id, raw_entry, chapter_family=fam)
+                        if res is None:
+                            skipped += 1
+                            continue
+                        id_s, entry_clean = res
+                        clean_gasha_specs[fam][id_s] = entry_clean
+
+        clean_event_choices: dict[str, dict] = {}
+        raw_event_choices = raw.get("event_choices")
+        if raw_event_choices is not None:
+            if not isinstance(raw_event_choices, dict):
+                skipped += 1
+            else:
+                for raw_id, raw_entry in raw_event_choices.items():
+                    if len(clean_event_choices) >= MAX_EVENT_CHOICES_ENTRIES:
+                        skipped += 1
+                        continue
+                    res = _validate_single_event_choice_entry(raw_id, raw_entry)
+                    if res is None:
+                        skipped += 1
+                        continue
+                    id_s, entry_clean = res
+                    clean_event_choices[id_s] = entry_clean
+
+        clean_wish_tasks: dict[str, dict] = {}
+        raw_wish_tasks = raw.get("wish_tasks")
+        if raw_wish_tasks is not None:
+            if not isinstance(raw_wish_tasks, dict):
+                skipped += 1
+            else:
+                for raw_id, raw_entry in raw_wish_tasks.items():
+                    if len(clean_wish_tasks) >= MAX_WISH_TASKS_ENTRIES:
+                        skipped += 1
+                        continue
+                    res = _validate_single_wish_task_entry(raw_id, raw_entry)
+                    if res is None:
+                        skipped += 1
+                        continue
+                    id_s, entry_clean = res
+                    clean_wish_tasks[id_s] = entry_clean
+
+        clean_wish_guides: dict[str, dict] = {}
+        raw_wish_guides = raw.get("wish_guides")
+        if raw_wish_guides is not None:
+            if not isinstance(raw_wish_guides, dict):
+                skipped += 1
+            else:
+                for raw_id, raw_entry in raw_wish_guides.items():
+                    if len(clean_wish_guides) >= MAX_WISH_GUIDES_ENTRIES:
+                        skipped += 1
+                        continue
+                    res = _validate_single_wish_guide_entry(raw_id, raw_entry)
+                    if res is None:
+                        skipped += 1
+                        continue
+                    id_s, entry_clean = res
+                    clean_wish_guides[id_s] = entry_clean
+
+        clean_verified_overrides, ov_skipped = _validate_verified_overrides(raw.get("verified_overrides"))
+        skipped += ov_skipped
+        ov_entry_count = 0
+        for b_name, b_val in clean_verified_overrides.items():
+            if b_name in ("store_items", "gasha_specs") and isinstance(b_val, dict):
+                for fam_d in b_val.values():
+                    if isinstance(fam_d, dict):
+                        ov_entry_count += len(fam_d)
+            elif isinstance(b_val, dict):
+                ov_entry_count += len(b_val)
+
         sanitized = {
             "schema": OVERLAY_SCHEMA_VERSION,
             "dict_version": dict_version,
@@ -970,8 +1628,14 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
             "min_client_version": min_cli,
             "published_at": published_at[:64],
             "notes": notes[:240],
+            "sig": clean_sig,
             "store_items": clean_store,
             "blizzard_gashapon": clean_gasha,
+            "gasha_specs": clean_gasha_specs,
+            "event_choices": clean_event_choices,
+            "wish_tasks": clean_wish_tasks,
+            "wish_guides": clean_wish_guides,
+            "verified_overrides": clean_verified_overrides,
             "sha256": raw_sha,
         }
         stats.update({
@@ -984,6 +1648,12 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
             "accepted_store_blizzard": len(clean_store["blizzard"]),
             "accepted_store_ch5": len(clean_store["ch5"]),
             "accepted_gasha": len(clean_gasha),
+            "accepted_gasha_specs_blizzard": len(clean_gasha_specs["blizzard"]),
+            "accepted_gasha_specs_ch5": len(clean_gasha_specs["ch5"]),
+            "accepted_event_choices": len(clean_event_choices),
+            "accepted_wish_tasks": len(clean_wish_tasks),
+            "accepted_wish_guides": len(clean_wish_guides),
+            "accepted_verified_overrides": ov_entry_count,
             "skipped_items": skipped,
         })
         return sanitized, stats
@@ -1096,6 +1766,13 @@ def get_overlay_status() -> dict:
         blz_store = store_items.get("blizzard") or {}
         ch5_store = store_items.get("ch5") or {}
         blz_gasha = snap.get("blizzard_gashapon") or {}
+        gasha_specs = snap.get("gasha_specs") or {}
+        blz_gasha_specs = gasha_specs.get("blizzard") or {}
+        ch5_gasha_specs = gasha_specs.get("ch5") or {}
+        event_choices = snap.get("event_choices") or {}
+        wish_tasks = snap.get("wish_tasks") or {}
+        wish_guides = snap.get("wish_guides") or {}
+        verified_overrides = snap.get("verified_overrides") or {}
         obs = get_observer()
         return {
             "schema": int(snap.get("schema", OVERLAY_SCHEMA_VERSION)),
@@ -1109,6 +1786,12 @@ def get_overlay_status() -> dict:
             "store_blizzard_count": len(blz_store),
             "store_ch5_count": len(ch5_store),
             "gasha_count": len(blz_gasha),
+            "gasha_specs_blizzard_count": len(blz_gasha_specs),
+            "gasha_specs_ch5_count": len(ch5_gasha_specs),
+            "event_choices_count": len(event_choices),
+            "wish_tasks_count": len(wish_tasks),
+            "wish_guides_count": len(wish_guides),
+            "verified_overrides_buckets": len(verified_overrides),
             "source": _OVERLAY_MEM_SOURCE,
             "last_refresh_ts": _OVERLAY_LAST_REFRESH_TS,
             "last_refresh_result": dict(_OVERLAY_LAST_RESULT),
@@ -1508,6 +2191,239 @@ def lookup_overlay_blizzard_gasha(
         return None
     except Exception:
         return None
+
+
+def _is_version_lte(app_ver: str, max_ver: str) -> bool:
+    cur = _parse_semver_core(app_ver)
+    lim = _parse_semver_core(max_ver)
+    if cur is None or lim is None:
+        return False
+    return cur <= lim
+
+
+def lookup_verified_override(
+    bucket: str,
+    item_id: int,
+    chapter_family: str = "",
+    *,
+    app_version: Optional[str] = None,
+) -> Optional[dict]:
+    """
+    管理员签发静态表勘误热修查询（`verified_overrides`）：
+    - 仅当条目存在且 `current_app_version <= entry["max_client_version"]` 时才生效；
+    - 返回剔除 `max_client_version` 后的条目副本并标记 `_from_verified_override=True`。
+    """
+    try:
+        if bucket not in VERIFIED_OVERRIDE_BUCKETS:
+            return None
+        iid = int(item_id or 0)
+        if iid <= 0:
+            return None
+        snap = _get_overlay_snapshot_fast()
+        ov_root = snap.get("verified_overrides")
+        if not isinstance(ov_root, dict) or not ov_root:
+            return None
+        sub = ov_root.get(bucket)
+        if not isinstance(sub, dict) or not sub:
+            return None
+        if bucket in ("store_items", "gasha_specs"):
+            fam = str(chapter_family or "").strip().lower()
+            fam_map = sub.get(fam)
+            if not isinstance(fam_map, dict):
+                return None
+            entry = fam_map.get(str(iid))
+        else:
+            entry = sub.get(str(iid))
+        if not isinstance(entry, dict):
+            return None
+        max_ver = str(entry.get("max_client_version") or "").strip()
+        cur_ver = _normalize_app_version(app_version) if app_version else get_current_app_version()
+        if not max_ver or not _is_version_lte(cur_ver, max_ver):
+            return None
+        out = copy.deepcopy(entry)
+        out.pop("max_client_version", None)
+        out["_from_crowd_overlay"] = True
+        out["_from_verified_override"] = True
+        return out
+    except Exception:
+        return None
+
+
+def lookup_overlay_gasha_spec(
+    cid: int,
+    chapter_family: str = "blizzard",
+    trans_id_list: Any = None,
+) -> Optional[dict]:
+    """
+    Layer 2b 自描述扭蛋规格查询（硬锁只补未知、绝不覆写静态表；精确 `cfg_id` 优先）：
+    - `blizzard`：若静态实锤表 `resolve_blizzard_gashapon_base_and_tier` 已命中，必返 `None`；
+    - `ch5`：若 `cid in GASHAPON_CFG_NOTES`，必返 `None`；
+    - 优先直查 `gasha_specs[fam][str(cid)]`（返回 `_spec_exact_match=True`, `_spec_fallback_tier=False`）；
+    - 仅精确 `cfg_id` 未收录时，才回退查 `trans_id_list[0]`（0 阶母条目），推导 `upgrade_tier`
+      并标记 `_spec_exact_match=False`, `_spec_fallback_tier=True`。
+    """
+    try:
+        cid_i = int(cid or 0)
+        fam = str(chapter_family or "").strip().lower()
+        if fam == "blizzard":
+            if not (30000 <= cid_i <= 39999):
+                return None
+            static_base, _static_tier = cc.resolve_blizzard_gashapon_base_and_tier(
+                cid_i, trans_id_list=trans_id_list
+            )
+            if static_base is not None:
+                return None
+        elif fam == "ch5":
+            if cid_i <= 0 or cid_i in cc.GASHAPON_CFG_NOTES:
+                return None
+        else:
+            return None
+
+        snap = _get_overlay_snapshot_fast()
+        specs_root = snap.get("gasha_specs")
+        if not isinstance(specs_root, dict):
+            return None
+        bucket = specs_root.get(fam)
+        if not isinstance(bucket, dict) or not bucket:
+            return None
+
+        # 1. 精确 cfg_id 优先命中（完整表达 1/2 阶精确数值与结构变化）
+        direct = bucket.get(str(cid_i))
+        if isinstance(direct, dict):
+            out = copy.deepcopy(direct)
+            out["_from_crowd_overlay"] = True
+            out["_spec_exact_match"] = True
+            out["_spec_fallback_tier"] = False
+            return out
+
+        # 2. 精确 cfg_id 未收录时，回退查 trans_id_list[0]（0 阶母条目）作为保守近似
+        if isinstance(trans_id_list, (list, tuple)) and len(trans_id_list) >= 2:
+            try:
+                root_cid = int(trans_id_list[0] or 0)
+            except (TypeError, ValueError):
+                root_cid = 0
+            valid_root = (30000 <= root_cid <= 39999) if fam == "blizzard" else (root_cid > 0)
+            if valid_root and root_cid != cid_i:
+                root_entry = bucket.get(str(root_cid))
+                if isinstance(root_entry, dict):
+                    root_tier = int(root_entry.get("upgrade_tier", 0) or 0)
+                    inferred_tier = min(2, max(1, len(trans_id_list) - 1, root_tier + len(trans_id_list) - 1))
+                    out = copy.deepcopy(root_entry)
+                    out["upgrade_tier"] = inferred_tier
+                    out["_from_crowd_overlay"] = True
+                    out["_spec_exact_match"] = False
+                    out["_spec_fallback_tier"] = True
+                    return out
+
+        return None
+    except Exception:
+        return None
+
+
+def lookup_overlay_event_choice(event_id: int) -> Optional[dict]:
+    """查询云端 Data Pack `event_choices` 中指定 `event_id` 的分支配置副本。"""
+    try:
+        eid = int(event_id or 0)
+        if eid <= 0:
+            return None
+        snap = _get_overlay_snapshot_fast()
+        ev_map = snap.get("event_choices")
+        if not isinstance(ev_map, dict):
+            return None
+        entry = ev_map.get(str(eid))
+        if not isinstance(entry, dict):
+            return None
+        out = copy.deepcopy(entry)
+        out["_from_crowd_overlay"] = True
+        return out
+    except Exception:
+        return None
+
+
+def lookup_overlay_wish_task(task_cfg_id: int) -> Optional[dict]:
+    """查询云端 Data Pack `wish_tasks` 中指定 `task_cfg_id` 的任务参数副本。"""
+    try:
+        tid = int(task_cfg_id or 0)
+        if tid <= 0:
+            return None
+        snap = _get_overlay_snapshot_fast()
+        wt_map = snap.get("wish_tasks")
+        if not isinstance(wt_map, dict):
+            return None
+        entry = wt_map.get(str(tid))
+        if not isinstance(entry, dict):
+            return None
+        out = copy.deepcopy(entry)
+        out["_from_crowd_overlay"] = True
+        return out
+    except Exception:
+        return None
+
+
+def get_overlay_wish_tasks_map() -> dict[int, dict]:
+    """返回云端 Data Pack `wish_tasks` 全量只读副本 `{int(task_cfg_id): meta}`。"""
+    try:
+        snap = _get_overlay_snapshot_fast()
+        wt_map = snap.get("wish_tasks")
+        if not isinstance(wt_map, dict) or not wt_map:
+            return {}
+        out: dict[int, dict] = {}
+        for k, entry in wt_map.items():
+            try:
+                tid = int(k)
+            except (TypeError, ValueError):
+                continue
+            if tid <= 0 or not isinstance(entry, dict):
+                continue
+            cp = copy.deepcopy(entry)
+            cp["_from_crowd_overlay"] = True
+            out[tid] = cp
+        return out
+    except Exception:
+        return {}
+
+
+def lookup_overlay_wish_guide(char_id: int) -> Optional[dict]:
+    """查询云端 Data Pack `wish_guides` 中指定 `char_id` 的心愿攻略卡副本。"""
+    try:
+        cid = int(char_id or 0)
+        if cid <= 0:
+            return None
+        snap = _get_overlay_snapshot_fast()
+        wg_map = snap.get("wish_guides")
+        if not isinstance(wg_map, dict):
+            return None
+        entry = wg_map.get(str(cid))
+        if not isinstance(entry, dict):
+            return None
+        out = copy.deepcopy(entry)
+        out["_from_crowd_overlay"] = True
+        return out
+    except Exception:
+        return None
+
+
+def get_overlay_wish_guides_map() -> dict[int, dict]:
+    """返回云端 Data Pack `wish_guides` 全量只读副本 `{int(char_id): meta}`。"""
+    try:
+        snap = _get_overlay_snapshot_fast()
+        wg_map = snap.get("wish_guides")
+        if not isinstance(wg_map, dict) or not wg_map:
+            return {}
+        out: dict[int, dict] = {}
+        for k, entry in wg_map.items():
+            try:
+                cid = int(k)
+            except (TypeError, ValueError):
+                continue
+            if cid <= 0 or not isinstance(entry, dict):
+                continue
+            cp = copy.deepcopy(entry)
+            cp["_from_crowd_overlay"] = True
+            out[cid] = cp
+        return out
+    except Exception:
+        return {}
 
 
 # =====================================================================
@@ -2395,8 +3311,48 @@ def _check_recursive_sanitize_clean(obj: Any) -> bool:
     return True
 
 
+def is_safe_card_title(val: Any) -> bool:
+    """校验卡面标题短文本：<=24 字、通过隐私门禁、不含聊天冒号/时间戳/@/连续标点。"""
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if not s or len(s) > 24:
+        return False
+    if not _is_privacy_clean_str(s):
+        return False
+    if _CARD_TITLE_CHAT_COLON_RE.search(s):
+        return False
+    for pat in _CARD_TEXT_CHAT_DENY_PATTERNS:
+        if pat.search(s):
+            return False
+    return True
+
+
+def is_safe_card_desc(val: Any) -> bool:
+    """
+    校验卡面效果短文本（四重防误截之文本层闸门，与 Worker 字节级一致）：
+    1. 长度 2..80 字且通过强化隐私门禁；
+    2. 拦截聊天文本特征（说话人冒号、时间戳、@ 提及、连续标点）；
+    3. 仅含受限游戏字符集且命中 >= 2 个游戏领域语义锚点词。
+    """
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if len(s) < 2 or len(s) > 80:
+        return False
+    if not _is_privacy_clean_str(s):
+        return False
+    for pat in _CARD_TEXT_CHAT_DENY_PATTERNS:
+        if pat.search(s):
+            return False
+    if not _CARD_DESC_ALLOWED_CHARS_RE.match(s):
+        return False
+    anchor_hits = sum(1 for w in _CARD_DESC_GAME_ANCHOR_WORDS if w in s)
+    return anchor_hits >= 2
+
+
 def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
-    """对 OBSERVE_PAYLOAD_ALLOWED_KEYS 的 45 个字段逐一执行字段级强类型白名单与隐私校验。"""
+    """对 OBSERVE_PAYLOAD_ALLOWED_KEYS 逐一执行字段级强类型白名单与隐私校验（与 Worker 100% 对齐）。"""
     if key in _OBSERVE_PAYLOAD_STAT_DICT_KEYS:
         if not isinstance(val, dict) or len(val) > 6:
             return False, f"payload_field_type_invalid:{key}"
@@ -2405,6 +3361,16 @@ def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
                 return False, f"payload_stat_key_invalid:{key}"
             if not _is_strict_int(dv) or not (-2000 <= dv <= 2000):
                 return False, f"payload_stat_val_invalid:{key}"
+        return True, "ok"
+
+    if key in _OBSERVE_PAYLOAD_STATS_LIST_KEYS:
+        if not isinstance(val, list) or not (2 <= len(val) <= 6):
+            return False, f"payload_field_type_invalid:{key}"
+        seen: set[int] = set()
+        for elem in val:
+            if not _is_strict_int(elem) or not (101 <= elem <= 106) or elem in seen:
+                return False, f"payload_list_elem_invalid:{key}"
+            seen.add(elem)
         return True, "ok"
 
     if key in _OBSERVE_PAYLOAD_INT_LIST_KEYS:
@@ -2423,6 +3389,8 @@ def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
     if key in _OBSERVE_PAYLOAD_INT_KEYS:
         if not _is_strict_int(val):
             return False, f"payload_field_type_invalid:{key}"
+        if key == "inferred_stat_id" and val not in (0, 101, 102, 103, 104, 105, 106):
+            return False, "payload_field_range_invalid:inferred_stat_id"
         return True, "ok"
 
     if key == "confidence":
@@ -2446,6 +3414,16 @@ def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
             return False, "payload_field_enum_invalid:entity_kind"
         return True, "ok"
 
+    if key == "obs_phase":
+        if not isinstance(val, str) or val not in WISH_TASK_OBS_PHASES:
+            return False, "payload_field_enum_invalid:obs_phase"
+        return True, "ok"
+
+    if key == "inferred_kind":
+        if not isinstance(val, str) or val not in WISH_TASK_OBS_INFERRED_KINDS:
+            return False, "payload_field_enum_invalid:inferred_kind"
+        return True, "ok"
+
     if key == "cat":
         if not isinstance(val, str) or val not in STORE_OVERLAY_ALLOWED_CATS:
             return False, "payload_field_enum_invalid:cat"
@@ -2459,6 +3437,16 @@ def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
     if key == "tier_color":
         if not isinstance(val, str) or val not in GASHA_TIER_COLORS:
             return False, "payload_field_enum_invalid:tier_color"
+        return True, "ok"
+
+    if key == "card_title":
+        if not is_safe_card_title(val):
+            return False, "payload_unsafe_card_title"
+        return True, "ok"
+
+    if key == "card_desc":
+        if not is_safe_card_desc(val):
+            return False, "payload_unsafe_card_desc"
         return True, "ok"
 
     if key in ("local_conflict_reason", "name", "title", "reason"):

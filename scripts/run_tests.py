@@ -40,6 +40,7 @@ _WEIGHT_CACHE_PATH = os.path.join(tempfile.gettempdir(), "lqsncoach_test_weights
 PRIVATE_ONLY_TESTS = {
     "test_anti_spam_guard.py",
     "test_card_swap.py",
+    "test_check_upstream_diff.py",
     "test_crowd_ui_cli.py",
     "test_ev_golden_gate.py",
     "test_hud_bookmark.py",

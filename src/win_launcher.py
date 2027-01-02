@@ -4518,6 +4518,11 @@ class LQSNCoachDesktopApp:
         extra_snap = {
             "last_train_cmds_count": len(self.mirror.last_train_cmds) if self.mirror else 0,
             "last_train_cmds": list(self.mirror.last_train_cmds) if (self.mirror and self.mirror.last_train_cmds) else [],
+            "recent_train_history": (
+                list(self.mirror.recent_train_history)
+                if (self.mirror and getattr(self.mirror, "recent_train_history", None))
+                else []
+            ),
             "strategy": self.strategy_name,
             "is_custom_strategy": is_custom_strat,
             "base_strategy": base_strat,

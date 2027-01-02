@@ -2204,14 +2204,16 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertAlmostEqual(rx_by_name["餐车"], 0.500, places=3)
         self.assertAlmostEqual(rx_by_name["营舍"], 0.806, places=3)
 
-    def test_tuesday_refresh_eve_uncleared_shop_blocks_train_ev_and_prompts_return(self) -> None:
+    def test_tuesday_refresh_eve_uncleared_shop_hides_main_entry_but_shows_train_ev_in_ycjm02(self) -> None:
         """
         QoL 回归：第 2 周周二 (R09) 与第 7 周周二 (R44) 刷店前夜未清仓时，
-        1) ycjm01 压掉训练 EV 气泡并在顶栏标出「明日刷店 · 先清商店」（含纯付费货/囤药，不依赖「0金·速领」字样）；
-        2) ycjm02 彻底不展示训练 EV 气泡，改为在右上角返回键旁弹出「↩ 退回清仓」警示胶囊并保留商店清单；
-        3) 买完清仓（商店无必买）后立刻放行正常训练 EV；
-        4) 非刷店平日（如 R02 / R08）普通可选好货照常展示训练 EV；关闭 show_shop 时不阻断；
-        5) 外部打分器模式与 W2~W6 周日未清仓误进 ycjm02 同样显示「↩ 退回清仓」且隐藏训练分。
+        1) ycjm01 主界面压掉训练入口气泡并在顶栏标出「明日刷店 · 先清商店」（含纯付费货/囤药，不依赖「0金·速领」字样）；
+        2) 若玩家仍主动点进 ycjm02 训练页，保留右上角「↩ 退回清仓」警示胶囊、商店清单与顶栏提醒，
+           同时仍照常显示训练 EV 数值（Fail-Open，避免商店误判把玩家卡死）；
+        3) 仅剩普通付费属性书或买完清仓后，ycjm01 / ycjm02 均放行正常训练 EV 且不弹退回清仓；
+        4) 非刷店平日（如 R02 / R08）与关闭 show_shop 时均正常放行且不弹退回清仓；
+        5) 外部打分器模式与 W2~W6 周日未清仓进入 ycjm02 同样「保留退回清仓警告 + 照常显示训练分」，
+           且 weekend_main 首屏仍隐藏入口引导。
         """
         cat = coach_catalogs.BLIZZARD_STORE_ITEM_CATALOG
         sc_wd = [
@@ -2235,7 +2237,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
         paid_items = [{"id": 31045, "kind": "bond", "name": "器材手册", "count": 1, "price": 50}]
         paid_badge = "🛒 器材手册(50金)"
 
-        # 1) 第 2 周周二 (R09, 雪原与老剧本 ch5) 未清仓：ycjm01 与 ycjm02 均拦截训练 EV
+        # 1) 第 2 周周二 (R09, 雪原与老剧本 ch5) 未清仓：ycjm01 压掉入口引导；ycjm02 保留退回清仓警告且照常显示训练 EV
         for cid in (6, 7, 5):
             st_r09 = {
                 "chapter_cfg_id": cid,
@@ -2254,7 +2256,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
                 extract_weekday_shop_items_fn=lambda *_a, **_kw: paid_items,
                 extract_weekday_shop_badge_fn=lambda *_a, **_kw: paid_badge,
             )
-            self.assertFalse(any(s.get("style") in ("best", "second") for s in sp01), f"ch{cid} R09 ycjm01 应压掉训练标: {sp01}")
+            self.assertFalse(any(s.get("style") in ("best", "second") for s in sp01), f"ch{cid} R09 ycjm01 应压掉训练入口标: {sp01}")
             self.assertTrue(any(s.get("style") == "shop" for s in sp01))
             self.assertIn("明日刷店 · 先清商店", tr01)
 
@@ -2266,15 +2268,17 @@ class TestBlizzardHudBadges(unittest.TestCase):
                 extract_weekday_shop_items_fn=lambda *_a, **_kw: paid_items,
                 extract_weekday_shop_badge_fn=lambda *_a, **_kw: paid_badge,
             )
-            self.assertFalse(any(s.get("style") in ("best", "second") for s in sp02), f"ch{cid} R09 ycjm02 不得给训练 EV: {sp02}")
-            self.assertFalse(any("EV " in str(s.get("left", "")) for s in sp02), f"ch{cid} R09 ycjm02 不得残留 EV 文本: {sp02}")
+            self.assertTrue(
+                any(s.get("style") == "best" and "EV 185" in str(s.get("left", "")) for s in sp02),
+                f"ch{cid} R09 ycjm02 应照常显示训练 EV: {sp02}",
+            )
             ret_specs = [s for s in sp02 if s.get("style") == "warn" and "退回清仓" in str(s.get("left", ""))]
-            self.assertEqual(len(ret_specs), 1, f"ch{cid} R09 ycjm02 应弹出 1 枚退回清仓胶囊: {sp02}")
+            self.assertEqual(len(ret_specs), 1, f"ch{cid} R09 ycjm02 应保留 1 枚退回清仓警告胶囊: {sp02}")
             self.assertIn("明日刷店", ret_specs[0]["right"])
             self.assertTrue(any(s.get("style") == "shop" for s in sp02))
             self.assertIn("明日刷店 · 退回清仓", tr02)
 
-        # 2) 第 2 周周二 R09 仅剩普通付费纯属性书 (kind='stat') 时软放行，不藏死训练 EV；买空后同样放行
+        # 2) 第 2 周周二 R09 仅剩普通付费纯属性书 (kind='stat') 时软放行，不藏死训练入口也不弹退回清仓；买空后同样放行
         st_r09_done = {"chapter_cfg_id": 6, "round": 6, "exp_round": 9, "round_type": 1, "gold": 150, "ps": 90, "max_ps": 130}
         stat_only_items = [
             {"id": 31020, "kind": "stat", "name": "投射秘籍+", "count": 2, "price": 70},
@@ -2311,7 +2315,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
                 f"{mode} 纯文本属性书回退应软放行: {sp_stat_txt}",
             )
 
-        # 2b) 买空清仓后：ycjm01 / ycjm02 立即放行正常训练 EV
+        # 2b) 买空清仓后：ycjm01 / ycjm02 立即放行正常训练 EV 且清除退回清仓提示
         for mode in ("ycjm01", "ycjm02"):
             sp_done, tr_done = hud_badges.build_badges_for_mode(
                 mode,
@@ -2325,9 +2329,20 @@ class TestBlizzardHudBadges(unittest.TestCase):
             self.assertFalse(any("退回清仓" in str(s.get("left", "")) for s in sp_done))
             self.assertNotIn("退回清仓", tr_done)
 
-        # 3) 第 7 周周二 R44 同样拦截 ycjm02；非刷店平日 (R02 / R08) 普通好货不拦截；关闭 show_shop 不拦截
+        # 3) 第 7 周周二 R44：ycjm01 压掉入口引导，ycjm02 保留退回清仓警告且照常显示训练 EV；非刷店平日与关闭 show_shop 均不弹退回清仓
         st_r44 = {"chapter_cfg_id": 6, "round": 31, "exp_round": 44, "round_type": 1, "gold": 200, "ps": 90, "max_ps": 130}
-        sp44, _ = hud_badges.build_badges_for_mode(
+        sp44_01, tr44_01 = hud_badges.build_badges_for_mode(
+            "ycjm01",
+            st_r44,
+            last_turn_scored=sc_wd,
+            store_item_catalog=cat,
+            extract_weekday_shop_items_fn=lambda *_a, **_kw: paid_items,
+            extract_weekday_shop_badge_fn=lambda *_a, **_kw: paid_badge,
+        )
+        self.assertFalse(any(s.get("style") in ("best", "second") for s in sp44_01))
+        self.assertIn("明日刷店 · 先清商店", tr44_01)
+
+        sp44, tr44 = hud_badges.build_badges_for_mode(
             "ycjm02",
             st_r44,
             last_turn_scored=sc_wd,
@@ -2335,12 +2350,14 @@ class TestBlizzardHudBadges(unittest.TestCase):
             extract_weekday_shop_items_fn=lambda *_a, **_kw: paid_items,
             extract_weekday_shop_badge_fn=lambda *_a, **_kw: paid_badge,
         )
+        self.assertTrue(any(s.get("style") == "best" and "EV 185" in str(s.get("left", "")) for s in sp44))
+        self.assertTrue(any(s.get("style") == "shop" for s in sp44))
         self.assertTrue(any(s.get("style") == "warn" and "退回清仓" in str(s.get("left", "")) for s in sp44))
-        self.assertFalse(any(s.get("style") in ("best", "second") for s in sp44))
+        self.assertIn("明日刷店 · 退回清仓", tr44)
 
         for non_rf_r in (2, 8):
             st_norm = {"chapter_cfg_id": 6, "round": non_rf_r, "exp_round": non_rf_r, "round_type": 1, "gold": 200, "ps": 90, "max_ps": 130}
-            sp_n, _ = hud_badges.build_badges_for_mode(
+            sp_n, tr_n = hud_badges.build_badges_for_mode(
                 "ycjm02",
                 st_norm,
                 last_turn_scored=sc_wd,
@@ -2349,6 +2366,8 @@ class TestBlizzardHudBadges(unittest.TestCase):
                 extract_weekday_shop_badge_fn=lambda *_a, **_kw: paid_badge,
             )
             self.assertTrue(any(s.get("style") == "best" and "EV 185" in str(s.get("left", "")) for s in sp_n), f"R{non_rf_r} 非刷店日不得拦截训练 EV: {sp_n}")
+            self.assertFalse(any("退回清仓" in str(s.get("left", "")) for s in sp_n))
+            self.assertNotIn("退回清仓", tr_n)
 
         sp_no_shop, _ = hud_badges.build_badges_for_mode(
             "ycjm02",
@@ -2360,8 +2379,9 @@ class TestBlizzardHudBadges(unittest.TestCase):
             extract_weekday_shop_badge_fn=lambda *_a, **_kw: paid_badge,
         )
         self.assertTrue(any(s.get("style") == "best" for s in sp_no_shop))
+        self.assertFalse(any("退回清仓" in str(s.get("left", "")) for s in sp_no_shop))
 
-        # 4) 外部打分器模式在 R09 未清仓进 ycjm02 同样拦截并提示退回清仓
+        # 4) 外部打分器模式在 R09 未清仓进 ycjm02 同样保留退回清仓警告并照常显示训练分
         sc_ext = [
             dict(sc_wd[0], external_score=88.5, external_rank=1, external_is_best=True, external_tag="优选"),
             dict(sc_wd[1], external_score=72.0, external_rank=2, external_is_best=False, external_tag=""),
@@ -2374,11 +2394,12 @@ class TestBlizzardHudBadges(unittest.TestCase):
             extract_weekday_shop_items_fn=lambda *_a, **_kw: paid_items,
             extract_weekday_shop_badge_fn=lambda *_a, **_kw: paid_badge,
         )
-        self.assertFalse(any(s.get("style") in ("best", "second") for s in sp_ext))
+        self.assertTrue(any(s.get("style") == "best" and "88.5" in str(s.get("left", "")) for s in sp_ext))
+        self.assertTrue(any(s.get("style") == "shop" for s in sp_ext))
         self.assertTrue(any(s.get("style") == "warn" and "退回清仓" in str(s.get("left", "")) for s in sp_ext))
         self.assertIn("退回清仓", tr_ext)
 
-        # 5) W2~W6 周日未清仓误进加训 ycjm02 同样拦截并提示退回清仓；第 1 周周日不拦截
+        # 5) W2~W6 周日未清仓：weekend_main 首屏仍隐藏入口引导；进 ycjm02 保留退回清仓警告同时照常显示训练 EV
         st_w2_sun = {
             "chapter_cfg_id": 6,
             "exp_round": 14,
@@ -2401,18 +2422,27 @@ class TestBlizzardHudBadges(unittest.TestCase):
             "scored_sat_trains": [dict(sc_wd[0], route_ev=260.0)],
             "act_ev_map": {(0, 4): {"total_ev": 260.0, "sat_ev": 260.0}},
         }
+        sp_sun_main, _ = hud_badges.build_badges_for_mode(
+            "weekend_main", st_w2_sun, last_wk_adv=wk_sun_train, store_item_catalog=cat
+        )
+        self.assertFalse(any(s.get("style") == "best" for s in sp_sun_main))
+        self.assertTrue(any(s.get("style") == "shop" for s in sp_sun_main))
+
         sp_sun_02, tr_sun_02 = hud_badges.build_badges_for_mode(
             "ycjm02", st_w2_sun, last_wk_adv=wk_sun_train, store_item_catalog=cat
         )
-        self.assertFalse(any(s.get("style") in ("best", "second") for s in sp_sun_02))
+        self.assertTrue(any(s.get("style") == "best" and "EV 260" in str(s.get("left", "")) for s in sp_sun_02))
+        self.assertTrue(any(s.get("style") == "shop" for s in sp_sun_02))
         self.assertTrue(any(s.get("style") == "warn" and "退回清仓" in str(s.get("left", "")) for s in sp_sun_02))
         self.assertIn("退回清仓", tr_sun_02)
 
         st_w1_sun = dict(st_w2_sun, exp_round=7)
-        sp_w1_02, _ = hud_badges.build_badges_for_mode(
+        sp_w1_02, tr_w1_02 = hud_badges.build_badges_for_mode(
             "ycjm02", st_w1_sun, last_wk_adv=dict(wk_sun_train, day_tag="第1周·周日"), store_item_catalog=cat
         )
         self.assertTrue(any(s.get("style") == "best" for s in sp_w1_02))
+        self.assertFalse(any("退回清仓" in str(s.get("left", "")) for s in sp_w1_02))
+        self.assertNotIn("退回清仓", tr_w1_02)
 
     def test_sunday_gamble_work_option_hud_badges_never_show_unconditional_heavy_work(self):
         """周日怪味饮料+ 动态期权：地图/打工馆/商店清单精准展示条件动作，不误渲染为无条件重度打工。"""

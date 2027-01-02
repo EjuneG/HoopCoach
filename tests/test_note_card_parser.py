@@ -979,6 +979,146 @@ class TestNoteFrontStickersAndBorders(unittest.TestCase):
                 bad_heads.append(f"{os.path.basename(hp)}(corr={corr:.3f})")
         self.assertEqual(bad_heads, [], f"检测到已实装角色仍在使用 Q 版假占位图: {bad_heads}")
 
+    def test_issue79_fujimatsu_and_warm_hair_rainbow_red_no_busujima_hijack(self) -> None:
+        """
+        Issue #79 回归：
+        1. 暖红/橘发角色（1014 藤松、1009 克拉丽丝、1038 降旗、1001 澪奈）在 7 阶彩卡（含左侧大面积彩虹渐变与右侧粉紫斜角）
+           与 6 阶红卡下均精准命中本尊，绝不被 1018 毒岛 / 1047 日向等带背景 card_avatar 劫持；
+        2. 7 阶彩卡背景去背绝不误吞橘红头发。
+        """
+        def _make_card(aid: int, style: str, *, expose_bg_shift: bool = False) -> Image.Image:
+            cw, ch = 120, 140
+            card = Image.new("RGB", (cw, ch), (248, 250, 253))
+            px = card.load()
+            for y in range(int(ch * 0.50)):
+                for x in range(cw):
+                    if style == "rainbow":
+                        fx, fy = x / max(1, cw - 1), y / max(1, int(ch * 0.50) - 1)
+                        px[x, y] = (
+                            int(max(0, min(255, 250 * (1.0 - 0.65 * fy) + 25 * fx))),
+                            int(max(0, min(255, 235 * (1.0 - 0.20 * fx) - 20 * fy))),
+                            int(max(0, min(255, 65 + 185 * fy + 45 * fx))),
+                        )
+                    else:
+                        t = (x / cw) * 0.4 + (y / (ch * 0.5)) * 0.6
+                        px[x, y] = (
+                            min(255, int(218 * (0.90 + 0.14 * t))),
+                            min(255, int(106 * (0.85 + 0.26 * t))),
+                            min(255, int(72 * (0.82 + 0.30 * t))),
+                        )
+            draw = ImageDraw.Draw(card)
+            draw.polygon(
+                [(int(cw * 0.36), int(ch * 0.48)), (int(cw * 0.44), int(ch * 0.22)), (int(cw * 0.44), int(ch * 0.48))],
+                fill=(225, 130, 230),
+            )
+            with Image.open(find_head_path(aid)) as hd:
+                if expose_bg_shift:
+                    rgba = hd.convert("RGBA").resize((int(cw * 0.29), int(ch * 0.36)), Image.Resampling.BILINEAR)
+                    card.paste(rgba, (int(cw * 0.16), int(ch * 0.10)), rgba)
+                else:
+                    rgba = hd.convert("RGBA").resize((int(cw * 0.33), int(ch * 0.41)), Image.Resampling.BILINEAR)
+                    card.paste(rgba, (int(cw * 0.085), int(ch * 0.075)), rgba)
+            return card
+
+        for aid in (1014, 1009, 1038, 1001):
+            for style, br in (("rainbow", 7), ("red", 6)):
+                for shift in (False, True):
+                    card = _make_card(aid, style, expose_bg_shift=shift)
+                    m = self.matcher.match_real_card(card, is_gray=False, border_rank=br)
+                    self.assertIsNotNone(m, f"aid={aid} style={style} shift={shift} should match")
+                    self.assertEqual(
+                        m["actor_id"],
+                        aid,
+                        f"aid={aid} style={style} shift={shift} 被误识为 {m['actor_id']}({m['actor_name']}) conf={m['confidence']}",
+                    )
+
+    def test_color_hist_pure_head_domain_and_card_avatars_self_match_guard(self) -> None:
+        """
+        防毒岛/日向「域偏移黑洞」门禁：
+        1. 任何拥有官方透明底 portrait_head 的角色，其 color_hist_templates 严禁混入不透明带背景 card_avatar 模板（必须恰好 1 份）；
+        2. 现存全部 data/hoopgirls/card_avatars/*.png 实机裁片，在全服公平透明底主轨下必须 100% 精准命中本尊。
+        """
+        import glob
+
+        self.matcher.ensure_loaded()
+        for p in sorted(glob.glob(os.path.join(nvs.HEADS_DIR, "portrait_head_*.png"))):
+            aid = int(os.path.basename(p).split("_")[2])
+            self.assertEqual(
+                len(self.matcher.color_hist_templates.get(aid, [])),
+                1,
+                f"角色 {aid} 已有透明底 portrait_head，禁止混入不透明 card_avatar 污染 color_hist_templates",
+            )
+
+        for p in sorted(glob.glob(os.path.join(nvs.CARD_AVATARS_DIR, "*.png"))):
+            bn = os.path.basename(p)
+            true_aid = int(bn.split("_")[0])
+            style = "red" if "_red" in bn.lower() else "rainbow"
+            with Image.open(p) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                m = self.matcher.match_color_hist(
+                    rgb.crop((0, 0, w, int(h * 0.68))),
+                    rgb.crop((0, int(h * 0.68), w, h)),
+                    mask_tl_badge=False,
+                    card_bg_style=style,
+                )
+            self.assertIsNotNone(m, f"实机样本 {bn} 在纯透明底主轨下未命中")
+            self.assertEqual(
+                m["actor_id"],
+                true_aid,
+                f"实机样本 {bn} 应命中 {true_aid}，实得 {m['actor_id']}({m['actor_name']}) conf={m['confidence']}",
+            )
+
+    def test_all_released_actors_rainbow_and_red_confusion_guard(self) -> None:
+        """
+        全服已实装角色防串扰混淆矩阵门禁（未来新转正角色自动受检）：
+        遍历 characters.json 全部 released=True 球员，在 7 阶彩卡与 6 阶红卡标准卡片合成下必须 100% 精准命中本尊，
+        杜绝「修一个角色或调一次去背阈值导致其他角色批量漂移成毒岛/某黑洞角色」的回归。
+        """
+        import json
+
+        with open(nvs.CHAR_DB_FILE, encoding="utf-8") as f:
+            chars = json.load(f)
+        released_ids = sorted(
+            int(c["id"]) for c in chars if c.get("kind") == "player" and c.get("released") is True
+        )
+        self.assertGreaterEqual(len(released_ids), 40)
+
+        def _synth(aid: int, style: str) -> Image.Image:
+            cw, ch = 120, 140
+            card = Image.new("RGB", (cw, ch), (248, 250, 253))
+            px = card.load()
+            for y in range(int(ch * 0.50)):
+                for x in range(cw):
+                    if style == "rainbow":
+                        fx, fy = x / max(1, cw - 1), y / max(1, int(ch * 0.50) - 1)
+                        px[x, y] = (
+                            int(max(0, min(255, 250 * (1.0 - 0.65 * fy) + 25 * fx))),
+                            int(max(0, min(255, 235 * (1.0 - 0.20 * fx) - 20 * fy))),
+                            int(max(0, min(255, 65 + 185 * fy + 45 * fx))),
+                        )
+                    else:
+                        t = (x / cw) * 0.4 + (y / (ch * 0.5)) * 0.6
+                        px[x, y] = (
+                            min(255, int(218 * (0.90 + 0.14 * t))),
+                            min(255, int(106 * (0.85 + 0.26 * t))),
+                            min(255, int(72 * (0.82 + 0.30 * t))),
+                        )
+            with Image.open(find_head_path(aid)) as hd:
+                rgba = hd.convert("RGBA").resize((int(cw * 0.33), int(ch * 0.41)), Image.Resampling.BILINEAR)
+                card.paste(rgba, (int(cw * 0.085), int(ch * 0.075)), rgba)
+            return card
+
+        failures: list[str] = []
+        for aid in released_ids:
+            for style, br in (("rainbow", 7), ("red", 6)):
+                m = self.matcher.match_real_card(_synth(aid, style), is_gray=False, border_rank=br)
+                if not m:
+                    failures.append(f"{aid}({style})->None")
+                elif m["actor_id"] != aid:
+                    failures.append(f"{aid}({style})->{m['actor_id']}({m['actor_name']},conf={m['confidence']})")
+        self.assertEqual(failures, [], f"全服已实装角色防串扰体检失败: {failures}")
+
 
 if __name__ == "__main__":
     unittest.main()

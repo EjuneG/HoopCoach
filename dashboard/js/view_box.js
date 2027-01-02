@@ -449,7 +449,9 @@ function _renderBoxSubTabContent() {
         if (!kw) return true;
         const tierLbl = noteTierName(n.rank);
         const spLbl = n.sp_kind === "snow_exp" ? "雪原 踏雪游龙" : (n.sp_kind === "superpower" ? "超能力 旧赛季" : "");
-        return `${n.actor_name} ${n.friend} ${n.highlights} ${spLbl} ${tierLbl} ${n.rank}阶 ${n.score}`.toLowerCase().includes(kw);
+        const srcs = Array.isArray(n.borrow_sources) ? n.borrow_sources : [];
+        const srcLbl = `${srcs.includes("guild") ? "协会" : ""} ${srcs.includes("friend") ? "好友" : ""}`;
+        return `${n.actor_name} ${n.friend} ${srcLbl} ${n.highlights} ${spLbl} ${tierLbl} ${n.rank}阶 ${n.score}`.toLowerCase().includes(kw);
       })
       .sort((a, b) => (isSnowNote(b) ? 1 : 0) - (isSnowNote(a) ? 1 : 0));
 
@@ -697,6 +699,13 @@ function _renderBoxSubTabContent() {
       return `<div class="box-note-clauses">${factorBadge}${chipsHtml}</div>`;
     };
     const archiveTip = tab === "bor_notes" ? "标记好友已换下并归档" : "标记已分解/不再使用并归档";
+    const defaultNoteLimit = 120;
+    const notesExpanded = state.boxNotesExpandedTab === tab;
+    const shownNotes = notesExpanded ? filtered : filtered.slice(0, defaultNoteLimit);
+    const hiddenNoteCount = Math.max(0, filtered.length - shownNotes.length);
+    const moreNotesHtml = hiddenNoteCount > 0
+      ? `<div style="display:flex;justify-content:center;padding:10px 0 2px"><button class="action-btn action-btn-sm" id="btn-box-notes-expand" type="button">显示前 ${shownNotes.length} / 共 ${filtered.length} 条 · 展开其余 ${hiddenNoteCount} 条</button></div>`
+      : "";
     host.innerHTML = noteToolbarHtml + `
       <div class="table-wrap">
         <table class="data-table box-notes-table">
@@ -704,7 +713,7 @@ function _renderBoxSubTabContent() {
             <tr><th>球员</th><th>品质</th><th>总分</th>${tab === "bor_notes" ? "<th>助战来源</th>" : ""}<th>词条亮点</th><th>来源</th><th>操作</th></tr>
           </thead>
           <tbody>
-            ${filtered.slice(0, 60).map((n) => {
+            ${shownNotes.map((n) => {
               const isRainbow = Number(n.rank || 0) >= 7;
               const hlCellHtml = renderTableHighlightChips(n);
               return `
@@ -727,8 +736,16 @@ function _renderBoxSubTabContent() {
           </tbody>
         </table>
       </div>
+      ${moreNotesHtml}
     `;
     bindNoteToolbar();
+    const expandNotesBtn = $("btn-box-notes-expand");
+    if (expandNotesBtn) {
+      expandNotesBtn.addEventListener("click", () => {
+        state.boxNotesExpandedTab = tab;
+        renderBoxSubTab();
+      });
+    }
     // 7 阶彩笔记实体闪卡虹光：平时点彩徽章可轻闪回味；刚首次出彩的新笔记顺路自动闪一次并就地消费
     host.querySelectorAll("tr.note-row-rainbow").forEach((tr) => {
       const badge = tr.querySelector(".note-tier-holo-cell .badge-note-rainbow");

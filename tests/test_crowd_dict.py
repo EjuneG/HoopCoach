@@ -1946,5 +1946,458 @@ class TestStoreOcrAndDualFactorConvergence(unittest.TestCase):
         self.assertEqual(built["ppa_bucket"], 5)
 
 
+class TestCrowdDictV2DataPackAndGashaSpecs(unittest.TestCase):
+    """刀 1 专项单测：统一 Data Pack 骨架、per_stat_gain 零腰斩转译、精确 cfg_id 优先与新观测白名单。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_cache = cd.OVERLAY_CACHE_PATH
+        cd.OVERLAY_CACHE_PATH = os.path.join(self._tmp.name, "overlay.json")
+        cd.reset_overlay_cache()
+
+    def tearDown(self) -> None:
+        cd.reset_overlay_cache()
+        cd.OVERLAY_CACHE_PATH = self._orig_cache
+        self._tmp.cleanup()
+
+    def _load_overlay_into_cache(self, raw_ov: dict) -> dict:
+        signed = _sign_overlay(raw_ov)
+        ov_bytes = json.dumps(signed, ensure_ascii=False).encode("utf-8")
+
+        def _opener(req, timeout=5.0):
+            return _FakeHTTPResponse(ov_bytes, status=200)
+
+        res = cd.refresh_overlay_sync(force=True, opener=_opener, base_url="https://mock.worker.example")
+        self.assertTrue(res["ok"], f"refresh_overlay_sync failed: {res}")
+        return signed
+
+    def test_unified_data_pack_validation_and_bad_item_isolation(self) -> None:
+        raw_ov = _sign_overlay({
+            "schema": 1,
+            "dict_version": "2027-01-02.1",
+            "ingest_enabled": True,
+            "min_client_version": "0.34.0",
+            "published_at": "2027-01-02T16:00:00+08:00",
+            "notes": "统一 Data Pack 测试",
+            "sig": "ed25519:dGVzdA==",
+            "future_v3_key": {"hello": 1},
+            "store_items": {"blizzard": {}, "ch5": {}},
+            "blizzard_gashapon": {},
+            "gasha_specs": {
+                "blizzard": {
+                    # 合法双维（per_stat_gain）
+                    "30390": {
+                        "name": "以寒淬骨+",
+                        "short": "体意+105/上限-20",
+                        "tier_color": "gold",
+                        "orig_price": 100,
+                        "upgrade_tier": 0,
+                        "stats": [104, 106],
+                        "per_stat_gain": 105,
+                        "ps_cap_delta": -20,
+                        "ppa_bucket": 3,
+                        "provisional": False,
+                    },
+                    # 合法全六维（不引入 all_6）
+                    "30391": {
+                        "name": "全维冬训",
+                        "short": "全维+20",
+                        "tier_color": "purple",
+                        "orig_price": 80,
+                        "stats": [101, 102, 103, 104, 105, 106],
+                        "per_stat_gain": 20,
+                        "ppa_bucket": 2,
+                    },
+                    # 非法：严禁旧歧义键名 gain
+                    "30380": {"name": "非法旧gain", "stats": [104, 106], "gain": 105},
+                    # 非法：rec_one_stat 与 rec_two_stats 互斥
+                    "30381": {"name": "互斥推荐", "rec_one_stat": True, "rec_two_stats": True, "per_stat_gain": 30},
+                    # 非法：drain_all_ps 与 no_drain_ps 互斥
+                    "30382": {"name": "互斥耗体", "drain_all_ps": True, "no_drain_ps": True},
+                    # 非法：stat 与 stats 同时指定
+                    "30383": {"name": "互斥维度", "stat": 101, "stats": [104, 106], "per_stat_gain": 30},
+                    # 非法：gain_min > gain_max
+                    "30384": {"name": "非法区间", "rec_one_stat": True, "gain_min": 90, "gain_max": 20},
+                },
+                "ch5": {},
+            },
+            "event_choices": {
+                "9101234": {
+                    "name": "林原存钱心愿",
+                    "branches": {
+                        "1": {"ps": 20, "coins": 50, "props": {"101": 15}, "max_props": {"101": 20}, "label": "稳妥存钱"},
+                        "2": {"ps": -10, "coins": 120, "label": "全力攒金"},
+                    },
+                },
+                # 非法分支键 99 仅跳过单条
+                "9109999": {"name": "坏事件", "branches": {"99": {"ps": 10}}},
+            },
+            "wish_tasks": {
+                "113": {
+                    "char_id": 1030,
+                    "name": "存钱大作战",
+                    "kind": "gold_hold",
+                    "target": 500,
+                    "stat_id": 0,
+                    "reward_ev": 120,
+                    "reward_mode": "free_shop",
+                    "short": "存满500金",
+                },
+                # 非法 kind 仅跳过单条
+                "999": {"kind": "evil_kind", "target": 100},
+            },
+            "wish_guides": {
+                "1020": {
+                    "wish_name": "标签配方",
+                    "headline": "优先凑齐3速+2技标签触发大成功",
+                    "short": "3速+2技",
+                    "trigger_views": ["WishRecipeView"],
+                },
+                # 缺 headline 仅跳过单条
+                "1021": {"wish_name": "缺标题"},
+            },
+            "verified_overrides": {
+                "gasha_specs": {
+                    "blizzard": {
+                        "30001": {
+                            "max_client_version": "0.36.9",
+                            "name": "勘误覆盖测试",
+                            "short": "投射+99",
+                            "stat": 101,
+                            "per_stat_gain": 99,
+                            "orig_price": 80,
+                            "ppa_bucket": 2,
+                        },
+                        # 缺 max_client_version 跳过
+                        "30002": {"name": "缺版本", "stat": 101, "per_stat_gain": 50},
+                    }
+                }
+            },
+        })
+
+        sanitized, stats = cd.validate_and_sanitize_overlay(raw_ov)
+        self.assertIsNotNone(sanitized)
+        self.assertTrue(stats["ok"])
+        self.assertEqual(stats["accepted_gasha_specs_blizzard"], 2)
+        self.assertEqual(stats["accepted_event_choices"], 1)
+        self.assertEqual(stats["accepted_wish_tasks"], 1)
+        self.assertEqual(stats["accepted_wish_guides"], 1)
+        self.assertEqual(stats["accepted_verified_overrides"], 1)
+        self.assertEqual(stats["skipped_items"], 9)
+        self.assertEqual(sanitized["sig"], "ed25519:dGVzdA==")  # type: ignore[index]
+        self.assertNotIn("future_v3_key", sanitized)  # type: ignore[operator]
+
+        # 加载进内存并测试统一 Data Pack 读接口与版本门禁
+        self._load_overlay_into_cache(raw_ov)
+        self.assertEqual(cd.lookup_overlay_event_choice(9101234)["branches"]["1"]["coins"], 50)  # type: ignore[index]
+        self.assertEqual(cd.lookup_overlay_wish_task(113)["target"], 500)  # type: ignore[index]
+        self.assertEqual(cd.get_overlay_wish_tasks_map()[113]["kind"], "gold_hold")
+        self.assertIn("3速+2技", cd.lookup_overlay_wish_guide(1020)["headline"])  # type: ignore[index]
+        self.assertIn(1020, cd.get_overlay_wish_guides_map())
+
+        # verified_overrides 版本门禁：<= 0.36.9 生效，0.37.0 失效
+        vo_hit = cd.lookup_verified_override("gasha_specs", 30001, "blizzard", app_version="0.36.0")
+        self.assertIsNotNone(vo_hit)
+        self.assertEqual(vo_hit["per_stat_gain"], 99)  # type: ignore[index]
+        self.assertIsNone(cd.lookup_verified_override("gasha_specs", 30001, "blizzard", app_version="0.37.0"))
+
+        # 旧版 v1 overlay（无新顶层键）仍 100% 零破坏通过
+        legacy_ov = _sign_overlay({
+            "schema": 1,
+            "dict_version": "2026-12-28.1",
+            "ingest_enabled": True,
+            "min_client_version": "0.32.0",
+            "published_at": "",
+            "notes": "legacy",
+            "store_items": {"blizzard": {}, "ch5": {}},
+            "blizzard_gashapon": {},
+        })
+        san_leg, st_leg = cd.validate_and_sanitize_overlay(legacy_ov)
+        self.assertIsNotNone(san_leg)
+        self.assertTrue(st_leg["ok"])
+        self.assertEqual(san_leg["gasha_specs"], {"blizzard": {}, "ch5": {}})  # type: ignore[index]
+        self.assertEqual(san_leg["sig"], "")  # type: ignore[index]
+
+    def test_gasha_specs_per_stat_gain_no_halving_and_exact_vs_fallback(self) -> None:
+        from ev import gacha as ev_gacha
+        from ev import primitives as ev_prim
+        import gacha_visual_parser as gvp
+
+        self._load_overlay_into_cache({
+            "schema": 1,
+            "dict_version": "2027-01-02.2",
+            "ingest_enabled": True,
+            "min_client_version": "0.34.0",
+            "published_at": "",
+            "notes": "gasha_specs consumption",
+            "sig": "",
+            "store_items": {"blizzard": {}, "ch5": {}},
+            "blizzard_gashapon": {},
+            "gasha_specs": {
+                "blizzard": {
+                    # 静态已知 30001 必须被普通 gasha_specs 硬锁拒绝
+                    "30001": {"name": "企图覆盖静态", "stat": 101, "per_stat_gain": 250, "orig_price": 80},
+                    # 双维 per_stat_gain=105（绝不能腰斩成 52）
+                    "30390": {
+                        "name": "以寒淬骨+",
+                        "short": "体意+105",
+                        "tier_color": "gold",
+                        "orig_price": 100,
+                        "stats": [104, 106],
+                        "per_stat_gain": 105,
+                        "ppa_bucket": 3,
+                    },
+                    # 全六维 per_stat_gain=20（绝不能腰斩成 3）
+                    "30391": {
+                        "name": "极地全训",
+                        "short": "全维+20",
+                        "tier_color": "purple",
+                        "orig_price": 80,
+                        "stats": [101, 102, 103, 104, 105, 106],
+                        "per_stat_gain": 20,
+                        "ppa_bucket": 2,
+                    },
+                    # 双推荐 per_stat_gain=48（绝不能腰斩成 24）
+                    "30392": {
+                        "name": "双推测试",
+                        "short": "双推+48",
+                        "tier_color": "purple",
+                        "orig_price": 80,
+                        "rec_two_stats": True,
+                        "per_stat_gain": 48,
+                        "ppa_bucket": 2,
+                    },
+                    # 单推荐随机区间（省略 per_stat_gain，依赖 gain_min/gain_max）
+                    "30393": {
+                        "name": "冰湖冬钓+",
+                        "short": "随机1推+24~96",
+                        "tier_color": "purple",
+                        "orig_price": 80,
+                        "rec_one_stat": True,
+                        "gain_min": 24,
+                        "gain_max": 96,
+                        "ppa_bucket": 2,
+                    },
+                    # 0 阶母条目 + 精确 1 阶条目（精确 1 阶 80 不得被乘 1.25 变成 100）
+                    "30394": {
+                        "name": "测试单维",
+                        "short": "投射+60",
+                        "tier_color": "purple",
+                        "orig_price": 80,
+                        "upgrade_tier": 0,
+                        "stat": 101,
+                        "per_stat_gain": 60,
+                        "ppa_bucket": 2,
+                    },
+                    "30395": {
+                        "name": "测试单维·增",
+                        "short": "投射+80",
+                        "tier_color": "purple",
+                        "orig_price": 80,
+                        "upgrade_tier": 1,
+                        "stat": 101,
+                        "per_stat_gain": 80,
+                        "ppa_bucket": 2,
+                    },
+                    # 过渡展示卡（provisional=True：显示名称但不编造估值）
+                    "30397": {
+                        "name": "极寒苦行",
+                        "short": "极寒苦行(待测)",
+                        "tier_color": "gold",
+                        "orig_price": 100,
+                        "provisional": True,
+                    },
+                    # 即时金币 + 必定成功测试
+                    "30398": {
+                        "name": "金库奇蛋",
+                        "short": "立得+180金",
+                        "orig_price": 100,
+                        "instant_gold": 180,
+                        "sure_success_days": 3,
+                    },
+                },
+                "ch5": {},
+            },
+            "event_choices": {},
+            "wish_tasks": {},
+            "wish_guides": {},
+            "verified_overrides": {},
+        })
+
+        # 1) 硬锁：普通 gasha_specs 不得覆写静态 30001
+        self.assertIsNone(cd.lookup_overlay_gasha_spec(30001, "blizzard"))
+
+        # 构造雪原零 PPA、1.0 均权测试局面（R35 避开前 3 周早盘折现）
+        state = _make_clean_state(
+            chapter_cfg_id=7,
+            round=35,
+            exp_round=35,
+            gasha_ppa={1: 0, 2: 0, 3: 0, 4: 0},
+            main_char_id=1001,
+            props={101: 400, 102: 400, 103: 400, 104: 400, 105: 400, 106: 400},
+            prop_max={101: 1600, 102: 1600, 103: 1600, 104: 1600, 105: 1600, 106: 1600},
+        )
+        strat = {"weights": {"stat_base_value": {str(k): 1.0 for k in range(101, 107)}}}
+
+        # 以 calc_stat_gain_ev(101, 1) 计算当前局面下 1 点单维属性的精确 EV 基准（props=400 < 1200 为 2.0 EV/点）
+        unit_ev, _ = ev_prim.calc_stat_gain_ev(
+            101, 100.0, state["props"], state["prop_max"], strat, round_num=35, apply_1200_discount=True, rem_trains=5
+        )
+        ev_per_pt = unit_ev / 100.0
+
+        # 2) 双维 per_stat_gain=105 -> 转译 gain=210，EV 应精确等于 210 * ev_per_pt（绝不腰斩成 105 * ev_per_pt！）
+        spec_30390 = cd.lookup_overlay_gasha_spec(30390, "blizzard")
+        self.assertIsNotNone(spec_30390)
+        ovr_30390 = ev_prim.translate_gasha_spec_to_override(spec_30390, 30390)  # type: ignore[arg-type]
+        self.assertEqual(ovr_30390["gain"], 210)
+        ev_2d, tag_2d, _ = ev_gacha.calc_gashapon_dynamic_ev(30390, 100, 0, state, strategy=strat)
+        self.assertAlmostEqual(ev_2d, 210.0 * ev_per_pt, delta=3.0)
+        self.assertIn("体意+105", tag_2d)
+
+        # 3) 全六维 per_stat_gain=20 -> 转译 gain=120，EV 应精确等于 120 * ev_per_pt（绝不腰斩成 20 * ev_per_pt！）
+        spec_30391 = cd.lookup_overlay_gasha_spec(30391, "blizzard")
+        ovr_30391 = ev_prim.translate_gasha_spec_to_override(spec_30391, 30391)  # type: ignore[arg-type]
+        self.assertEqual(ovr_30391["gain"], 120)
+        ev_6d, _, _ = ev_gacha.calc_gashapon_dynamic_ev(30391, 80, 0, state, strategy=strat)
+        self.assertAlmostEqual(ev_6d, 120.0 * ev_per_pt, delta=3.0)
+
+        # 4) 双推荐 per_stat_gain=48 -> 转译 gain=96，EV 应精确等于 96 * ev_per_pt（绝不腰斩成 48 * ev_per_pt！）
+        ev_r2, tag_r2, _ = ev_gacha.calc_gashapon_dynamic_ev(30392, 80, 0, state, strategy=strat)
+        self.assertAlmostEqual(ev_r2, 96.0 * ev_per_pt, delta=3.0)
+        self.assertIn("双推+48", tag_r2)
+
+        # 5) 随机单推荐区间 +24~96 -> 期望均值 60，EV 应精确等于 60 * ev_per_pt
+        ev_r1, tag_r1, _ = ev_gacha.calc_gashapon_dynamic_ev(30393, 80, 0, state, strategy=strat)
+        self.assertAlmostEqual(ev_r1, 60.0 * ev_per_pt, delta=3.0)
+        self.assertIn("随机1推+24~96", tag_r1)
+
+        # 6) 精确 1 阶 30395 (per_stat_gain=80) 不得被二次乘 1.25（=80*ev_per_pt，绝不是 100*ev_per_pt）；
+        #    回退 1 阶 30396 (母 30394=60) 应乘 1.25 -> 75 * ev_per_pt 且短标带 ≈
+        ev_exact_t1, tag_exact_t1, _ = ev_gacha.calc_gashapon_dynamic_ev(30395, 80, 0, state, strategy=strat)
+        self.assertAlmostEqual(ev_exact_t1, 80.0 * ev_per_pt, delta=3.0)
+        self.assertIn("✨增强·", tag_exact_t1)
+
+        ev_fb_t1, tag_fb_t1, _ = ev_gacha.calc_gashapon_dynamic_ev(
+            30396, 80, 0, state, strategy=strat, visual_override={"trans_id_list": [30394, 30396]}
+        )
+        self.assertAlmostEqual(ev_fb_t1, 75.0 * ev_per_pt, delta=3.0)
+        self.assertIn("≈", tag_fb_t1)
+
+        # 7) provisional=True 仅展示准确短名，估值严格等于普通未收录安全网
+        ev_prov, tag_prov, _ = ev_gacha.calc_gashapon_dynamic_ev(30397, 100, 0, state, strategy=strat)
+        ev_unk, _, _ = ev_gacha.calc_gashapon_dynamic_ev(30399, 100, 0, state, strategy=strat)
+        self.assertEqual(ev_prov, ev_unk)
+        self.assertEqual(tag_prov, "极寒苦行(待测)")
+
+        # 8) instant_gold 消费
+        self.assertEqual(ev_gacha.calc_gasha_instant_gold(30398, state, strat), 180)
+
+        # 9) gacha_visual_parser 对非 provisional spec 跳过重复 OCR，对 provisional 仍保持待识别
+        state_slots = dict(state, gashapon_list=[
+            {"idx": 1, "cfg_id": 30390, "price": 100, "mates": 0},
+            {"idx": 2, "cfg_id": 30397, "price": 100, "mates": 0},
+        ])
+        unk_slots = gvp.get_blizzard_unknown_gacha_slots(state_slots)
+        self.assertEqual([u["cfg_id"] for u in unk_slots], [30397])
+
+    def test_v2_observe_kinds_and_card_desc_anti_chat_guard(self) -> None:
+        # 1) 合法 gasha_card 通过校验
+        ok_card, reason_card = cd._sanitize_and_validate_observe_item({
+            "obs_key": "gasha:blizzard:30390",
+            "obs_kind": "gasha_card",
+            "chapter_family": "blizzard",
+            "clean_grade": "silver",
+            "conflict_local": 0,
+            "payload": {
+                "cfg_id": 30390,
+                "round": 18,
+                "price": 100,
+                "price_clean": True,
+                "tier_color": "gold",
+                "card_title": "以寒淬骨+",
+                "card_desc": "体能和意识属性提升105，精力上限消耗20",
+                "stats": [104, 106],
+                "per_stat_gain": 105,
+                "ps_cap_delta": -20,
+                "confidence": 0.96,
+            },
+        })
+        self.assertIsNotNone(ok_card, f"合法 gasha_card 被误拒: {reason_card}")
+
+        # 2) 聊天弹窗文本（含游戏锚点词但有说话人冒号 / 时间戳 / @提及 / 邮箱 / URL / 锚点不足）全部拦截
+        bad_descs = [
+            "小明：精力不够了，推荐换体能训练",
+            "Alice: 属性提升太慢了，推荐训练",
+            "14:32 精力恢复了，推荐属性训练",
+            "@群友 体能属性提升推荐",
+            "精力恢复很快，详情看 https://example.com",
+            "测试邮箱 test@example.com 精力属性提升",
+            "今天天气不错",  # 锚点不足
+        ]
+        for bad_d in bad_descs:
+            self.assertFalse(cd.is_safe_card_desc(bad_d), f"恶意/聊天文本未被拦: {bad_d!r}")
+
+        # 3) 纯数字 event_branch_diff 与 wish_task_obs 通过白名单
+        ok_ev, reason_ev = cd._sanitize_and_validate_observe_item({
+            "obs_key": "event:blizzard:9101234_1",
+            "obs_kind": "event_branch_diff",
+            "chapter_family": "blizzard",
+            "clean_grade": "gold",
+            "conflict_local": 0,
+            "payload": {
+                "round": 22,
+                "main_char_id": 1041,
+                "event_id": 9101234,
+                "branch_idx": 1,
+                "ps_delta": 15,
+                "gold_delta": 50,
+                "prop_deltas": {"101": 12},
+                "prop_max_deltas": {"101": 20},
+                "states_added": [370],
+                "atomic_clean": True,
+            },
+        })
+        self.assertIsNotNone(ok_ev, f"合法 event_branch_diff 被误拒: {reason_ev}")
+
+        ok_wt, reason_wt = cd._sanitize_and_validate_observe_item({
+            "obs_key": "wish:blizzard:113",
+            "obs_kind": "wish_task_obs",
+            "chapter_family": "blizzard",
+            "clean_grade": "gold",
+            "conflict_local": 0,
+            "payload": {
+                "round": 25,
+                "main_char_id": 1030,
+                "task_cfg_id": 113,
+                "obs_phase": "completed",
+                "progress_before": 480,
+                "progress_after": 520,
+                "left_round": 6,
+                "inferred_kind": "gold_hold",
+                "inferred_stat_id": 0,
+                "reward_ps_delta": 20,
+                "reward_gold_delta": 0,
+                "reward_prop_deltas": {"106": 40},
+                "reward_prop_max_deltas": {},
+                "reward_states_added": [],
+            },
+        })
+        self.assertIsNotNone(ok_wt, f"合法 wish_task_obs 被误拒: {reason_wt}")
+
+        # 4) 非法 wish_task_obs 枚举与 stat_id 拒收
+        bad_wt, _ = cd._sanitize_and_validate_observe_item({
+            "obs_key": "wish:blizzard:113",
+            "obs_kind": "wish_task_obs",
+            "chapter_family": "blizzard",
+            "clean_grade": "gold",
+            "conflict_local": 0,
+            "payload": {
+                "task_cfg_id": 113,
+                "obs_phase": "hacked",
+            },
+        })
+        self.assertIsNone(bad_wt)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Optional
+from typing import Any, Optional
 
 import crowd_dict
 from coach_catalogs import (
@@ -1460,6 +1460,104 @@ def normalize_gashapon_cfg_id(cid: int) -> tuple[int, int]:
     return cid_i, 0
 
 
+def translate_gasha_spec_to_override(spec: dict, cid: int = 0) -> dict:
+    """
+    将统一 Data Pack `gasha_specs` 中的无歧义规格转译为 `ev/gacha.py` 可消费的 `visual_override`：
+    - 核心契约：`per_stat_gain` 一律表示**每维基础增量**；
+      * 固定多维（`stats` 长度 2..6，含全六维 `[101..106]`）：`gain = per_stat_gain * len(stats)`，精准抵消 `gacha.py` 内部 `per_dim = gain // len(fixed_dims)`；
+      * 随机双推荐（`rec_two_stats=True`）：`gain = per_stat_gain * 2`，精准抵消 `gain // len(target_dims)`；
+      * 单维（`stat in 101..106`）或随机单推荐（`rec_one_stat=True`）：`gain = per_stat_gain` 原样传入（区间蛋 `gain_min/gain_max` 缺 `per_stat_gain` 时补中值确保进入 `gain > 0` 估值分支）；
+    - 精确 `cfg_id` 命中标记 `_gasha_spec_exact=True`，防止 `gacha.py` 对精确 1/2 阶条目二次叠加 `1.25/1.55` 缩放；
+    - 回退 0 阶母条目标记 `_gasha_spec_fallback_tier=True`，允许走保守 `upgrade_tier` 默认缩放并标注近似。
+    """
+    ovr: dict[str, Any] = {
+        "_from_gasha_spec": True,
+        "_from_crowd_overlay": True,
+    }
+    exact_match = bool(spec.get("_spec_exact_match", True))
+    fallback_tier = bool(spec.get("_spec_fallback_tier", False))
+    ovr["_gasha_spec_exact"] = exact_match and not fallback_tier
+    ovr["_gasha_spec_fallback_tier"] = fallback_tier
+
+    raw_short = str(spec.get("short") or spec.get("name") or "").strip()
+    if raw_short:
+        ovr["short"] = f"{raw_short}≈" if (fallback_tier and not raw_short.endswith("≈")) else raw_short
+
+    if "upgrade_tier" in spec and spec["upgrade_tier"] is not None:
+        upg_t = int(spec["upgrade_tier"])
+        if upg_t in (0, 1, 2):
+            ovr["upgrade_tier"] = upg_t
+
+    per_stat_gain = int(spec.get("per_stat_gain") or 0)
+    gain_min = int(spec.get("gain_min") or 0)
+    gain_max = int(spec.get("gain_max") or 0)
+    raw_stats = spec.get("stats")
+    stat_id = int(spec.get("stat") or 0)
+    rec_one = bool(spec.get("rec_one_stat"))
+    rec_two = bool(spec.get("rec_two_stats"))
+
+    if isinstance(raw_stats, (list, tuple)) and len(raw_stats) >= 2:
+        dims = tuple(int(x) for x in raw_stats if 101 <= int(x) <= 106)
+        if len(dims) >= 2:
+            ovr["stat"] = 0
+            ovr["stats"] = dims
+            if per_stat_gain > 0:
+                ovr["gain"] = per_stat_gain * len(dims)
+    elif rec_two:
+        ovr["stat"] = 0
+        ovr["rec_two_stats"] = True
+        if per_stat_gain > 0:
+            ovr["gain"] = per_stat_gain * 2
+    elif rec_one:
+        ovr["stat"] = 0
+        ovr["rec_one_stat"] = True
+        if gain_min > 0 and gain_max >= gain_min:
+            ovr["gain_min"] = gain_min
+            ovr["gain_max"] = gain_max
+            ovr["gain"] = per_stat_gain if per_stat_gain > 0 else max(1, int(round((gain_min + gain_max) / 2.0)))
+        elif per_stat_gain > 0:
+            ovr["gain"] = per_stat_gain
+    elif 101 <= stat_id <= 106:
+        ovr["stat"] = stat_id
+        if per_stat_gain > 0:
+            ovr["gain"] = per_stat_gain
+    else:
+        ovr["stat"] = 0
+        if per_stat_gain > 0:
+            ovr["gain"] = per_stat_gain
+
+    if "gain_min" not in ovr and gain_min > 0 and gain_max >= gain_min:
+        ovr["gain_min"] = gain_min
+        ovr["gain_max"] = gain_max
+        if not ovr.get("gain"):
+            ovr["gain"] = max(1, int(round((gain_min + gain_max) / 2.0)))
+
+    for int_k in (
+        "orig_price",
+        "ppa_bucket",
+        "ps_gain",
+        "ps_cap_delta",
+        "extra_gold",
+        "instant_gold",
+        "train_ps_cost_pct",
+        "train_ps_cost_turns",
+        "sure_success_days",
+        "gasha_high_tier_prob_pct",
+        "gasha_price_add",
+    ):
+        if int_k in spec and spec[int_k] is not None:
+            ovr[int_k] = int(spec[int_k])
+
+    for bool_k in ("drain_all_ps", "no_drain_ps", "provisional"):
+        if bool_k in spec and spec[bool_k] is not None:
+            ovr[bool_k] = bool(spec[bool_k])
+
+    if spec.get("tier_color"):
+        ovr["tier_color"] = str(spec["tier_color"])
+
+    return ovr
+
+
 def resolve_blizzard_gasha_effective_entry(
     cid: int,
     state: Optional[dict] = None,
@@ -1469,8 +1567,11 @@ def resolve_blizzard_gasha_effective_entry(
     """
     统一解析雪原扭蛋基础 ID 与视觉覆写，返回 `(resolved_base_id, eff_visual_override, is_unknown_blizzard_cfg)`：
     - 非雪原剧本：直接透传 `(None, visual_override, False)`，严保 ch5 0.000 零漂移；
-    - 雪原 `30000..39999`：依次查实锤静态表与升阶反解 `resolve_blizzard_gashapon_base_and_tier`
-      （支持服务端 `trans_id_list` 与双段线性偏移）→ `visual_override["resolved_base_id"]`
+    - 雪原 `30000..39999`：依次查管理员版本受限勘误 `verified_overrides.gasha_specs`
+      → 实锤静态表与升阶反解 `resolve_blizzard_gashapon_base_and_tier`
+      → `visual_override["resolved_base_id"]`
+      → Layer 2a 公共词典 `blizzard_gashapon`（老蛋马甲）
+      → Layer 2b 公共词典 `gasha_specs`（自描述规格，精确 `cfg_id` 优先，次查 `trans_id_list[0]`）
       → 进程/状态机内存学习表 `state["blizzard_gasha_learned_map"]`；均未命中时若 `visual_override` 也不含明确
       `gain > 0` / `sure_success_days` 等语义字段，则标记 `is_unknown_blizzard_cfg = True` 走保守中性安全网；
     - 雪原 `< 20000`（如连抽 OCR 回填老 ID）：视作已识别基础 ID（`is_unknown_blizzard_cfg = False`），交由统一估值器并正常吃雪原 PPA。
@@ -1488,6 +1589,21 @@ def resolve_blizzard_gasha_effective_entry(
 
     eff_ovr: Optional[dict] = dict(visual_override) if isinstance(visual_override, dict) and visual_override else None
     eff_trans = trans_id_list if trans_id_list else (eff_ovr.get("trans_id_list") if isinstance(eff_ovr, dict) else None)
+
+    # 0. 管理员版本受限勘误热修通道（仅当 current_version <= max_client_version 时生效）
+    try:
+        vo_spec = crowd_dict.lookup_verified_override("gasha_specs", cid_i, "blizzard")
+    except Exception:
+        vo_spec = None
+    if isinstance(vo_spec, dict) and not vo_spec.get("provisional"):
+        vo_spec["_spec_exact_match"] = True
+        vo_spec["_spec_fallback_tier"] = False
+        spec_ovr = translate_gasha_spec_to_override(vo_spec, cid_i)
+        if eff_ovr:
+            merged_vo = dict(spec_ovr)
+            merged_vo.update(eff_ovr)
+            spec_ovr = merged_vo
+        return None, spec_ovr, False
 
     # 1. 静态实锤表 + trans_id_list / 双段偏移升阶解码最高优先级
     static_base, static_upg_tier = resolve_blizzard_gashapon_base_and_tier(cid_i, trans_id_list=eff_trans)
@@ -1507,7 +1623,7 @@ def resolve_blizzard_gasha_effective_entry(
         except (TypeError, ValueError):
             pass
 
-    # 2.5 公共词典 overlay 兜底（硬锁仅静态表未命中时查询，命中免触发 OCR）
+    # 2.5 Layer 2a：公共词典 overlay 老蛋马甲映射（硬锁仅静态表未命中时查询，命中免触发 OCR）
     try:
         ov_hit = crowd_dict.lookup_overlay_blizzard_gasha(cid_i, trans_id_list=eff_trans)
     except Exception:
@@ -1519,6 +1635,29 @@ def resolve_blizzard_gasha_effective_entry(
             if not eff_ovr.get("upgrade_tier"):
                 eff_ovr["upgrade_tier"] = int(ov_tier)
         return int(ov_base), eff_ovr, False
+
+    # 2.6 Layer 2b：公共词典 Data Pack `gasha_specs` 自描述规格（精确 cfg_id 优先，次查 trans_id_list[0]）
+    try:
+        spec_hit = crowd_dict.lookup_overlay_gasha_spec(
+            cid_i, chapter_family="blizzard", trans_id_list=eff_trans
+        )
+    except Exception:
+        spec_hit = None
+    if isinstance(spec_hit, dict):
+        if spec_hit.get("provisional"):
+            # 过渡展示卡：仅显示准确名称/短标，继续走保守中性估值安全网，不编造数值
+            prov_ovr = dict(eff_ovr or {})
+            prov_lbl = str(spec_hit.get("short") or spec_hit.get("name") or "").strip()
+            if prov_lbl and not prov_ovr.get("short"):
+                prov_ovr["short"] = prov_lbl
+            prov_ovr["_provisional_gasha_spec"] = True
+            return None, prov_ovr, True
+        spec_ovr = translate_gasha_spec_to_override(spec_hit, cid_i)
+        if eff_ovr:
+            merged_spec = dict(spec_ovr)
+            merged_spec.update(eff_ovr)
+            spec_ovr = merged_spec
+        return None, spec_ovr, False
 
     # 3. 同会话/进程内存学习缓存 blizzard_gasha_learned_map
     learned_map = state.get("blizzard_gasha_learned_map") if isinstance(state, dict) else None
@@ -1546,6 +1685,11 @@ def resolve_blizzard_gasha_effective_entry(
     if isinstance(eff_ovr, dict) and (
         int(eff_ovr.get("gain", 0) or 0) > 0
         or int(eff_ovr.get("sure_success_days", 0) or 0) > 0
+        or int(eff_ovr.get("ps_gain", 0) or 0) != 0
+        or int(eff_ovr.get("ps_cap_delta", 0) or 0) != 0
+        or int(eff_ovr.get("instant_gold", 0) or 0) > 0
+        or int(eff_ovr.get("extra_gold", 0) or 0) > 0
+        or int(eff_ovr.get("gasha_high_tier_prob_pct", 0) or 0) > 0
     ):
         return None, eff_ovr, False
 
@@ -1560,7 +1704,17 @@ def infer_blizzard_gasha_tier_bucket(
     base_cid: Optional[int] = None,
     g_meta: Optional[dict] = None,
 ) -> tuple[int, str, str]:
-    """推断雪原扭蛋 PPA 分档 `(bucket 1..4, tier_ico, tier_nm)`，优先查已知 base_cid 避免 5 折误降档。"""
+    """推断雪原扭蛋 PPA 分档 `(bucket 1..4, tier_ico, tier_nm)`，优先查显式 ppa_bucket 与已知 base_cid 避免 5 折误降档。"""
+    if isinstance(g_meta, dict) and g_meta.get("ppa_bucket") is not None:
+        try:
+            pb = int(g_meta["ppa_bucket"])
+            if 1 <= pb <= 4:
+                ico, nm = BLIZZARD_GASHA_TIER_META[pb]
+                return pb, ico, nm
+            if pb == 0:
+                return 0, "⚪", "不吃PPA"
+        except (TypeError, ValueError):
+            pass
     if base_cid is not None and int(base_cid) in BLIZZARD_GASHA_TIER_BY_BASE_ID:
         b = BLIZZARD_GASHA_TIER_BY_BASE_ID[int(base_cid)]
         ico, nm = BLIZZARD_GASHA_TIER_META[b]

@@ -1274,8 +1274,10 @@ class TestIssue38RegressionGuards(unittest.TestCase):
         im_rgba.putdata([(rng.randint(0, 255), rng.randint(0, 255), rng.randint(0, 255), rng.choice([0, 255])) for _ in range(6400)])
 
         for kw, im in [
-            ({"use_alpha": False, "skip_card_bg": True, "mask_tl_badge": True, "bg_border_mode": "full"}, im_rgb),
-            ({"use_alpha": False, "skip_card_bg": True, "mask_tl_badge": False, "bg_border_mode": "upper_sides"}, im_rgb),
+            ({"use_alpha": False, "skip_card_bg": True, "mask_tl_badge": True, "bg_border_mode": "full", "card_bg_style": "auto"}, im_rgb),
+            ({"use_alpha": False, "skip_card_bg": True, "mask_tl_badge": True, "bg_border_mode": "full", "card_bg_style": "rainbow"}, im_rgb),
+            ({"use_alpha": False, "skip_card_bg": True, "mask_tl_badge": True, "bg_border_mode": "full", "card_bg_style": "red"}, im_rgb),
+            ({"use_alpha": False, "skip_card_bg": True, "mask_tl_badge": False, "bg_border_mode": "upper_sides", "card_bg_style": "red"}, im_rgb),
             ({"use_alpha": True, "skip_card_bg": False, "mask_tl_badge": False}, im_rgba),
         ]:
             h_np = ncp.extract_hsv_color_hist(im, **kw)

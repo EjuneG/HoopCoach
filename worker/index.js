@@ -61,7 +61,8 @@ const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9
 const APP_VERSION_RE = /^v?([0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,3}(?:[-+][A-Za-z0-9._-]{1,24})?)$/;
 const DICT_VERSION_RE = /^[A-Za-z0-9._-]{1,32}$/;
 const DEVICE_HASH_RE = /^[0-9a-f]{16}$/;
-const OBS_KEY_RE = /^(?:store|gasha|event|state|equip|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}$/;
+const OBS_KEY_RE = /^(?:store|gasha|event|state|equip|wish|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}(?:_[0-9]{1,4})?$/;
+const SIG_STR_RE = /^[A-Za-z0-9+/=._:-]{0,256}$/;
 const NUMERIC_ID_RE = /^[1-9][0-9]{0,8}$/;
 const BLIZZARD_GASHA_KEY_RE = /^3[0-9]{4}$/;
 const CANDIDATES_KIND_RE = /^[a-z0-9_]{1,32}$/;
@@ -75,12 +76,28 @@ const OBSERVE_ITEM_KEYS = new Set([
   "conflict_local",
   "payload",
 ]);
-const OBSERVE_KINDS = new Set(["unknown_id", "store_diff", "store_ocr", "gasha_ocr", "gasha_diff"]);
+const OBSERVE_KINDS = new Set([
+  "unknown_id",
+  "store_diff",
+  "store_ocr",
+  "gasha_ocr",
+  "gasha_diff",
+  "gasha_card",
+  "event_branch_diff",
+  "wish_task_obs",
+]);
 const CHAPTER_FAMILIES = new Set(["blizzard", "ch5", "other"]);
 const CLEAN_GRADES = new Set(["gold", "silver", "info_only"]);
 const OBSERVE_STAT_DELTA_KEYS = new Set(["101", "102", "103", "104", "105", "106"]);
-const OBSERVE_MAP_KEYS = new Set(["stat_deltas", "prop_max_deltas"]);
-const OBSERVE_INT_ARRAY_KEYS = new Set(["states_added", "trans_id_list"]);
+const OBSERVE_MAP_KEYS = new Set([
+  "stat_deltas",
+  "prop_deltas",
+  "prop_max_deltas",
+  "reward_prop_deltas",
+  "reward_prop_max_deltas",
+]);
+const OBSERVE_INT_ARRAY_KEYS = new Set(["states_added", "trans_id_list", "reward_states_added"]);
+const OBSERVE_STATS_LIST_KEYS = new Set(["stats"]);
 const OBSERVE_BOOL_KEYS = new Set([
   "price_clean",
   "known_probabilistic",
@@ -90,6 +107,11 @@ const OBSERVE_BOOL_KEYS = new Set([
   "clean_ps",
   "has_cashback",
   "has_ponto",
+  "rec_one_stat",
+  "rec_two_stats",
+  "drain_all_ps",
+  "no_drain_ps",
+  "atomic_clean",
 ]);
 const OBSERVE_INT_KEYS = new Set([
   "item_id",
@@ -116,10 +138,20 @@ const OBSERVE_INT_KEYS = new Set([
   "base_lo",
   "base_hi",
   "gain",
+  "per_stat_gain",
   "gain_min",
   "gain_max",
   "stat",
   "per_stat",
+  "ps_gain",
+  "ps_cap_delta",
+  "extra_gold",
+  "instant_gold",
+  "train_ps_cost_pct",
+  "train_ps_cost_turns",
+  "sure_success_days",
+  "gasha_high_tier_prob_pct",
+  "gasha_price_add",
   "inferred_stat",
   "inferred_per_stat_lo",
   "inferred_per_stat_hi",
@@ -128,12 +160,34 @@ const OBSERVE_INT_KEYS = new Set([
   "mates",
   "base_cfg_id",
   "upgrade_tier",
+  "main_char_id",
+  "event_id",
+  "branch_idx",
+  "task_cfg_id",
+  "progress_before",
+  "progress_after",
+  "left_round",
+  "inferred_stat_id",
+  "reward_ps_delta",
+  "reward_gold_delta",
 ]);
 const OBSERVE_ENTITY_KINDS = new Set(["event", "state", "equip"]);
+const WISH_TASK_KINDS = new Set([
+  "gold_hold",
+  "stat_gain",
+  "train_count",
+  "shop_buy",
+  "gasha_buy",
+  "teammate_count",
+  "custom",
+]);
+const WISH_TASK_OBS_INFERRED_KINDS = new Set([...WISH_TASK_KINDS, "unknown"]);
+const WISH_TASK_OBS_PHASES = new Set(["progress", "completed", "failed"]);
 const OBSERVE_FREE_TEXT_KEYS = new Set(["local_conflict_reason", "name", "title", "reason"]);
 const OBSERVE_PAYLOAD_ALLOWED_KEYS = new Set([
   ...OBSERVE_MAP_KEYS,
   ...OBSERVE_INT_ARRAY_KEYS,
+  ...OBSERVE_STATS_LIST_KEYS,
   ...OBSERVE_BOOL_KEYS,
   ...OBSERVE_INT_KEYS,
   "confidence",
@@ -143,6 +197,10 @@ const OBSERVE_PAYLOAD_ALLOWED_KEYS = new Set([
   "mode",
   "inferred_mode",
   "tier_color",
+  "card_title",
+  "card_desc",
+  "obs_phase",
+  "inferred_kind",
   ...OBSERVE_FREE_TEXT_KEYS,
 ]);
 const DICT_SENSITIVE_PATTERNS = [
@@ -155,7 +213,53 @@ const DICT_SENSITIVE_PATTERNS = [
   /\bgh[pousr]_\S+/,
   /\bgithub_pat_\S+/,
   /\bsk-[A-Za-z0-9_\-]{8,}/,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+  /(?:https?:\/\/|www\.)/i,
+  /(?:^|[^\d])1[3-9]\d{9}(?:[^\d]|$)/,
   /(?:^|[^\d])\d{9,12}(?:[^\d]|$)/,
+];
+const CARD_TEXT_CHAT_DENY_PATTERNS = [
+  /\d{1,2}:\d{2}/,
+  /@/,
+  /[!?！？。.]{3,}/,
+  /^\s*(?!(?:效果|条件|说明|强化|增强|超增强)\s*[:：])\S{1,16}\s*[:：]/,
+];
+const CARD_TITLE_CHAT_COLON_RE = /[:：]/;
+const CARD_DESC_ALLOWED_CHARS_RE = /^[\u4e00-\u9fffA-Za-z0-9\s+\-%~～·.,，。()（）\[\]【】/:：、]+$/;
+const CARD_DESC_GAME_ANCHOR_WORDS = [
+  "属性",
+  "精力",
+  "体力",
+  "金币",
+  "零用钱",
+  "训练",
+  "推荐",
+  "随机",
+  "体能",
+  "弹跳",
+  "防守",
+  "投射",
+  "运控",
+  "意识",
+  "上限",
+  "提升",
+  "恢复",
+  "获得",
+  "消耗",
+  "小游戏",
+  "商店",
+  "扭蛋",
+  "成功率",
+  "必定",
+  "失败",
+  "回合",
+  "天",
+  "周",
+  "设施",
+  "等级",
+  "概率",
+  "价格",
+  "额外",
 ];
 const OVERLAY_PUT_KEYS = new Set([
   "schema",
@@ -163,8 +267,14 @@ const OVERLAY_PUT_KEYS = new Set([
   "ingest_enabled",
   "min_client_version",
   "notes",
+  "sig",
   "store_items",
   "blizzard_gashapon",
+  "gasha_specs",
+  "event_choices",
+  "wish_tasks",
+  "wish_guides",
+  "verified_overrides",
   "sha256",
   "published_at",
 ]);
@@ -224,6 +334,57 @@ const OVERLAY_GASHA_ITEM_KEYS = new Set([
   "tier_color",
   "notes",
 ]);
+const OVERLAY_GASHA_SPEC_KEYS = new Set([
+  "name",
+  "short",
+  "tier_color",
+  "orig_price",
+  "upgrade_tier",
+  "ppa_bucket",
+  "stat",
+  "stats",
+  "per_stat_gain",
+  "gain_min",
+  "gain_max",
+  "rec_one_stat",
+  "rec_two_stats",
+  "ps_gain",
+  "ps_cap_delta",
+  "drain_all_ps",
+  "no_drain_ps",
+  "extra_gold",
+  "instant_gold",
+  "train_ps_cost_pct",
+  "train_ps_cost_turns",
+  "sure_success_days",
+  "gasha_high_tier_prob_pct",
+  "gasha_price_add",
+  "provisional",
+  "notes",
+]);
+const OVERLAY_EVENT_CHOICE_KEYS = new Set(["name", "branches"]);
+const OVERLAY_EVENT_BRANCH_KEYS = new Set(["ps", "coins", "props", "max_props", "label"]);
+const OVERLAY_WISH_TASK_KEYS = new Set([
+  "char_id",
+  "name",
+  "kind",
+  "target",
+  "stat_id",
+  "reward_ev",
+  "reward_mode",
+  "short",
+]);
+const OVERLAY_WISH_GUIDE_KEYS = new Set(["wish_name", "headline", "short", "trigger_views"]);
+const OVERLAY_VERIFIED_OVERRIDE_BUCKETS = new Set([
+  "store_items",
+  "gasha_specs",
+  "event_choices",
+  "wish_tasks",
+]);
+const MAX_OVERLAY_EVENT_CHOICES = 500;
+const MAX_OVERLAY_WISH_TASKS = 300;
+const MAX_OVERLAY_WISH_GUIDES = 200;
+const MAX_OVERLAY_VERIFIED_OVERRIDES_PER_BUCKET = 100;
 
 const DEFAULT_SITE_ORIGINS = [
   "https://ejuneg.github.io",
@@ -1747,6 +1908,34 @@ function ifNoneMatchMatches(ifNoneMatchHeader, sha256) {
   return false;
 }
 
+function isSafeCardTitle(val) {
+  if (typeof val !== "string") return false;
+  const s = val.trim();
+  if (!s || s.length > 24) return false;
+  if (!isCleanDictText(s, 24)) return false;
+  if (CARD_TITLE_CHAT_COLON_RE.test(s)) return false;
+  for (const re of CARD_TEXT_CHAT_DENY_PATTERNS) {
+    if (re.test(s)) return false;
+  }
+  return true;
+}
+
+function isSafeCardDesc(val) {
+  if (typeof val !== "string") return false;
+  const s = val.trim();
+  if (s.length < 2 || s.length > 80) return false;
+  if (!isCleanDictText(s, 80)) return false;
+  for (const re of CARD_TEXT_CHAT_DENY_PATTERNS) {
+    if (re.test(s)) return false;
+  }
+  if (!CARD_DESC_ALLOWED_CHARS_RE.test(s)) return false;
+  let hits = 0;
+  for (const w of CARD_DESC_GAME_ANCHOR_WORDS) {
+    if (s.includes(w)) hits += 1;
+  }
+  return hits >= 2;
+}
+
 async function buildDefaultEmptyOverlay() {
   const base = {
     schema: 1,
@@ -1755,8 +1944,14 @@ async function buildDefaultEmptyOverlay() {
     min_client_version: DEFAULT_MIN_CLIENT_VERSION,
     published_at: "",
     notes: "",
+    sig: "",
     store_items: { blizzard: {}, ch5: {} },
     blizzard_gashapon: {},
+    gasha_specs: { blizzard: {}, ch5: {} },
+    event_choices: {},
+    wish_tasks: {},
+    wish_guides: {},
+    verified_overrides: {},
   };
   const sha256 = await computeOverlaySha256(base);
   return { ...base, sha256 };
@@ -1788,6 +1983,19 @@ function validateObservePayloadField(key, val) {
     }
     return null;
   }
+  if (OBSERVE_STATS_LIST_KEYS.has(key)) {
+    if (!Array.isArray(val) || val.length < 2 || val.length > 6) {
+      return `payload_invalid_array:${key}`;
+    }
+    const seen = new Set();
+    for (const elem of val) {
+      if (typeof elem !== "number" || !Number.isInteger(elem) || elem < 101 || elem > 106 || seen.has(elem)) {
+        return `payload_invalid_array_elem:${key}`;
+      }
+      seen.add(elem);
+    }
+    return null;
+  }
   if (OBSERVE_INT_ARRAY_KEYS.has(key)) {
     if (!Array.isArray(val)) return `payload_invalid_array:${key}`;
     if (val.length > 16) return `payload_array_too_long:${key}`;
@@ -1805,6 +2013,9 @@ function validateObservePayloadField(key, val) {
   if (OBSERVE_INT_KEYS.has(key)) {
     if (typeof val !== "number" || !Number.isInteger(val) || !Number.isSafeInteger(val)) {
       return `payload_invalid_int:${key}`;
+    }
+    if (key === "inferred_stat_id" && val !== 0 && (val < 101 || val > 106)) {
+      return "payload_invalid_inferred_stat_id";
     }
     return null;
   }
@@ -1829,6 +2040,18 @@ function validateObservePayloadField(key, val) {
     }
     return null;
   }
+  if (key === "obs_phase") {
+    if (typeof val !== "string" || !WISH_TASK_OBS_PHASES.has(val)) {
+      return "payload_invalid_obs_phase";
+    }
+    return null;
+  }
+  if (key === "inferred_kind") {
+    if (typeof val !== "string" || !WISH_TASK_OBS_INFERRED_KINDS.has(val)) {
+      return "payload_invalid_inferred_kind";
+    }
+    return null;
+  }
   if (key === "cat") {
     if (typeof val !== "string" || !OVERLAY_STORE_CATS.has(val)) {
       return "payload_invalid_cat";
@@ -1844,6 +2067,18 @@ function validateObservePayloadField(key, val) {
   if (key === "tier_color") {
     if (typeof val !== "string" || !OVERLAY_TIER_COLORS.has(val)) {
       return "payload_invalid_tier_color";
+    }
+    return null;
+  }
+  if (key === "card_title") {
+    if (!isSafeCardTitle(val)) {
+      return "payload_unsafe_card_title";
+    }
+    return null;
+  }
+  if (key === "card_desc") {
+    if (!isSafeCardDesc(val)) {
+      return "payload_unsafe_card_desc";
     }
     return null;
   }
@@ -2149,6 +2384,498 @@ function validateOverlayBlizzardGashapon(rawGasha) {
     clean[key] = cleanEntry;
   }
   return { ok: true, value: clean };
+}
+
+function validateGashaSpecEntry(entry) {
+  if (!isPlainObject(entry)) {
+    return { ok: false, error: "invalid_gasha_spec_entry" };
+  }
+  const keys = Object.keys(entry);
+  if (keys.length === 0) {
+    return { ok: false, error: "empty_gasha_spec_entry" };
+  }
+  const clean = {};
+  const intBounds = {
+    orig_price: [0, 300],
+    upgrade_tier: [0, 2],
+    ppa_bucket: [0, 4],
+    per_stat_gain: [0, 300],
+    gain_min: [0, 300],
+    gain_max: [0, 300],
+    ps_gain: [-120, 200],
+    ps_cap_delta: [-50, 50],
+    extra_gold: [0, 500],
+    instant_gold: [0, 500],
+    train_ps_cost_pct: [-50, 100],
+    train_ps_cost_turns: [0, 30],
+    sure_success_days: [0, 20],
+    gasha_high_tier_prob_pct: [0, 100],
+    gasha_price_add: [0, 100],
+  };
+  const strLimits = { name: 40, short: 24, notes: 100 };
+  const boolKeys = new Set(["rec_one_stat", "rec_two_stats", "drain_all_ps", "no_drain_ps", "provisional"]);
+
+  for (const k of keys) {
+    if (!OVERLAY_GASHA_SPEC_KEYS.has(k)) {
+      return { ok: false, error: `unknown_gasha_spec_key:${k}` };
+    }
+    const v = entry[k];
+    if (k in strLimits) {
+      if (!isCleanDictText(v, strLimits[k])) {
+        return { ok: false, error: `invalid_gasha_spec_${k}` };
+      }
+      clean[k] = v.trim();
+    } else if (k === "tier_color") {
+      if (typeof v !== "string" || !OVERLAY_TIER_COLORS.has(v)) {
+        return { ok: false, error: "invalid_gasha_spec_tier_color" };
+      }
+      clean[k] = v;
+    } else if (k in intBounds) {
+      const [lo, hi] = intBounds[k];
+      if (typeof v !== "number" || !Number.isInteger(v) || v < lo || v > hi) {
+        return { ok: false, error: `invalid_gasha_spec_${k}` };
+      }
+      clean[k] = v;
+    } else if (k === "stat") {
+      if (typeof v !== "number" || !Number.isInteger(v) || (v !== 0 && (v < 101 || v > 106))) {
+        return { ok: false, error: "invalid_gasha_spec_stat" };
+      }
+      clean[k] = v;
+    } else if (k === "stats") {
+      if (!Array.isArray(v) || v.length < 2 || v.length > 6) {
+        return { ok: false, error: "invalid_gasha_spec_stats" };
+      }
+      const seen = new Set();
+      const out = [];
+      for (const elem of v) {
+        if (typeof elem !== "number" || !Number.isInteger(elem) || elem < 101 || elem > 106 || seen.has(elem)) {
+          return { ok: false, error: "invalid_gasha_spec_stats" };
+        }
+        seen.add(elem);
+        out.push(elem);
+      }
+      clean[k] = out;
+    } else if (boolKeys.has(k)) {
+      if (typeof v !== "boolean") {
+        return { ok: false, error: `invalid_gasha_spec_${k}` };
+      }
+      clean[k] = v;
+    }
+  }
+  if (clean.rec_one_stat && clean.rec_two_stats) {
+    return { ok: false, error: "conflicting_gasha_spec_rec_stats" };
+  }
+  if (clean.drain_all_ps && clean.no_drain_ps) {
+    return { ok: false, error: "conflicting_gasha_spec_drain_ps" };
+  }
+  if (clean.gain_min !== undefined && clean.gain_max !== undefined && clean.gain_min > clean.gain_max) {
+    return { ok: false, error: "invalid_gasha_spec_gain_range" };
+  }
+  const statModeCnt =
+    (typeof clean.stat === "number" && clean.stat >= 101 && clean.stat <= 106 ? 1 : 0) +
+    (Array.isArray(clean.stats) && clean.stats.length >= 2 ? 1 : 0) +
+    (clean.rec_one_stat ? 1 : 0) +
+    (clean.rec_two_stats ? 1 : 0);
+  if (statModeCnt > 1) {
+    return { ok: false, error: "conflicting_gasha_spec_stat_target" };
+  }
+  return { ok: true, value: clean };
+}
+
+function validateOverlayGashaSpecs(rawSpecs) {
+  if (rawSpecs === undefined) {
+    return { ok: true, value: { blizzard: {}, ch5: {} } };
+  }
+  if (!isPlainObject(rawSpecs)) {
+    return { ok: false, error: "invalid_gasha_specs" };
+  }
+  for (const bucketName of Object.keys(rawSpecs)) {
+    if (!OVERLAY_STORE_BUCKETS.has(bucketName)) {
+      return { ok: false, error: `unknown_gasha_specs_bucket:${bucketName}` };
+    }
+  }
+  const cleanSpecs = { blizzard: {}, ch5: {} };
+  for (const bucketName of ["blizzard", "ch5"]) {
+    if (rawSpecs[bucketName] === undefined) continue;
+    const bucket = rawSpecs[bucketName];
+    if (!isPlainObject(bucket)) {
+      return { ok: false, error: `invalid_gasha_specs_bucket:${bucketName}` };
+    }
+    for (const itemKey of Object.keys(bucket)) {
+      if (bucketName === "blizzard") {
+        if (!BLIZZARD_GASHA_KEY_RE.test(itemKey)) {
+          return { ok: false, error: `invalid_gasha_spec_id:${itemKey}` };
+        }
+      } else {
+        if (!NUMERIC_ID_RE.test(itemKey) || Number.parseInt(itemKey, 10) > 999999) {
+          return { ok: false, error: `invalid_gasha_spec_id:${itemKey}` };
+        }
+      }
+      const checked = validateGashaSpecEntry(bucket[itemKey]);
+      if (!checked.ok) {
+        return checked;
+      }
+      cleanSpecs[bucketName][itemKey] = checked.value;
+    }
+  }
+  return { ok: true, value: cleanSpecs };
+}
+
+function validateEventChoiceEntry(entry) {
+  if (!isPlainObject(entry) || Object.keys(entry).length === 0) {
+    return { ok: false, error: "invalid_event_choice_entry" };
+  }
+  for (const k of Object.keys(entry)) {
+    if (!OVERLAY_EVENT_CHOICE_KEYS.has(k)) {
+      return { ok: false, error: `unknown_event_choice_key:${k}` };
+    }
+  }
+  const clean = {};
+  if (entry.name !== undefined) {
+    if (!isCleanDictText(entry.name, 32)) {
+      return { ok: false, error: "invalid_event_choice_name" };
+    }
+    clean.name = entry.name.trim();
+  }
+  if (!isPlainObject(entry.branches)) {
+    return { ok: false, error: "invalid_event_choice_branches" };
+  }
+  const branchKeys = Object.keys(entry.branches);
+  if (branchKeys.length < 1 || branchKeys.length > 10) {
+    return { ok: false, error: "invalid_event_choice_branches" };
+  }
+  const cleanBranches = {};
+  for (const bk of branchKeys) {
+    if (!NUMERIC_ID_RE.test(bk)) {
+      return { ok: false, error: `invalid_event_branch_idx:${bk}` };
+    }
+    const bIdx = Number.parseInt(bk, 10);
+    if (bIdx < 1 || bIdx > 10) {
+      return { ok: false, error: `invalid_event_branch_idx:${bk}` };
+    }
+    const bv = entry.branches[bk];
+    if (!isPlainObject(bv)) {
+      return { ok: false, error: "invalid_event_branch_entry" };
+    }
+    const cb = {};
+    for (const fk of Object.keys(bv)) {
+      if (!OVERLAY_EVENT_BRANCH_KEYS.has(fk)) {
+        return { ok: false, error: `unknown_event_branch_key:${fk}` };
+      }
+      const fv = bv[fk];
+      if (fk === "ps") {
+        if (typeof fv !== "number" || !Number.isInteger(fv) || fv < -120 || fv > 200) {
+          return { ok: false, error: "invalid_event_branch_ps" };
+        }
+        cb.ps = fv;
+      } else if (fk === "coins") {
+        if (typeof fv !== "number" || !Number.isInteger(fv) || fv < -500 || fv > 800) {
+          return { ok: false, error: "invalid_event_branch_coins" };
+        }
+        cb.coins = fv;
+      } else if (fk === "props" || fk === "max_props") {
+        if (!isPlainObject(fv) || Object.keys(fv).length > 6) {
+          return { ok: false, error: `invalid_event_branch_${fk}` };
+        }
+        const lo = fk === "props" ? -100 : 0;
+        const hi = fk === "props" ? 200 : 300;
+        const cpm = {};
+        for (const sk of Object.keys(fv)) {
+          if (!OBSERVE_STAT_DELTA_KEYS.has(sk)) {
+            return { ok: false, error: `invalid_event_branch_${fk}_key` };
+          }
+          const sv = fv[sk];
+          if (typeof sv !== "number" || !Number.isInteger(sv) || sv < lo || sv > hi) {
+            return { ok: false, error: `invalid_event_branch_${fk}_val` };
+          }
+          cpm[sk] = sv;
+        }
+        cb[fk] = cpm;
+      } else if (fk === "label") {
+        if (!isCleanDictText(fv, 48)) {
+          return { ok: false, error: "invalid_event_branch_label" };
+        }
+        cb.label = fv.trim();
+      }
+    }
+    cleanBranches[bk] = cb;
+  }
+  clean.branches = cleanBranches;
+  return { ok: true, value: clean };
+}
+
+function validateOverlayEventChoices(rawChoices) {
+  if (rawChoices === undefined) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(rawChoices)) {
+    return { ok: false, error: "invalid_event_choices" };
+  }
+  const keys = Object.keys(rawChoices);
+  if (keys.length > MAX_OVERLAY_EVENT_CHOICES) {
+    return { ok: false, error: "too_many_event_choices" };
+  }
+  const clean = {};
+  for (const key of keys) {
+    if (!NUMERIC_ID_RE.test(key)) {
+      return { ok: false, error: `invalid_event_choice_id:${key}` };
+    }
+    const checked = validateEventChoiceEntry(rawChoices[key]);
+    if (!checked.ok) {
+      return checked;
+    }
+    clean[key] = checked.value;
+  }
+  return { ok: true, value: clean };
+}
+
+function validateWishTaskEntry(entry) {
+  if (!isPlainObject(entry) || Object.keys(entry).length === 0) {
+    return { ok: false, error: "invalid_wish_task_entry" };
+  }
+  for (const k of Object.keys(entry)) {
+    if (!OVERLAY_WISH_TASK_KEYS.has(k)) {
+      return { ok: false, error: `unknown_wish_task_key:${k}` };
+    }
+  }
+  if (typeof entry.kind !== "string" || !WISH_TASK_KINDS.has(entry.kind)) {
+    return { ok: false, error: "invalid_wish_task_kind" };
+  }
+  if (typeof entry.target !== "number" || !Number.isInteger(entry.target) || entry.target < 1 || entry.target > 5000) {
+    return { ok: false, error: "invalid_wish_task_target" };
+  }
+  const clean = { kind: entry.kind, target: entry.target };
+  if (entry.char_id !== undefined) {
+    if (typeof entry.char_id !== "number" || !Number.isInteger(entry.char_id) || entry.char_id < 0 || entry.char_id > 100000) {
+      return { ok: false, error: "invalid_wish_task_char_id" };
+    }
+    clean.char_id = entry.char_id;
+  }
+  if (entry.stat_id !== undefined) {
+    if (typeof entry.stat_id !== "number" || !Number.isInteger(entry.stat_id) || (entry.stat_id !== 0 && (entry.stat_id < 101 || entry.stat_id > 106))) {
+      return { ok: false, error: "invalid_wish_task_stat_id" };
+    }
+    clean.stat_id = entry.stat_id;
+  }
+  if (entry.reward_ev !== undefined) {
+    if (typeof entry.reward_ev !== "number" || !Number.isInteger(entry.reward_ev) || entry.reward_ev < 0 || entry.reward_ev > 800) {
+      return { ok: false, error: "invalid_wish_task_reward_ev" };
+    }
+    clean.reward_ev = entry.reward_ev;
+  }
+  const strLimits = { name: 24, reward_mode: 32, short: 40 };
+  for (const sk of Object.keys(strLimits)) {
+    if (entry[sk] !== undefined) {
+      if (!isCleanDictText(entry[sk], strLimits[sk])) {
+        return { ok: false, error: `invalid_wish_task_${sk}` };
+      }
+      clean[sk] = entry[sk].trim();
+    }
+  }
+  return { ok: true, value: clean };
+}
+
+function validateOverlayWishTasks(rawTasks) {
+  if (rawTasks === undefined) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(rawTasks)) {
+    return { ok: false, error: "invalid_wish_tasks" };
+  }
+  const keys = Object.keys(rawTasks);
+  if (keys.length > MAX_OVERLAY_WISH_TASKS) {
+    return { ok: false, error: "too_many_wish_tasks" };
+  }
+  const clean = {};
+  for (const key of keys) {
+    if (!NUMERIC_ID_RE.test(key)) {
+      return { ok: false, error: `invalid_wish_task_id:${key}` };
+    }
+    const checked = validateWishTaskEntry(rawTasks[key]);
+    if (!checked.ok) {
+      return checked;
+    }
+    clean[key] = checked.value;
+  }
+  return { ok: true, value: clean };
+}
+
+function validateWishGuideEntry(entry) {
+  if (!isPlainObject(entry) || Object.keys(entry).length === 0) {
+    return { ok: false, error: "invalid_wish_guide_entry" };
+  }
+  for (const k of Object.keys(entry)) {
+    if (!OVERLAY_WISH_GUIDE_KEYS.has(k)) {
+      return { ok: false, error: `unknown_wish_guide_key:${k}` };
+    }
+  }
+  if (typeof entry.headline !== "string" || !entry.headline.trim() || !isCleanDictText(entry.headline, 120)) {
+    return { ok: false, error: "invalid_wish_guide_headline" };
+  }
+  const clean = { headline: entry.headline.trim() };
+  for (const [sk, maxLen] of [["wish_name", 24], ["short", 48]]) {
+    if (entry[sk] !== undefined) {
+      if (!isCleanDictText(entry[sk], maxLen)) {
+        return { ok: false, error: `invalid_wish_guide_${sk}` };
+      }
+      clean[sk] = entry[sk].trim();
+    }
+  }
+  if (entry.trigger_views !== undefined) {
+    if (!Array.isArray(entry.trigger_views) || entry.trigger_views.length > 16) {
+      return { ok: false, error: "invalid_wish_guide_trigger_views" };
+    }
+    const cleanTvs = [];
+    for (const tv of entry.trigger_views) {
+      if (typeof tv !== "string" || !tv.trim() || !isCleanDictText(tv, 64)) {
+        return { ok: false, error: "invalid_wish_guide_trigger_views" };
+      }
+      cleanTvs.push(tv.trim());
+    }
+    clean.trigger_views = cleanTvs;
+  }
+  return { ok: true, value: clean };
+}
+
+function validateOverlayWishGuides(rawGuides) {
+  if (rawGuides === undefined) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(rawGuides)) {
+    return { ok: false, error: "invalid_wish_guides" };
+  }
+  const keys = Object.keys(rawGuides);
+  if (keys.length > MAX_OVERLAY_WISH_GUIDES) {
+    return { ok: false, error: "too_many_wish_guides" };
+  }
+  const clean = {};
+  for (const key of keys) {
+    if (!NUMERIC_ID_RE.test(key)) {
+      return { ok: false, error: `invalid_wish_guide_id:${key}` };
+    }
+    const checked = validateWishGuideEntry(rawGuides[key]);
+    if (!checked.ok) {
+      return checked;
+    }
+    clean[key] = checked.value;
+  }
+  return { ok: true, value: clean };
+}
+
+function validateOverlayVerifiedOverrides(rawOverrides) {
+  if (rawOverrides === undefined) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(rawOverrides)) {
+    return { ok: false, error: "invalid_verified_overrides" };
+  }
+  const clean = {};
+  for (const bucketName of Object.keys(rawOverrides)) {
+    if (!OVERLAY_VERIFIED_OVERRIDE_BUCKETS.has(bucketName)) {
+      return { ok: false, error: `unknown_verified_override_bucket:${bucketName}` };
+    }
+    const bVal = rawOverrides[bucketName];
+    if (!isPlainObject(bVal)) {
+      return { ok: false, error: `invalid_verified_override_bucket:${bucketName}` };
+    }
+    if (bucketName === "store_items" || bucketName === "gasha_specs") {
+      const cleanSub = {};
+      for (const fam of Object.keys(bVal)) {
+        if (!OVERLAY_STORE_BUCKETS.has(fam)) {
+          return { ok: false, error: `unknown_verified_override_fam:${fam}` };
+        }
+        const famMap = bVal[fam];
+        if (!isPlainObject(famMap)) {
+          return { ok: false, error: `invalid_verified_override_fam:${fam}` };
+        }
+        const itemKeys = Object.keys(famMap);
+        if (itemKeys.length > MAX_OVERLAY_VERIFIED_OVERRIDES_PER_BUCKET) {
+          return { ok: false, error: `too_many_verified_overrides:${bucketName}` };
+        }
+        const famClean = {};
+        for (const itemKey of itemKeys) {
+          if (bucketName === "gasha_specs" && fam === "blizzard") {
+            if (!BLIZZARD_GASHA_KEY_RE.test(itemKey)) {
+              return { ok: false, error: `invalid_verified_override_id:${itemKey}` };
+            }
+          } else if (!NUMERIC_ID_RE.test(itemKey)) {
+            return { ok: false, error: `invalid_verified_override_id:${itemKey}` };
+          }
+          const rawEntry = famMap[itemKey];
+          if (!isPlainObject(rawEntry)) {
+            return { ok: false, error: "invalid_verified_override_entry" };
+          }
+          const normMax = normalizeAppVersion(rawEntry.max_client_version);
+          if (!normMax) {
+            return { ok: false, error: "invalid_verified_override_max_client_version" };
+          }
+          const body = {};
+          for (const k of Object.keys(rawEntry)) {
+            if (k !== "max_client_version") body[k] = rawEntry[k];
+          }
+          const checked =
+            bucketName === "store_items"
+              ? validateStoreItemEntry(body)
+              : validateGashaSpecEntry(body);
+          if (!checked.ok) {
+            return checked;
+          }
+          famClean[itemKey] = { ...checked.value, max_client_version: normMax };
+        }
+        if (Object.keys(famClean).length > 0) {
+          cleanSub[fam] = famClean;
+        }
+      }
+      if (Object.keys(cleanSub).length > 0) {
+        clean[bucketName] = cleanSub;
+      }
+    } else {
+      const itemKeys = Object.keys(bVal);
+      if (itemKeys.length > MAX_OVERLAY_VERIFIED_OVERRIDES_PER_BUCKET) {
+        return { ok: false, error: `too_many_verified_overrides:${bucketName}` };
+      }
+      const flatClean = {};
+      for (const itemKey of itemKeys) {
+        if (!NUMERIC_ID_RE.test(itemKey)) {
+          return { ok: false, error: `invalid_verified_override_id:${itemKey}` };
+        }
+        const rawEntry = bVal[itemKey];
+        if (!isPlainObject(rawEntry)) {
+          return { ok: false, error: "invalid_verified_override_entry" };
+        }
+        const normMax = normalizeAppVersion(rawEntry.max_client_version);
+        if (!normMax) {
+          return { ok: false, error: "invalid_verified_override_max_client_version" };
+        }
+        const body = {};
+        for (const k of Object.keys(rawEntry)) {
+          if (k !== "max_client_version") body[k] = rawEntry[k];
+        }
+        const checked =
+          bucketName === "event_choices"
+            ? validateEventChoiceEntry(body)
+            : validateWishTaskEntry(body);
+        if (!checked.ok) {
+          return checked;
+        }
+        flatClean[itemKey] = { ...checked.value, max_client_version: normMax };
+      }
+      if (Object.keys(flatClean).length > 0) {
+        clean[bucketName] = flatClean;
+      }
+    }
+  }
+  return { ok: true, value: clean };
+}
+
+function validateOverlaySig(rawSig) {
+  if (rawSig === undefined || rawSig === null) {
+    return { ok: true, value: "" };
+  }
+  if (typeof rawSig !== "string" || !SIG_STR_RE.test(rawSig)) {
+    return { ok: false, error: "invalid_sig" };
+  }
+  return { ok: true, value: rawSig };
 }
 
 function deriveNextDictVersion(currentVersion, nowMs = Date.now()) {
@@ -2489,6 +3216,16 @@ async function handleDictCandidatesRequest(request, env) {
     return jsonResp({ ok: false, error: "invalid_obs_key" }, 400, noStore);
   }
 
+  const rawMinAppVersion = (url.searchParams.get("min_app_version") || "").trim();
+  let minAppVersion = "";
+  if (rawMinAppVersion) {
+    const normMinApp = normalizeAppVersion(rawMinAppVersion);
+    if (!normMinApp) {
+      return jsonResp({ ok: false, error: "invalid_min_app_version" }, 400, noStore);
+    }
+    minAppVersion = normMinApp;
+  }
+
   const rawLimit = Number(url.searchParams.get("limit") || "200");
   const limit = Math.max(1, Math.min(500, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 200));
 
@@ -2597,27 +3334,50 @@ async function handleDictCandidatesRequest(request, env) {
           if (trimmed) versionSet.add(trimmed);
         }
       }
-      const samples = sampleRows.map((sr) => {
-        if (sr.app_version) versionSet.add(String(sr.app_version));
-        let parsedPayload = {};
-        try {
-          parsedPayload = JSON.parse(String(sr.payload_json || "{}"));
-        } catch {
-          parsedPayload = {};
-        }
+      const samples = sampleRows
+        .filter((sr) => !minAppVersion || compareSemver(String(sr.app_version || ""), minAppVersion) >= 0)
+        .map((sr) => {
+          if (sr.app_version) versionSet.add(String(sr.app_version));
+          let parsedPayload = {};
+          try {
+            parsedPayload = JSON.parse(String(sr.payload_json || "{}"));
+          } catch {
+            parsedPayload = {};
+          }
+          return {
+            app_version: String(sr.app_version || ""),
+            dict_version: String(sr.dict_version || ""),
+            device_hash: String(sr.device_hash || ""),
+            ip_day_hash: String(sr.ip_day_hash || ""),
+            clean_grade: String(sr.clean_grade || ""),
+            conflict_local: Number(sr.conflict_local || 0),
+            day: String(sr.day || ""),
+            created_at: String(sr.created_at || ""),
+            payload: parsedPayload,
+          };
+        });
+      const appVersions = Array.from(versionSet)
+        .filter((v) => !minAppVersion || compareSemver(v, minAppVersion) >= 0)
+        .sort((a, b) => compareSemver(b, a));
+      if (minAppVersion) {
+        const devSet = new Set(samples.map((s) => s.device_hash));
+        const ipSet = new Set(samples.map((s) => s.ip_day_hash));
         return {
-          app_version: String(sr.app_version || ""),
-          dict_version: String(sr.dict_version || ""),
-          device_hash: String(sr.device_hash || ""),
-          ip_day_hash: String(sr.ip_day_hash || ""),
-          clean_grade: String(sr.clean_grade || ""),
-          conflict_local: Number(sr.conflict_local || 0),
-          day: String(sr.day || ""),
-          created_at: String(sr.created_at || ""),
-          payload: parsedPayload,
+          obs_key: String(r.obs_key || ""),
+          obs_kind: String(r.obs_kind || ""),
+          chapter_family: String(r.chapter_family || ""),
+          total_rows: samples.length,
+          distinct_devices: devSet.size,
+          distinct_ip_days: ipSet.size,
+          gold_count: samples.filter((s) => s.clean_grade === "gold").length,
+          silver_count: samples.filter((s) => s.clean_grade === "silver").length,
+          info_only_count: samples.filter((s) => s.clean_grade === "info_only").length,
+          conflict_count: samples.filter((s) => s.conflict_local === 1).length,
+          app_versions: appVersions,
+          latest_day: samples.length > 0 ? samples[0].day : "",
+          samples,
         };
-      });
-      const appVersions = Array.from(versionSet).sort((a, b) => compareSemver(b, a));
+      }
       return {
         obs_key: String(r.obs_key || ""),
         obs_kind: String(r.obs_kind || ""),
@@ -2634,6 +3394,9 @@ async function handleDictCandidatesRequest(request, env) {
         samples,
       };
     });
+    const filteredCandidates = minAppVersion
+      ? candidates.filter((c) => c.total_rows > 0)
+      : candidates;
 
     return jsonResp(
       {
@@ -2643,7 +3406,7 @@ async function handleDictCandidatesRequest(request, env) {
         limit,
         truncated,
         active_overlay: activeOverlay,
-        candidates,
+        candidates: filteredCandidates,
       },
       200,
       noStore
@@ -2704,8 +3467,14 @@ async function handleDictOverlayPutRequest(request, env) {
   let ingestEnabled;
   let minClientVersion;
   let notes;
+  let cleanSig;
   let cleanStoreItems;
   let cleanBlizzardGashapon;
+  let cleanGashaSpecs;
+  let cleanEventChoices;
+  let cleanWishTasks;
+  let cleanWishGuides;
+  let cleanVerifiedOverrides;
 
   if (body.action === "set_ingest") {
     for (const k of Object.keys(body)) {
@@ -2771,6 +3540,30 @@ async function handleDictOverlayPutRequest(request, env) {
       currentOverlay && isPlainObject(currentOverlay.blizzard_gashapon)
         ? currentOverlay.blizzard_gashapon
         : {};
+    const baseGashaSpecs =
+      currentOverlay && isPlainObject(currentOverlay.gasha_specs)
+        ? currentOverlay.gasha_specs
+        : { blizzard: {}, ch5: {} };
+    const baseEventChoices =
+      currentOverlay && isPlainObject(currentOverlay.event_choices)
+        ? currentOverlay.event_choices
+        : {};
+    const baseWishTasks =
+      currentOverlay && isPlainObject(currentOverlay.wish_tasks)
+        ? currentOverlay.wish_tasks
+        : {};
+    const baseWishGuides =
+      currentOverlay && isPlainObject(currentOverlay.wish_guides)
+        ? currentOverlay.wish_guides
+        : {};
+    const baseVerifiedOverrides =
+      currentOverlay && isPlainObject(currentOverlay.verified_overrides)
+        ? currentOverlay.verified_overrides
+        : {};
+    const baseSig =
+      currentOverlay && typeof currentOverlay.sig === "string"
+        ? currentOverlay.sig
+        : "";
 
     const checkedStore = validateOverlayStoreItems(baseStore);
     if (!checkedStore.ok) {
@@ -2780,8 +3573,38 @@ async function handleDictOverlayPutRequest(request, env) {
     if (!checkedGasha.ok) {
       return jsonResp({ ok: false, error: checkedGasha.error }, 400, noStore);
     }
+    const checkedGashaSpecs = validateOverlayGashaSpecs(baseGashaSpecs);
+    if (!checkedGashaSpecs.ok) {
+      return jsonResp({ ok: false, error: checkedGashaSpecs.error }, 400, noStore);
+    }
+    const checkedEventChoices = validateOverlayEventChoices(baseEventChoices);
+    if (!checkedEventChoices.ok) {
+      return jsonResp({ ok: false, error: checkedEventChoices.error }, 400, noStore);
+    }
+    const checkedWishTasks = validateOverlayWishTasks(baseWishTasks);
+    if (!checkedWishTasks.ok) {
+      return jsonResp({ ok: false, error: checkedWishTasks.error }, 400, noStore);
+    }
+    const checkedWishGuides = validateOverlayWishGuides(baseWishGuides);
+    if (!checkedWishGuides.ok) {
+      return jsonResp({ ok: false, error: checkedWishGuides.error }, 400, noStore);
+    }
+    const checkedVerifiedOverrides = validateOverlayVerifiedOverrides(baseVerifiedOverrides);
+    if (!checkedVerifiedOverrides.ok) {
+      return jsonResp({ ok: false, error: checkedVerifiedOverrides.error }, 400, noStore);
+    }
+    const checkedSig = validateOverlaySig(baseSig);
+    if (!checkedSig.ok) {
+      return jsonResp({ ok: false, error: checkedSig.error }, 400, noStore);
+    }
     cleanStoreItems = checkedStore.value;
     cleanBlizzardGashapon = checkedGasha.value;
+    cleanGashaSpecs = checkedGashaSpecs.value;
+    cleanEventChoices = checkedEventChoices.value;
+    cleanWishTasks = checkedWishTasks.value;
+    cleanWishGuides = checkedWishGuides.value;
+    cleanVerifiedOverrides = checkedVerifiedOverrides.value;
+    cleanSig = checkedSig.value;
   } else {
     for (const k of Object.keys(body)) {
       if (!OVERLAY_PUT_KEYS.has(k)) {
@@ -2829,6 +3652,10 @@ async function handleDictOverlayPutRequest(request, env) {
       return jsonResp({ ok: false, error: "invalid_published_at" }, 400, noStore);
     }
 
+    const checkedSig = validateOverlaySig(body.sig);
+    if (!checkedSig.ok) {
+      return jsonResp({ ok: false, error: checkedSig.error }, 400, noStore);
+    }
     const checkedStore = validateOverlayStoreItems(body.store_items);
     if (!checkedStore.ok) {
       return jsonResp({ ok: false, error: checkedStore.error }, 400, noStore);
@@ -2837,8 +3664,34 @@ async function handleDictOverlayPutRequest(request, env) {
     if (!checkedGasha.ok) {
       return jsonResp({ ok: false, error: checkedGasha.error }, 400, noStore);
     }
+    const checkedGashaSpecs = validateOverlayGashaSpecs(body.gasha_specs);
+    if (!checkedGashaSpecs.ok) {
+      return jsonResp({ ok: false, error: checkedGashaSpecs.error }, 400, noStore);
+    }
+    const checkedEventChoices = validateOverlayEventChoices(body.event_choices);
+    if (!checkedEventChoices.ok) {
+      return jsonResp({ ok: false, error: checkedEventChoices.error }, 400, noStore);
+    }
+    const checkedWishTasks = validateOverlayWishTasks(body.wish_tasks);
+    if (!checkedWishTasks.ok) {
+      return jsonResp({ ok: false, error: checkedWishTasks.error }, 400, noStore);
+    }
+    const checkedWishGuides = validateOverlayWishGuides(body.wish_guides);
+    if (!checkedWishGuides.ok) {
+      return jsonResp({ ok: false, error: checkedWishGuides.error }, 400, noStore);
+    }
+    const checkedVerifiedOverrides = validateOverlayVerifiedOverrides(body.verified_overrides);
+    if (!checkedVerifiedOverrides.ok) {
+      return jsonResp({ ok: false, error: checkedVerifiedOverrides.error }, 400, noStore);
+    }
+    cleanSig = checkedSig.value;
     cleanStoreItems = checkedStore.value;
     cleanBlizzardGashapon = checkedGasha.value;
+    cleanGashaSpecs = checkedGashaSpecs.value;
+    cleanEventChoices = checkedEventChoices.value;
+    cleanWishTasks = checkedWishTasks.value;
+    cleanWishGuides = checkedWishGuides.value;
+    cleanVerifiedOverrides = checkedVerifiedOverrides.value;
   }
 
   const overlayNoHash = {
@@ -2848,8 +3701,14 @@ async function handleDictOverlayPutRequest(request, env) {
     min_client_version: minClientVersion,
     published_at: publishedAt,
     notes,
+    sig: cleanSig,
     store_items: cleanStoreItems,
     blizzard_gashapon: cleanBlizzardGashapon,
+    gasha_specs: cleanGashaSpecs,
+    event_choices: cleanEventChoices,
+    wish_tasks: cleanWishTasks,
+    wish_guides: cleanWishGuides,
+    verified_overrides: cleanVerifiedOverrides,
   };
   const sha256 = await computeOverlaySha256(overlayNoHash);
   const finalOverlay = { ...overlayNoHash, sha256 };

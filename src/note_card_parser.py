@@ -404,12 +404,15 @@ def extract_hsv_color_hist(
     skip_card_bg: bool = False,
     mask_tl_badge: bool = False,
     bg_border_mode: str = "full",
+    card_bg_style: str = "auto",
 ) -> list[float]:
     """
     提取 200-bin HSV/Gray 颜色分布直方图（12 Hue × 4 Sat × 4 Val + 8 Gray），
     用于免疫实机正脸半身立绘与官方 portrait_head 侧脸大头照之间的姿势/视角差异。
-    当 `skip_card_bg=True` 且为不透明卡图时，额外执行 40×40 边界连通卡片背景剔除，
-    拦截 6 阶红卡外围中低亮度/浅橙放射底色泄漏（避免灰/白发红卡向橙发带角色如 1011 漂移）。
+    当 `skip_card_bg=True` 且为不透明卡图时，按卡面品阶风格 `card_bg_style` 执行 40×40 边界连通卡片背景剔除：
+    - `"rainbow"`: 7 阶彩卡——只剔除纯白、黄绿青蓝彩底与外缘粉紫装饰，绝不把红/橘发色（如 1014 藤松）当红卡背景啃光；
+    - `"red"`: 6 阶红卡——剔除纯白与橙红放射底色（防灰白发漂移到 1011 羽田），且淹没超过 60% 时降级为仅清外圈 4px 背景带，保护红卡上的暖红发角色；
+    - `"auto"`: 采样上/左外缘 3px 像素自动判别 `"rainbow"` 或 `"red"`（未明确命中纯红底时默认 `"rainbow"` 防误伤暖发）。
     `bg_border_mode`:
     - `"full"`: 从上缘 + 左右外缘播种（适用于头部 `top_crop`）；
     - `"upper_sides"`: 仅从上半左右外缘播种（适用于领口/球衣 `bot_crop`，避免误吃红球衣）。
@@ -452,14 +455,34 @@ def extract_hsv_color_hist(
         keep = np.ones((40, 40), dtype=np.bool_)
         if mask_tl_badge:
             keep[:10, :10] = False
+
+        eff_style = str(card_bg_style or "auto").lower()
+        if skip_card_bg and not use_alpha and eff_style not in ("rainbow", "red"):
+            border_mask = np.zeros((40, 40), dtype=np.bool_)
+            border_mask[:3, :] = True
+            border_mask[:, :3] = True
+            if mask_tl_badge:
+                border_mask[:10, :10] = False
+            b_h = h_deg[border_mask]
+            b_s = s[border_mask]
+            b_v = v[border_mask]
+            rb_cnt = int(((b_v > 0.75) & (b_s > 0.28) & (b_h >= 42.0) & (b_h <= 220.0)).sum())
+            red_cnt = int(((b_v > 0.68) & (b_s > 0.35) & ((b_h <= 34.0) | (b_h >= 348.0))).sum())
+            if rb_cnt >= 12 and rb_cnt >= red_cnt:
+                eff_style = "rainbow"
+            elif red_cnt >= 15 and rb_cnt < 6:
+                eff_style = "red"
+            else:
+                eff_style = "rainbow"
+
         if use_alpha:
             keep &= arr[:, :, 3] >= 180.0
         elif skip_card_bg:
-            cand_bg = (
-                ((v > 0.96) & (s < 0.06))
-                | ((v > 0.80) & (s > 0.32) & (h_deg >= 42.0) & (h_deg <= 215.0))
-                | ((v > 0.62) & (s > 0.35) & ((h_deg <= 36.0) | (h_deg >= 350.0)))
-            )
+            cand_white = (v > 0.96) & (s < 0.06)
+            cand_rainbow = (v > 0.78) & (s > 0.32) & (h_deg >= 46.0) & (h_deg <= 220.0)
+            cand_pink_border = (v > 0.74) & (s > 0.24) & (h_deg >= 265.0) & (h_deg <= 338.0)
+            cand_red = (v > 0.72) & (s > 0.36) & ((h_deg <= 35.0) | (h_deg >= 352.0))
+            cand_bg = (cand_white | cand_red) if eff_style == "red" else (cand_white | cand_rainbow | cand_pink_border)
             cand_flat = cand_bg.reshape(-1).tolist()
             bg_mask_l = [False] * 1600
             q_np: deque[int] = deque()
@@ -511,15 +534,27 @@ def extract_hsv_color_hist(
                         bg_mask_l[n] = True
                         masked_cnt += 1
                         q_np.append(n)
-            if masked_cnt <= 1120:
+            if eff_style == "red" and masked_cnt > 960:
+                ring = np.zeros((40, 40), dtype=np.bool_)
+                ring[:4, :] = True
+                ring[:, :4] = True
+                ring[:, -4:] = True
+                keep &= ~(cand_bg & ring)
+            elif masked_cnt <= 1120:
                 keep &= ~np.asarray(bg_mask_l, dtype=np.bool_).reshape(40, 40)
 
         if skip_card_bg:
-            keep &= ~(
-                ((v > 0.96) & (s < 0.06))
-                | ((v > 0.85) & (s > 0.35) & (h_deg >= 42.0) & (h_deg <= 215.0))
-                | ((v > 0.80) & (s > 0.48) & ((h_deg <= 38.0) | (h_deg >= 345.0)))
-            )
+            if eff_style == "red":
+                keep &= ~(
+                    ((v > 0.96) & (s < 0.06))
+                    | ((v > 0.85) & (s > 0.35) & (h_deg >= 46.0) & (h_deg <= 215.0))
+                    | ((v > 0.84) & (s > 0.52) & ((h_deg <= 34.0) | (h_deg >= 348.0)))
+                )
+            else:
+                keep &= ~(
+                    ((v > 0.96) & (s < 0.06))
+                    | ((v > 0.85) & (s > 0.35) & (h_deg >= 46.0) & (h_deg <= 215.0))
+                )
 
         kf = keep.reshape(-1)
         if not bool(kf.any()):
@@ -544,17 +579,40 @@ def extract_hsv_color_hist(
     pxs = img_pixels(small)
     hsv_list: Optional[list[tuple[float, float, float]]] = None
     bg_mask: Optional[list[bool]] = None
+    eff_style = str(card_bg_style or "auto").lower()
     if skip_card_bg and not use_alpha:
         hsv_list = [_rgb_to_hsv_simple(p[0], p[1], p[2]) for p in pxs]
+        if eff_style not in ("rainbow", "red"):
+            rb_cnt = 0
+            red_cnt = 0
+            for idx, (bh, bs, bv) in enumerate(hsv_list):
+                x, y = idx % 40, idx // 40
+                if not (y < 3 or x < 3):
+                    continue
+                if mask_tl_badge and x < 10 and y < 10:
+                    continue
+                if bv > 0.75 and bs > 0.28 and (42.0 <= bh <= 220.0):
+                    rb_cnt += 1
+                if bv > 0.68 and bs > 0.35 and (bh <= 34.0 or bh >= 348.0):
+                    red_cnt += 1
+            if rb_cnt >= 12 and rb_cnt >= red_cnt:
+                eff_style = "rainbow"
+            elif red_cnt >= 15 and rb_cnt < 6:
+                eff_style = "red"
+            else:
+                eff_style = "rainbow"
+
         bg_mask = [False] * 1600
         q: deque[int] = deque()
 
         def _is_border_card_bg(h_deg: float, s: float, v: float) -> bool:
             if v > 0.96 and s < 0.06:
                 return True
-            if v > 0.80 and s > 0.32 and (42.0 <= h_deg <= 215.0):
+            if eff_style == "red":
+                return v > 0.72 and s > 0.36 and (h_deg <= 35.0 or h_deg >= 352.0)
+            if v > 0.78 and s > 0.32 and (46.0 <= h_deg <= 220.0):
                 return True
-            if v > 0.62 and s > 0.35 and (h_deg <= 36.0 or h_deg >= 350.0):
+            if v > 0.74 and s > 0.24 and (265.0 <= h_deg <= 338.0):
                 return True
             return False
 
@@ -607,8 +665,12 @@ def extract_hsv_color_hist(
                     bg_mask[n] = True
                     masked_cnt += 1
                     q.append(n)
-        # 安全保护：若超过 70% 像素被掩蔽（如纯红/橙发色铺满整块裁剪区），回退全局保守过滤
-        if masked_cnt > 1120:
+        if eff_style == "red" and masked_cnt > 960:
+            bg_mask = [
+                ((idx // 40) < 4 or (idx % 40) < 4 or (idx % 40) >= 36) and _is_border_card_bg(*hsv_list[idx])
+                for idx in range(1600)
+            ]
+        elif masked_cnt > 1120:
             bg_mask = None
 
     for idx, p in enumerate(pxs):
@@ -630,12 +692,11 @@ def extract_hsv_color_hist(
                 r, g, b = p[:3]
                 h_deg, s, v = _rgb_to_hsv_simple(r, g, b)
         if skip_card_bg:
-            # 过滤纯白纸底（保留奶白/浅金发色）与彩框黄绿青/红卡高饱和及浅橙放射背景
             if v > 0.96 and s < 0.06:
                 continue
-            if v > 0.85 and s > 0.35 and (42.0 <= h_deg <= 215.0):
+            if v > 0.85 and s > 0.35 and (46.0 <= h_deg <= 215.0):
                 continue
-            if v > 0.80 and s > 0.48 and (h_deg <= 38.0 or h_deg >= 345.0):
+            if eff_style == "red" and v > 0.84 and s > 0.52 and (h_deg <= 34.0 or h_deg >= 348.0):
                 continue
         # 降权二次元通用肤色，放大发色/发饰/瞳色/球衣领口色区分度
         w = 0.15 if (5.0 <= h_deg <= 35.0 and 0.04 <= s <= 0.38 and v > 0.72) else 1.0
@@ -682,8 +743,10 @@ class CharacterAvatarMatcher:
         self.unreleased_actor_ids: set[int] = set()
         # actor_id -> list of (source_tag, active_indices, rgb_unit_vec, luma_unit_vec)
         self.templates: dict[int, list[tuple[str, list[int], list[float], list[float]]]] = {}
-        # actor_id -> list of (head_top_hist, jersey_bot_hist) from portrait_head_*.png & card_avatars/*.png
+        # actor_id -> list of (head_top_hist, jersey_bot_hist) —— 全服公平主轨只用透明底 portrait_head
         self.color_hist_templates: dict[int, list[tuple[list[float], list[float]]]] = {}
+        # actor_id -> list of 24x24 RGB 零均值单位向量，仅作 color_hist 平局时的强像素结构 Tie-Breaker
+        self._card_avatar_ncc_vecs: dict[int, list[list[float]]] = {}
         self._hist_np_cache_sig: Optional[tuple] = None
         self._hist_np_cache = None
         self._loaded = False
@@ -762,10 +825,15 @@ class CharacterAvatarMatcher:
                 except Exception:
                     continue
 
-        # 2. 兼容加载 card_avatars/<id>_*.png（实机站姿半身像补充模板：同步纳入像素模板与颜色直方图多模板）
+        # 2. 兼容加载 card_avatars/<id>_*.png：
+        #    严禁把带彩卡/红卡背景底噪的不透明实机裁片混入透明底 portrait_head 的 color_hist 主轨
+        #    （否则该少数角色享有 +0.12~0.15 同域底噪红利，形成把其他角色吸成「毒岛/日向」的黑洞效应）。
+        #    仅纳入：a) 像素 NCC 模板库（兼容灰卡与紧凑裁片）；b) 主轨平局时的强结构 Tie-Breaker 向量；
+        #    c) 若某角色完全缺失 portrait_head，才回退补入 color_hist_templates。
         if os.path.isdir(self.card_avatars_dir):
             for p in sorted(glob.glob(os.path.join(self.card_avatars_dir, "*.png"))):
-                m = re.match(r"(\d+)(?:_(.+))?\.png$", os.path.basename(p))
+                bn = os.path.basename(p)
+                m = re.match(r"(\d+)(?:_(.+))?\.png$", bn)
                 if not m:
                     continue
                 try:
@@ -784,13 +852,25 @@ class CharacterAvatarMatcher:
                         w, h = rgb_im.size
                         crop = rgb_im.crop((int(w * 0.08), int(h * 0.06), int(w * 0.88), int(h * 0.78)))
                         self._add_template(aid, "card_avatar", crop, use_alpha_mask=False)
-                        if w >= 24 and h >= 24:
+                        # 构建 24x24 像素结构平局校验向量（仅在公平直方图主轨 gap 不足时作高阈值决胜）
+                        resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+                        s24 = rgb_im.resize((24, 24), resample)
+                        v_raw = [float(ch_v) for px in img_pixels(s24) for ch_v in px]
+                        if v_raw:
+                            vm = sum(v_raw) / len(v_raw)
+                            vz = [x - vm for x in v_raw]
+                            vn = math.sqrt(sum(x * x for x in vz)) or 1.0
+                            self._card_avatar_ncc_vecs.setdefault(aid, []).append([x / vn for x in vz])
+                        # 仅当该角色完全没有官方透明底 portrait_head 时，才回退写入 color_hist_templates
+                        if aid not in self.color_hist_templates and w >= 24 and h >= 24:
+                            bg_style = "red" if "_red" in bn.lower() else "rainbow"
                             ch_top = extract_hsv_color_hist(
                                 rgb_im.crop((0, 0, w, int(h * 0.68))),
                                 use_alpha=False,
                                 skip_card_bg=True,
                                 mask_tl_badge=False,
                                 bg_border_mode="full",
+                                card_bg_style=bg_style,
                             )
                             ch_bot = extract_hsv_color_hist(
                                 rgb_im.crop((0, int(h * 0.68), w, h)),
@@ -798,6 +878,7 @@ class CharacterAvatarMatcher:
                                 skip_card_bg=True,
                                 mask_tl_badge=False,
                                 bg_border_mode="upper_sides",
+                                card_bg_style=bg_style,
                             )
                             self.color_hist_templates.setdefault(aid, []).append((ch_top, ch_bot))
                 except Exception:
@@ -841,9 +922,11 @@ class CharacterAvatarMatcher:
         min_score: float = REAL_HIST_MATCH_MIN_SCORE,
         min_gap: float = REAL_HIST_MATCH_MIN_GAP,
         mask_tl_badge: bool = True,
+        card_bg_style: str = "auto",
+        top_candidates_out: Optional[list[tuple[float, int]]] = None,
     ) -> Optional[dict]:
         """
-        使用「头部发色 + 球衣领口色」分区 HSV 直方图匹配实机正脸半身立绘（全服全员通用，支持多模板聚合最高分）。
+        使用「头部发色 + 球衣领口色」分区 HSV 直方图匹配实机正脸半身立绘（全服全员透明底公平主轨）。
         隔离未实装角色内鬼：released=False 的角色绝不压低已实装角色 gap，也不得以微弱优势抢认；
         仅当未实装角色以极高绝对分 (>=0.85) 且大幅领先已实装第一名 (>=0.08) 压倒性胜出时才放行，向前兼容未来新实装角色。
         """
@@ -856,6 +939,7 @@ class CharacterAvatarMatcher:
             skip_card_bg=True,
             mask_tl_badge=mask_tl_badge,
             bg_border_mode="full",
+            card_bg_style=card_bg_style,
         )
         c_bot = (
             extract_hsv_color_hist(
@@ -864,6 +948,7 @@ class CharacterAvatarMatcher:
                 skip_card_bg=True,
                 mask_tl_badge=False,
                 bg_border_mode="upper_sides",
+                card_bg_style=card_bg_style,
             )
             if bot_crop is not None
             else None
@@ -871,6 +956,7 @@ class CharacterAvatarMatcher:
         best_rel_sc, best_rel_aid = -1.0, 0
         second_rel_sc = -1.0
         best_unrel_sc, best_unrel_aid = -1.0, 0
+        rel_scores: list[tuple[float, int]] = []
 
         np_cache = self._get_color_hist_np_cache()
         if np_cache is not None:
@@ -893,6 +979,8 @@ class CharacterAvatarMatcher:
                     if actor_best > best_unrel_sc:
                         best_unrel_sc, best_unrel_aid = actor_best, aid
                 else:
+                    if top_candidates_out is not None:
+                        rel_scores.append((float(actor_best), int(aid)))
                     if actor_best > best_rel_sc:
                         second_rel_sc = best_rel_sc
                         best_rel_sc, best_rel_aid = actor_best, aid
@@ -912,11 +1000,17 @@ class CharacterAvatarMatcher:
                     if actor_best > best_unrel_sc:
                         best_unrel_sc, best_unrel_aid = actor_best, aid
                 else:
+                    if top_candidates_out is not None:
+                        rel_scores.append((float(actor_best), int(aid)))
                     if actor_best > best_rel_sc:
                         second_rel_sc = best_rel_sc
                         best_rel_sc, best_rel_aid = actor_best, aid
                     elif actor_best > second_rel_sc:
                         second_rel_sc = actor_best
+
+        if top_candidates_out is not None and rel_scores:
+            rel_scores.sort(reverse=True)
+            top_candidates_out.extend(rel_scores[:3])
 
         # 仅在未实装角色压倒性胜出时作为新卡放行；否则严格在已实装角色中决胜，杜绝内鬼抢认与压死 gap
         if best_unrel_aid > 0 and best_unrel_sc >= 0.85 and (best_unrel_sc - max(best_rel_sc, 0.0)) >= 0.08:
@@ -944,6 +1038,69 @@ class CharacterAvatarMatcher:
             "matched_in_gray": False,
         }
 
+    def _tiebreak_with_card_avatar_ncc(
+        self,
+        av_crop,
+        top_candidates: list[tuple[float, int]],
+        *,
+        min_hist_score: float,
+        min_ncc: float = 0.72,
+    ) -> Optional[dict]:
+        """
+        平局/胶着强结构复核器：仅当全服公平透明底主轨未决胜或 gap 胶着 (<0.04) 时调用，
+        且只允许在紧咬主轨第一名 (分差 <= 0.03) 的 Top-3 候选内，用实机 card_avatar 的 24x24 RGB NCC 做高阈值决胜
+        (min_ncc >= 0.72 且领先其他 card_avatar >= 0.10)，绝不让 card_avatar 跨界反杀其他角色。
+        """
+        if Image is None or av_crop is None or not top_candidates or not self._card_avatar_ncc_vecs:
+            return None
+        top1_sc = top_candidates[0][0]
+        if top1_sc < min_hist_score:
+            return None
+        # 候选必须紧咬主轨第一名（分差 <= 0.03）
+        cand_aids = [aid for sc, aid in top_candidates[:3] if (top1_sc - sc) <= 0.03 and aid in self._card_avatar_ncc_vecs]
+        if not cand_aids:
+            return None
+        resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
+        s24 = av_crop.convert("RGB").resize((24, 24), resample)
+        v_raw = [float(ch_v) for px in img_pixels(s24) for ch_v in px]
+        if not v_raw:
+            return None
+        vm = sum(v_raw) / len(v_raw)
+        vz = [x - vm for x in v_raw]
+        vn = math.sqrt(sum(x * x for x in vz)) or 1.0
+        q_unit = [x / vn for x in vz]
+
+        # 同时与全部 card_avatar 模板核对，确保获胜者在像素结构上不仅达到 min_ncc，且显著领先任何其他 card_avatar
+        best_cand_ncc, best_cand_aid = -1.0, 0
+        best_other_ncc = -1.0
+        cand_set = set(cand_aids)
+        for aid, vecs in self._card_avatar_ncc_vecs.items():
+            if aid in self.unreleased_actor_ids:
+                continue
+            sc_a = max(sum(a * b for a, b in zip(q_unit, tv)) for tv in vecs)
+            if aid in cand_set:
+                if sc_a > best_cand_ncc:
+                    if best_cand_aid > 0:
+                        best_other_ncc = max(best_other_ncc, best_cand_ncc)
+                    best_cand_ncc, best_cand_aid = sc_a, aid
+                else:
+                    best_other_ncc = max(best_other_ncc, sc_a)
+            else:
+                best_other_ncc = max(best_other_ncc, sc_a)
+
+        if best_cand_aid <= 0 or best_cand_ncc < min_ncc or (best_cand_ncc - max(best_other_ncc, 0.0)) < 0.10:
+            return None
+        hist_sc = next((sc for sc, aid in top_candidates if aid == best_cand_aid), top1_sc)
+        meta = self.chars_by_id.get(best_cand_aid, {})
+        return {
+            "actor_id": best_cand_aid,
+            "actor_name": str(meta.get("short_name") or best_cand_aid),
+            "confidence": round(hist_sc, 4),
+            "gap": round(best_cand_ncc - max(best_other_ncc, 0.0), 4),
+            "template_source": "color_hist+ncc_tiebreak",
+            "matched_in_gray": False,
+        }
+
     def match_real_card(
         self,
         card_img,
@@ -951,8 +1108,9 @@ class CharacterAvatarMatcher:
         is_gray: Optional[bool] = None,
         min_score: float = REAL_HIST_MATCH_MIN_SCORE,
         min_gap: float = REAL_HIST_MATCH_MIN_GAP,
+        border_rank: Optional[int] = None,
     ) -> Optional[dict]:
-        """匹配实机紧凑笔记卡（左上正脸半身立绘，自动避开左上紫熊角标与灰卡降级）。"""
+        """匹配实机紧凑笔记卡（左上正脸半身立绘，按品阶分流去背、自动避开左上紫熊角标与灰卡降级）。"""
         self.ensure_loaded()
         if Image is None or card_img is None:
             return None
@@ -988,6 +1146,7 @@ class CharacterAvatarMatcher:
                         min_score=max(0.50, min_score - 0.04),
                         min_gap=min_gap,
                         mask_tl_badge=True,
+                        card_bg_style="auto",
                     )
                     if boosted:
                         boosted["matched_in_gray"] = True
@@ -996,13 +1155,31 @@ class CharacterAvatarMatcher:
                 pass
             av_crop = card_img.crop((int(bw * 0.06), int(bh * 0.06), int(bw * 0.44), int(bh * 0.46)))
             return self.match(av_crop, is_gray=True, min_score=0.42, min_gap=0.015)
-        return self.match_color_hist(
+
+        eff_br = int(border_rank) if border_rank is not None else classify_note_border_rank(card_img)
+        if eff_br == 7:
+            bg_style = "rainbow"
+        elif eff_br == 6:
+            bg_style = "red"
+        else:
+            bg_style = "auto"
+
+        top_cands: list[tuple[float, int]] = []
+        res = self.match_color_hist(
             top_crop,
             bot_crop,
             min_score=min_score,
             min_gap=min_gap,
             mask_tl_badge=True,
+            card_bg_style=bg_style,
+            top_candidates_out=top_cands,
         )
+        if res is not None and float(res.get("gap", 0.0)) >= 0.04:
+            return res
+        # 仅当公平主轨未决胜或 gap 胶着 (<0.04) 时，启用高阈值像素结构复核器（min_ncc>=0.72, ncc_gap>=0.10）
+        av_crop = card_img.crop((int(bw * 0.09), int(bh * 0.08), int(bw * 0.41), int(bh * 0.48)))
+        tb = self._tiebreak_with_card_avatar_ncc(av_crop, top_cands, min_hist_score=min_score)
+        return tb if tb is not None else res
 
     def match(
         self,
@@ -2779,17 +2956,17 @@ def _scan_real_note_card(
     if score is None:
         return _fail("score_none")
 
-    # 2. 角色立绘识别（全服 48 角色分区 HSV 颜色直方图 + 灰卡 NCC 降级）
-    av_match = avatar_matcher.match_real_card(eval_card_img, is_gray=is_gray)
-    if not av_match:
-        return _fail("avatar_none")
-
-    # 3. 实机边框品阶优先判定（先品阶、后评分）
+    # 2. 实机边框品阶优先判定（同时供头像去背分流 7阶彩卡 vs 6阶红卡，避免红卡去背误伤彩卡橘红发色）
     border_rank = classify_note_border_rank(eval_card_img)
     # 6阶红/7阶彩卡实机评分不可能 < 200；若出现（如滚屏残影导致 OCR 漏读首位，455->55），直接丢弃该异常读数，待邻帧稳定补齐
     if border_rank >= 6 and int(score) < 200:
         return _fail("low_score_high_border")
     rank = resolve_real_note_rank(score, border_rank)
+
+    # 3. 角色立绘识别（全服透明底公平分区 HSV 颜色直方图 + 平局结构校验 + 灰卡 NCC 降级）
+    av_match = avatar_matcher.match_real_card(eval_card_img, is_gray=is_gray, border_rank=border_rank)
+    if not av_match:
+        return _fail("avatar_none")
 
     # 4. 裁切正面两行白框（主属性 + 属性上限）与位置适性贴纸（快轨挂 _stat_crops 异步精读，单帧同步直读）
     y2_eff = int(y2) if (y2 is not None and y1 < int(y2) < y4) else (y1 + int(round(hbox * 0.47)))

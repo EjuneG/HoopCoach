@@ -1769,6 +1769,322 @@ try {
     assert.equal(rOvBad.status, 400);
   }
 
+  // ==========================================================================
+  // 10. 统一 Data Pack v2（gasha_specs/event_choices/wish_tasks/wish_guides/verified_overrides/sig）
+  //     与 gasha_card / event_branch_diff / wish_task_obs / min_app_version 过滤
+  // ==========================================================================
+  {
+    mod.resetDictRateLimits();
+    const db = createMockD1();
+    const env = {
+      STATS_DB: db,
+      APP_KEY: "app-secret-123",
+      STATS_KEY: "admin-secret-999",
+      STATS_SALT: "salt-v2",
+    };
+
+    // 10.1 默认空 overlay 包含统一 Data Pack 全部顶层键且 SHA-256 自洽
+    const rDef = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay.json", { method: "GET" }),
+      env,
+      {}
+    );
+    assert.equal(rDef.status, 200);
+    const dDef = await rDef.json();
+    assert.equal(dDef.schema, 1);
+    assert.equal(dDef.sig, "");
+    assert.deepEqual(dDef.gasha_specs, { blizzard: {}, ch5: {} });
+    assert.deepEqual(dDef.event_choices, {});
+    assert.deepEqual(dDef.wish_tasks, {});
+    assert.deepEqual(dDef.wish_guides, {});
+    assert.deepEqual(dDef.verified_overrides, {});
+    assert.equal(dDef.sha256, await mod.computeOverlaySha256(dDef));
+
+    // 10.2 PUT 完整统一 Data Pack 成功，且 set_ingest 切换熔断开关完整保留全部扩展块
+    const v2Overlay = {
+      schema: 1,
+      dict_version: "2027-01-02.1",
+      ingest_enabled: true,
+      min_client_version: "0.34.0",
+      notes: "v2 data pack",
+      sig: "ed25519:dGVzdA==",
+      store_items: { blizzard: {}, ch5: {} },
+      blizzard_gashapon: {},
+      gasha_specs: {
+        blizzard: {
+          "30308": {
+            name: "以寒淬骨+",
+            short: "体意+105/上限-20",
+            tier_color: "gold",
+            orig_price: 100,
+            upgrade_tier: 0,
+            stats: [104, 106],
+            per_stat_gain: 105,
+            ps_cap_delta: -20,
+            ppa_bucket: 3,
+            provisional: false,
+          },
+        },
+        ch5: {},
+      },
+      event_choices: {
+        "9101234": {
+          name: "心愿事件",
+          branches: {
+            "1": { ps: 20, coins: 50, props: { "101": 15 }, label: "稳健" },
+          },
+        },
+      },
+      wish_tasks: {
+        "113": {
+          char_id: 1030,
+          name: "存钱大作战",
+          kind: "gold_hold",
+          target: 500,
+          stat_id: 0,
+          reward_ev: 120,
+          reward_mode: "free_shop",
+          short: "存满500金",
+        },
+      },
+      wish_guides: {
+        "1020": {
+          wish_name: "标签配方",
+          headline: "凑齐3速+2技触发大成功",
+          short: "3速+2技",
+          trigger_views: ["WishRecipeView"],
+        },
+      },
+      verified_overrides: {
+        gasha_specs: {
+          blizzard: {
+            "30001": {
+              max_client_version: "0.36.9",
+              name: "勘误热修",
+              stat: 101,
+              per_stat_gain: 99,
+              orig_price: 80,
+            },
+          },
+        },
+      },
+    };
+    const rPutOk = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "admin-secret-999" },
+        body: JSON.stringify(v2Overlay),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rPutOk.status, 200);
+
+    // 切熔断开关 action=set_ingest 不得清零扩展块
+    const rToggle = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "admin-secret-999" },
+        body: JSON.stringify({ action: "set_ingest", ingest_enabled: false }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rToggle.status, 200);
+
+    const rGetV2 = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay.json", { method: "GET" }),
+      env,
+      {}
+    );
+    const dGetV2 = await rGetV2.json();
+    assert.equal(dGetV2.ingest_enabled, false);
+    assert.equal(dGetV2.sig, "ed25519:dGVzdA==");
+    assert.equal(dGetV2.gasha_specs.blizzard["30308"].per_stat_gain, 105);
+    assert.equal(dGetV2.wish_tasks["113"].target, 500);
+    assert.equal(dGetV2.event_choices["9101234"].branches["1"].coins, 50);
+    assert.equal(dGetV2.wish_guides["1020"].short, "3速+2技");
+    assert.equal(dGetV2.verified_overrides.gasha_specs.blizzard["30001"].max_client_version, "0.36.9");
+    assert.equal(dGetV2.sha256, await mod.computeOverlaySha256(dGetV2));
+
+    // 恢复 ingest_enabled=true 以便测试 observe
+    await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "admin-secret-999" },
+        body: JSON.stringify({ action: "set_ingest", ingest_enabled: true }),
+      }),
+      env,
+      {}
+    );
+
+    // 10.3 拒绝非法 gasha_specs（禁止旧 gain 键名、互斥属性、非法 sig）
+    for (const mutator of [
+      (o) => { o.gasha_specs.blizzard["30308"] = { name: "旧gain", stats: [104, 106], gain: 105 }; },
+      (o) => { o.gasha_specs.blizzard["30308"] = { name: "互斥", rec_one_stat: true, rec_two_stats: true, per_stat_gain: 30 }; },
+      (o) => { o.sig = "bad sig with spaces"; },
+      (o) => { o.verified_overrides.gasha_specs.blizzard["30001"] = { name: "缺版本", stat: 101, per_stat_gain: 50 }; },
+    ]) {
+      const badOv = structuredClone(v2Overlay);
+      badOv.dict_version = "2027-01-02.9";
+      mutator(badOv);
+      const rBad = await worker.fetch(
+        new Request("https://worker.test/api/dict/overlay", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", "X-Stats-Key": "admin-secret-999" },
+          body: JSON.stringify(badOv),
+        }),
+        env,
+        {}
+      );
+      assert.equal(rBad.status, 400);
+    }
+
+    // 10.4 POST /api/dict/observe 放行 gasha_card / event_branch_diff / wish_task_obs，拒绝聊天 card_desc
+    const obsV2Body = {
+      schema: 1,
+      app_version: "0.37.0",
+      dict_version: "2027-01-02.1",
+      device_hash: "1111222233334444",
+      items: [
+        {
+          obs_key: "gasha:blizzard:30308",
+          obs_kind: "gasha_card",
+          chapter_family: "blizzard",
+          clean_grade: "silver",
+          conflict_local: 0,
+          payload: {
+            cfg_id: 30308,
+            round: 18,
+            price: 100,
+            price_clean: true,
+            tier_color: "gold",
+            card_title: "以寒淬骨+",
+            card_desc: "体能和意识属性提升105，精力上限消耗20",
+            stats: [104, 106],
+            per_stat_gain: 105,
+            ps_cap_delta: -20,
+            confidence: 0.95,
+          },
+        },
+        {
+          obs_key: "event:blizzard:9101234_1",
+          obs_kind: "event_branch_diff",
+          chapter_family: "blizzard",
+          clean_grade: "gold",
+          conflict_local: 0,
+          payload: {
+            round: 20,
+            main_char_id: 1041,
+            event_id: 9101234,
+            branch_idx: 1,
+            ps_delta: 20,
+            gold_delta: 50,
+            prop_deltas: { "101": 15 },
+            prop_max_deltas: { "101": 20 },
+            states_added: [370],
+            atomic_clean: true,
+          },
+        },
+        {
+          obs_key: "wish:blizzard:113",
+          obs_kind: "wish_task_obs",
+          chapter_family: "blizzard",
+          clean_grade: "gold",
+          conflict_local: 0,
+          payload: {
+            round: 26,
+            main_char_id: 1030,
+            task_cfg_id: 113,
+            obs_phase: "completed",
+            progress_before: 480,
+            progress_after: 520,
+            left_round: 5,
+            inferred_kind: "gold_hold",
+            inferred_stat_id: 0,
+            reward_ps_delta: 15,
+            reward_gold_delta: 0,
+            reward_prop_deltas: { "106": 30 },
+            reward_prop_max_deltas: {},
+            reward_states_added: [],
+          },
+        },
+      ],
+    };
+    const rObsV2 = await worker.fetch(
+      new Request("https://worker.test/api/dict/observe", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-App-Key": "app-secret-123",
+          "CF-Connecting-IP": "198.51.100.77",
+        },
+        body: JSON.stringify(obsV2Body),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rObsV2.status, 200);
+    const dObsV2 = await rObsV2.json();
+    assert.equal(dObsV2.accepted, 3);
+
+    // 聊天文本 card_desc 必须被 Worker 二次拦截
+    const badChatBody = structuredClone(obsV2Body);
+    badChatBody.items = [badChatBody.items[0]];
+    badChatBody.items[0].payload.card_desc = "小明：精力不够了，推荐换体能训练";
+    const rBadChat = await worker.fetch(
+      new Request("https://worker.test/api/dict/observe", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-App-Key": "app-secret-123",
+          "CF-Connecting-IP": "198.51.100.78",
+        },
+        body: JSON.stringify(badChatBody),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rBadChat.status, 400);
+
+    // 10.5 GET /api/dict/candidates?min_app_version=0.36.0 过滤旧版样本
+    const oldObsBody = {
+      schema: 1,
+      app_version: "0.34.1",
+      dict_version: "2027-01-02.1",
+      device_hash: "aaaa222233334444",
+      items: [obsV2Body.items[2]],
+    };
+    const rObsOld = await worker.fetch(
+      new Request("https://worker.test/api/dict/observe", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-App-Key": "app-secret-123",
+          "CF-Connecting-IP": "198.51.100.79",
+        },
+        body: JSON.stringify(oldObsBody),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rObsOld.status, 200);
+
+    const rCandFiltered = await worker.fetch(
+      new Request("https://worker.test/api/dict/candidates?kind=wish_task_obs&min_app_version=0.36.0", {
+        method: "GET",
+        headers: { "X-Stats-Key": "admin-secret-999" },
+      }),
+      env,
+      {}
+    );
+    assert.equal(rCandFiltered.status, 200);
+    const dCandFiltered = await rCandFiltered.json();
+    assert.equal(dCandFiltered.candidates.length, 1);
+    assert.equal(dCandFiltered.candidates[0].total_rows, 1);
+    assert.deepEqual(dCandFiltered.candidates[0].app_versions, ["0.37.0"]);
+  }
+
   console.log("WORKER_CROWD_DICT_V1_OK");
 } finally {
   Date.now = origDateNow;

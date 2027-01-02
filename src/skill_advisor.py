@@ -1044,6 +1044,69 @@ def _evaluate_offense_fit(
     return "neutral", delta, 0.0, note, 0.6
 
 
+def evaluate_skill_name_offense_fit(
+    char_id: int | None,
+    skill_name: str,
+    *,
+    skill_mode: str = "combat",
+) -> dict[str, Any]:
+    """
+    按技能中文名与主练角色 ID，复用局内双维进攻画像（起手站位 + 出手动作）评估契合度。
+    供局外配装参谋 (equipment_advisor) 与局内选技 (skill_advisor) 共用同一真值口径，
+    避免「局外推荐带、局内标错配慎选」的口径割裂（#77）。
+    """
+    neutral = {
+        "offense_fit": "neutral",
+        "offense_delta": 0.0,
+        "short_note": "",
+        "domain": "",
+        "stance_zone": "",
+        "shot_actions": [],
+    }
+    nm = str(skill_name or "").strip()
+    if not nm or char_id is None:
+        return neutral
+    try:
+        cid = int(char_id)
+    except (TypeError, ValueError):
+        return neutral
+    if cid <= 0:
+        return neutral
+
+    catalog = _get_catalog()
+    skills = catalog.get("skills") if isinstance(catalog, dict) else None
+    if not isinstance(skills, dict):
+        return neutral
+
+    best_entry: dict[str, Any] | None = None
+    best_rank = (-1, -1)
+    for ent in skills.values():
+        if not isinstance(ent, dict):
+            continue
+        if str(ent.get("name") or "").strip() != nm:
+            continue
+        has_domain = 1 if str(ent.get("skill_trigger_domain") or "").strip() in ("stance_zone", "shot_action") else 0
+        q = int(ent.get("quality") or 0)
+        cand_rank = (has_domain, q)
+        if cand_rank > best_rank:
+            best_rank = cand_rank
+            best_entry = ent
+
+    if not best_entry or best_rank[0] == 0:
+        return neutral
+
+    profile = get_char_offense_profile(cid)
+    fit, delta, _pen, note, _scale = _evaluate_offense_fit(best_entry, profile, skill_mode)
+    return {
+        "offense_fit": fit,
+        "offense_delta": float(delta),
+        "short_note": str(note or ""),
+        "domain": str(best_entry.get("skill_trigger_domain") or ""),
+        "stance_zone": str(best_entry.get("stance_zone") or ""),
+        "shot_actions": [str(a) for a in (best_entry.get("shot_actions") or ()) if str(a).strip()],
+    }
+
+
 _SELF_FORESEE_SKILL_NAMES = frozenset({"看破擅长", "看破提升", "看破增强", "看破精通"})
 _CARD_STYLES = frozenset({"速度", "力量", "技巧"})
 _ATTR_TO_STYLE = {"运控": "速度", "弹跳": "力量", "投射": "技巧"}

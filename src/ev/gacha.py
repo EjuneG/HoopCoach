@@ -150,6 +150,10 @@ def calc_gasha_instant_gold(
             return min(650, max(300, int(round(raw_g))))
         return 300
 
+    if isinstance(visual_override, dict):
+        ov_ig = int(visual_override.get("instant_gold") or visual_override.get("extra_gold") or 0)
+        if ov_ig > 0:
+            return ov_ig
     g_meta = GASHAPON_CFG_NOTES.get(base_cid) or {}
     return int(g_meta.get("instant_gold", 0) or 0)
 
@@ -374,15 +378,24 @@ def calc_gashapon_dynamic_ev(
         cid = blz_base_id
 
     base_cid, upg_tier = resolve_gasha_upgrade_tier(cid, visual_override)
-    # 雪原剧本已识别扭蛋（含静态实锤 30xxx、同会话 OCR 学到的 30xxx、以及连抽 OCR 直接回填的老 ID < 20000）：
+    # 雪原剧本已识别扭蛋（含静态实锤 30xxx、同会话 OCR 学到的 30xxx、Data Pack gasha_specs、以及连抽 OCR 直接回填的老 ID < 20000）：
     # 全部走下方统一标准估值器保留完整惩罚/复利/设施逻辑，仅对主角属性直加增量施加雪原分档 gasha_ppa；
     # 队友附赠绝不乘 PPA，老剧本 ch5 下 apply_blz_ppa 恒为 False（严格 0.000 零漂移）。
+    g_meta_for_bucket = GASHAPON_CFG_NOTES.get(base_cid)
+    if isinstance(visual_override, dict) and visual_override:
+        g_meta_for_bucket = dict(g_meta_for_bucket or {})
+        if "ppa_bucket" in visual_override and visual_override["ppa_bucket"] is not None:
+            g_meta_for_bucket["ppa_bucket"] = int(visual_override["ppa_bucket"])
+        if "orig_price" in visual_override and int(visual_override["orig_price"] or 0) > 0:
+            g_meta_for_bucket["orig_price"] = int(visual_override["orig_price"])
     apply_blz_ppa = bool(is_blz and not (20000 <= int(orig_cid or 0) < 30000))
     if apply_blz_ppa:
         g_bucket_blz, tier_ico_blz, _ = infer_blizzard_gasha_tier_bucket(
-            price, state, base_cid=base_cid, g_meta=GASHAPON_CFG_NOTES.get(base_cid)
+            price, state, base_cid=base_cid, g_meta=g_meta_for_bucket
         )
-        g_ppa_blz = int((state.get("gasha_ppa") or {}).get(g_bucket_blz, 0) or 0)
+        g_ppa_blz = int((state.get("gasha_ppa") or {}).get(g_bucket_blz, 0) or 0) if g_bucket_blz > 0 else 0
+        if g_bucket_blz == 0:
+            apply_blz_ppa = False
     else:
         g_bucket_blz, tier_ico_blz, g_ppa_blz = 1, "🔵", 0
 
@@ -395,7 +408,8 @@ def calc_gashapon_dynamic_ev(
         (upg_tier >= 1 and base_cid in (108, 109, 110, 111, 112))
         or (upg_tier == 1 and base_cid in (1119, 1120, 1121, 1122, 1123, 1124))
     )
-    upg_stat_mult = 1.0 if is_no_drain_enh else (1.55 if upg_tier >= 2 else (1.25 if upg_tier == 1 else 1.0))
+    is_exact_gasha_spec = bool(isinstance(visual_override, dict) and visual_override.get("_gasha_spec_exact"))
+    upg_stat_mult = 1.0 if (is_no_drain_enh or is_exact_gasha_spec) else (1.55 if upg_tier >= 2 else (1.25 if upg_tier == 1 else 1.0))
     upg_pfx = "🌟超增强·" if upg_tier >= 2 else ("✨增强·" if upg_tier == 1 else "")
     g_meta = GASHAPON_CFG_NOTES.get(base_cid)
     if isinstance(visual_override, dict) and visual_override:
@@ -418,14 +432,26 @@ def calc_gashapon_dynamic_ev(
             g_meta["gain_max"] = int(visual_override["gain_max"] or 0)
         if "orig_price" in visual_override and int(visual_override["orig_price"] or 0) > 0:
             g_meta["orig_price"] = int(visual_override["orig_price"])
+        if "ppa_bucket" in visual_override and visual_override["ppa_bucket"] is not None:
+            g_meta["ppa_bucket"] = int(visual_override["ppa_bucket"])
         if "ps_gain" in visual_override:
             g_meta["ps_gain"] = int(visual_override["ps_gain"] or 0)
         if "ps_cap_delta" in visual_override:
             g_meta["ps_cap_delta"] = int(visual_override["ps_cap_delta"] or 0)
+        if "extra_gold" in visual_override:
+            g_meta["extra_gold"] = int(visual_override["extra_gold"] or 0)
+        if "instant_gold" in visual_override:
+            g_meta["instant_gold"] = int(visual_override["instant_gold"] or 0)
         if "train_ps_cost_pct" in visual_override:
             g_meta["train_ps_cost_pct"] = int(visual_override["train_ps_cost_pct"] or 0)
         if "train_ps_cost_turns" in visual_override:
             g_meta["train_ps_cost_turns"] = int(visual_override["train_ps_cost_turns"] or 0)
+        if "sure_success_days" in visual_override:
+            g_meta["sure_success_days"] = int(visual_override["sure_success_days"] or 0)
+        if "gasha_high_tier_prob_pct" in visual_override:
+            g_meta["gasha_high_tier_prob_pct"] = int(visual_override["gasha_high_tier_prob_pct"] or 0)
+        if "gasha_price_add" in visual_override:
+            g_meta["gasha_price_add"] = int(visual_override["gasha_price_add"] or 0)
         if "foc_idx" in visual_override:
             fi_v = int(visual_override["foc_idx"] or 0)
             if fi_v > 0:
@@ -440,7 +466,7 @@ def calc_gashapon_dynamic_ev(
         elif visual_override.get("drain_all_ps"):
             g_meta["drain_all_ps"] = True
             g_meta["ps_gain"] = -max(0, int(ps))
-    raw_short = g_meta["short"] if g_meta else (
+    raw_short = (g_meta.get("short") if isinstance(g_meta, dict) else None) or (
         f"🌈未知彩蛋#{cid}" if price >= 115 else ("✨金蛋" if price >= 95 else ("🟣紫蛋" if price >= 75 else "🔵蓝蛋"))
     )
     if is_no_drain_enh and "免耗体" not in raw_short:
@@ -458,7 +484,7 @@ def calc_gashapon_dynamic_ev(
         ps_gain = -max(0, int(ps))
     else:
         ps_gain = g_meta.get("ps_gain", 0) if g_meta else 0
-    if upg_tier >= 1 and ps_gain > 0 and base_cid not in (22, 23, 24, 107, 108, 109, 110, 111, 112):
+    if upg_tier >= 1 and ps_gain > 0 and not is_exact_gasha_spec and base_cid not in (22, 23, 24, 107, 108, 109, 110, 111, 112):
         ps_gain = int(round(ps_gain * (1.35 if upg_tier >= 2 else 1.20)))
     exp_r = infer_exp_round(state)
     is_weekday_nonfri = (int(state.get("round_type", 2) or 2) == 1) and (exp_r > 0 and exp_r % 7 not in (0, 5, 6))
@@ -1417,11 +1443,13 @@ def calc_gashapon_dynamic_ev(
                     per_dim = float(per_boosted_r)
                     eff_tot_disp = per_boosted_r * len(target_dims)
                     ppa_sfx_r = f"(+{ppa_add_per})" if ppa_add_per > 0 else ""
-                    if cid == 30901:
+                    if cid == 30901 or (isinstance(visual_override, dict) and visual_override.get("_from_gasha_spec")):
                         if ppa_add_per > 0 and "(+" not in short_tag:
                             raw_tok_r = f"+{per_raw_r}"
                             if raw_tok_r in short_tag:
                                 short_tag = short_tag.replace(raw_tok_r, f"{raw_tok_r}{ppa_sfx_r}", 1)
+                            else:
+                                short_tag = f"{short_tag}{ppa_sfx_r}"
                     else:
                         short_tag = f"{upg_pfx}{tier_ico_blz}双推各+{per_raw_r}{ppa_sfx_r}"
                 else:
@@ -1543,7 +1571,7 @@ def calc_gashapon_dynamic_ev(
             rem_gasha_weeks = max(0, 6 - week_no)
             est_future_eggs = rem_gasha_weeks * (3.5 if arch_key_gd == "gacha" else 0.6)
             if est_future_eggs > 0:
-                prob_mult = 1.50 if upg_tier >= 2 else (1.25 if upg_tier == 1 else 1.0)
+                prob_mult = 1.0 if is_exact_gasha_spec else (1.50 if upg_tier >= 2 else (1.25 if upg_tier == 1 else 1.0))
                 prob_ev = est_future_eggs * (float(prob_up_pct) / 5.0) * 9.0 * prob_mult
                 price_tax_ev = est_future_eggs * float(price_add_v) * (0.55 if arch_key_gd == "gacha" else 0.40)
                 net_shop_shift = max(-60.0, min(60.0, prob_ev - price_tax_ev))

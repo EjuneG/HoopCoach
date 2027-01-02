@@ -978,6 +978,38 @@ class TestSkillCatalogCoverageAndSlotGuard(unittest.TestCase):
         self.assertNotIn("快速三分", trough)
         self.assertNotIn("免贴错位", trough)
 
+    def test_issue77_equip_advisor_aligns_with_offense_profile_mismatch(self):
+        """#77 回归：局外配装 evaluate_skill_match 须与局内进攻画像对齐，避免推荐错配射程动作卡。"""
+        import equipment_advisor as ea
+
+        with open(os.path.join(ea.BASE_DIR, "data", "equipment_guide_db.json"), encoding="utf-8") as f:
+            eqs_raw = json.load(f).get("equipments", {})
+        eq_map = {int(e["id"]): e for e in (eqs_raw.values() if isinstance(eqs_raw, dict) else eqs_raw)}
+        with open(os.path.join(ea.BASE_DIR, "data", "hoopgirls", "characters.json"), encoding="utf-8") as f:
+            raw_chars = json.load(f)
+        chars_list = raw_chars.get("characters", raw_chars) if isinstance(raw_chars, dict) else raw_chars
+        chars = {int(c["id"]): c for c in (chars_list.values() if isinstance(chars_list, dict) else chars_list) if c.get("id")}
+
+        # 岚山吟子(1041 内线扣篮 PF 得分手) 带 千金一掷(36001 从容一箭·三分动作) -> 射程错配，降分移出推荐且不加反向说教标签
+        res_arashiyama_three = ea.evaluate_skill_match(eq_map[36001], chars[1041])
+        self.assertFalse(res_arashiyama_three["active"])
+        self.assertLess(res_arashiyama_three["score"], 0.0)
+        self.assertEqual(res_arashiyama_three["badge"], "")
+        self.assertEqual(res_arashiyama_three["warn"], "")
+
+        # 岚山吟子 带 瓶中青芽(36004 背抵千钧·篮下) -> 保持本命生效
+        res_arashiyama_near = ea.evaluate_skill_match(eq_map[36004], chars[1041])
+        self.assertTrue(res_arashiyama_near["active"])
+        self.assertGreaterEqual(res_arashiyama_near["score"], 24.0)
+
+        # 望月透(1012 外线得分手) 带 千金一掷(36001) -> 保持本命；带 瓶中青芽(36004 篮下) -> 射程错配
+        res_mochizuki_three = ea.evaluate_skill_match(eq_map[36001], chars[1012])
+        self.assertTrue(res_mochizuki_three["active"])
+        self.assertGreaterEqual(res_mochizuki_three["score"], 24.0)
+        res_mochizuki_near = ea.evaluate_skill_match(eq_map[36004], chars[1012])
+        self.assertFalse(res_mochizuki_near["active"])
+        self.assertLess(res_mochizuki_near["score"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

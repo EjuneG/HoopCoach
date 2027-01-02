@@ -1538,6 +1538,9 @@ def get_blizzard_unknown_gacha_slots(state: Optional[dict]) -> list[dict[str, An
         try:
             if crowd_dict.lookup_overlay_blizzard_gasha(cid, trans_id_list=trans_ids) is not None:
                 continue
+            ov_spec = crowd_dict.lookup_overlay_gasha_spec(cid, chapter_family="blizzard", trans_id_list=trans_ids)
+            if isinstance(ov_spec, dict) and not ov_spec.get("provisional"):
+                continue
         except Exception:
             pass
         vis_ovr = g.get("visual_override") if isinstance(g.get("visual_override"), dict) else None

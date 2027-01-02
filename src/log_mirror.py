@@ -115,6 +115,8 @@ class LiveLogMirror:
         self.run_ended: bool = False
         self.last_train_cmds: list = []
         self.train_cmds_seq: int = 0
+        # 保留最近 5 次完整平日 6 训面板及玩家实选（切回大厅/结算不清空，供策略类反馈追溯前几训上下文）
+        self.recent_train_history: deque[dict] = deque(maxlen=5)
         self._skill_buf = [""]
         self._edu_buf = ""
         self._partial_line: bytes = b""
@@ -164,10 +166,44 @@ class LiveLogMirror:
             reverse=True,
         )
 
+    def _record_recent_train_snapshot(self, cmds: list) -> None:
+        if not isinstance(cmds, list) or len(cmds) != 6:
+            return
+        st = self.state if isinstance(self.state, dict) else {}
+        er = int(st.get("exp_round") or 0)
+        rd = int(st.get("round") or 0)
+        entry = {
+            "exp_round": er,
+            "round": rd,
+            "ps": int(st.get("ps") or 0),
+            "gold": int(st.get("gold") or 0),
+            "chosen_idx": None,
+            "cmds": [dict(c) for c in cmds if isinstance(c, dict)],
+        }
+        if self.recent_train_history:
+            tail = self.recent_train_history[-1]
+            if (
+                int(tail.get("exp_round") or 0) == er
+                and int(tail.get("round") or 0) == rd
+                and tail.get("chosen_idx") is None
+            ):
+                self.recent_train_history[-1] = entry
+                return
+        self.recent_train_history.append(entry)
+
+    def _mark_recent_train_choice(self, chosen_idx: int) -> None:
+        if not self.recent_train_history:
+            return
+        tail = self.recent_train_history[-1]
+        if tail.get("chosen_idx") is None:
+            tail["chosen_idx"] = int(chosen_idx)
+
     def _set_train_cmds(self, cmds: list) -> None:
         if cmds or self.last_train_cmds:
             self.train_cmds_seq += 1
         self.last_train_cmds = cmds
+        if len(cmds) == 6:
+            self._record_recent_train_snapshot(cmds)
 
     def close(self) -> None:
         self._partial_line = b""
@@ -577,12 +613,14 @@ class LiveLogMirror:
                     if cm_t:
                         c_idx = int(cm_t.group(1))
                         if 1 <= c_idx <= 6:
+                            self._mark_recent_train_choice(c_idx)
                             self.state["train_counts"][c_idx] = self.state["train_counts"].get(c_idx, 0) + 1
                     self.state["round"] = int(self.state.get("round", 1) or 1) + 1
                 elif rpc_name == "education.cs_decide":
                     self.state["store_buy_pending"] = False
                     self.state["slot_machine_pending"] = False
                     if re.search(r"decide_type\s*=\s*2\b", line):
+                        self._mark_recent_train_choice(0)
                         self._set_train_cmds([])
                         self.state["round"] = int(self.state.get("round", 1) or 1) + 1
                 elif rpc_name == "education.cs_select_edu_slot_machines":
