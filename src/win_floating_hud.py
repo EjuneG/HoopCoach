@@ -736,6 +736,7 @@ class WindowsFloatingHUD(HUDControllerBase):
             is_on, _s1, full_2 = self._get_focus_pill_state()
             focus_badge = f"◆ {full_2}" if is_on else ""
             if self.collapsed:
+                self._pregame_pos_pill_rect = None
                 if drag_status == "snapped":
                     trough_s = "已居中｜拖动调位 · 松手自动保存"
                 elif drag_status == "dragging":
@@ -759,6 +760,8 @@ class WindowsFloatingHUD(HUDControllerBase):
                     focus_badge=focus_badge,
                     drag_status=drag_status,
                 )
+                rect_info = img.info.get("pos_pill_rect") if hasattr(img, "info") and isinstance(img.info, dict) else None
+                self._pregame_pos_pill_rect = rect_info if (isinstance(rect_info, tuple) and len(rect_info) == 4) else None
             if IS_WINDOWS:
                 photo = _pil_rgba_to_tk_photo(img, transparent_key_hex=_WIN_PILL_KEY, master=self.root)
                 bg_c = _WIN_PILL_KEY
@@ -1534,7 +1537,27 @@ class WindowsFloatingHUD(HUDControllerBase):
         if ctrl.needs_anim_tick():
             self._schedule_drag_anim_tick()
 
+    def _hit_test_pregame_pos_pill(self, x_root: int, y_root: int) -> bool:
+        if self.collapsed or not self._uses_pregame_card_visual():
+            return False
+        rect = getattr(self, "_pregame_pos_pill_rect", None)
+        if not (isinstance(rect, tuple) and len(rect) == 4):
+            return False
+        try:
+            rx = float(x_root - self.root.winfo_x())
+            ry = float(y_root - self.root.winfo_y())
+        except Exception:
+            return False
+        px, py, pw, ph = rect
+        pad = 4.0
+        return (px - pad <= rx <= px + pw + pad) and (py - pad <= ry <= py + ph + pad)
+
     def _on_header_press(self, event):
+        if self._hit_test_pregame_pos_pill(event.x_root, event.y_root):
+            self._pos_pill_pressed = True
+            self.drag_active = False
+            return "break"
+        self._pos_pill_pressed = False
         ctrl = getattr(self, "_drag_ctrl", None)
         wx, wy = self.root.winfo_x(), self.root.winfo_y()
         self.drag_start_root = (event.x_root, event.y_root)
@@ -1550,6 +1573,18 @@ class WindowsFloatingHUD(HUDControllerBase):
         return "break"
 
     def _on_header_release(self, event):
+        if getattr(self, "_pos_pill_pressed", False):
+            self._pos_pill_pressed = False
+            if self._hit_test_pregame_pos_pill(event.x_root, event.y_root):
+                cb = getattr(self, "on_pregame_pos_cycle_cb", None)
+                card = getattr(self, "_last_pregame_card", None)
+                cid = int((card or {}).get("char_id") or getattr(self, "_active_char_id", 0) or 0)
+                if callable(cb) and cid > 0:
+                    try:
+                        cb(cid)
+                    except Exception as exc:
+                        storage_io.log_throttled_error("win_floating_hud.pos_cycle", exc)
+            return "break"
         ctrl = getattr(self, "_drag_ctrl", None)
         was_unlocked = ctrl.finish_release() if ctrl is not None else bool(self.drag_active)
         self.drag_active = False
@@ -1684,6 +1719,24 @@ class WindowsFloatingHUD(HUDControllerBase):
         return "break"
 
     def _on_header_right_click(self, event):
+        # 选人配装卡跨位状态下，右键点胶囊一键复原原生位置；其余场景维持原有折叠/展开行为
+        if (
+            event is not None
+            and getattr(self, "pil_available", False)
+            and self._uses_pregame_card_visual()
+            and not getattr(self, "collapsed", False)
+        ):
+            card = getattr(self, "_last_pregame_card", None)
+            is_cross = bool(isinstance(card, dict) and card.get("is_cross_pos"))
+            if is_cross and self._hit_test_pregame_pos_pill(event.x_root, event.y_root):
+                cb = getattr(self, "on_pregame_pos_reset_cb", None)
+                cid = int((card or {}).get("char_id") or getattr(self, "_active_char_id", 0) or 0)
+                if callable(cb) and cid > 0:
+                    try:
+                        cb(cid)
+                    except Exception as exc:
+                        storage_io.log_throttled_error("win_floating_hud.pos_reset", exc)
+                return "break"
         # 切换「贴身角标 / 紧凑浮窗」风格收归控制台；浮窗右键用于选人配装卡/紧凑卡折叠成单行胶囊与展开
         if not self._is_native_slot_mode():
             self.collapsed = not self.collapsed

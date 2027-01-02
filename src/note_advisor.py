@@ -39,13 +39,21 @@ if _SRC_DIR not in sys.path:
 
 from platform_compat import BASE_DIR, resolve_game_dirs
 try:
-    from edu_log_parser import extract_role_identity_from_log_file
+    from edu_log_parser import (
+        RoleIdentityTracker,
+        extract_all_role_identities_from_log_file,
+        extract_role_identity_from_log_file,
+    )
     import cap_supply_demand as _csd
     import game_constants
     import profile_store
     import storage_io
 except ImportError:  # pragma: no cover
-    from src.edu_log_parser import extract_role_identity_from_log_file
+    from src.edu_log_parser import (
+        RoleIdentityTracker,
+        extract_all_role_identities_from_log_file,
+        extract_role_identity_from_log_file,
+    )
     from src import cap_supply_demand as _csd
     from src import game_constants, profile_store, storage_io
 
@@ -86,6 +94,154 @@ def get_note_overrides_file(*, ensure_parent: bool = False) -> str:
 
 
 _get_note_overrides_file = get_note_overrides_file
+
+PREGAME_TARGET_POS_TTL_SEC = 6 * 3600
+PREGAME_TARGET_POS_FILENAME = "pregame_target_pos.json"
+_PREGAME_TARGET_POS_LOCK = threading.Lock()
+_PREGAME_POS_ORDER = ("PG", "SG", "SF", "PF", "C")
+
+
+def get_pregame_target_pos_file(*, ensure_parent: bool = False) -> str:
+    """返回当前活跃账号的开局临时转位同步文件路径（与 note_pool.json 同目录，自动多号隔离）。"""
+    pool_f = _get_note_pool_file(ensure_parent=ensure_parent)
+    parent = os.path.dirname(pool_f)
+    if ensure_parent and parent:
+        os.makedirs(parent, exist_ok=True)
+    return os.path.join(parent, PREGAME_TARGET_POS_FILENAME)
+
+
+def _load_pregame_target_pos_entries(*, now_ts: Optional[float] = None) -> dict[str, dict]:
+    path = get_pregame_target_pos_file(ensure_parent=False)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    by_char = raw.get("by_char")
+    if not isinstance(by_char, dict):
+        return {}
+    now = float(time.time() if now_ts is None else now_ts)
+    ttl = float(PREGAME_TARGET_POS_TTL_SEC)
+    valid: dict[str, dict] = {}
+    for k, v in by_char.items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            cid_str = str(int(k))
+        except (TypeError, ValueError):
+            continue
+        pos = normalize_pos_code(v.get("pos") or "")
+        if not pos:
+            continue
+        try:
+            ts = float(v.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts <= 0.0 or (now - ts) > ttl or (ts - now) > 300.0:
+            continue
+        valid[cid_str] = {"pos": pos, "ts": ts}
+    return valid
+
+
+def _write_pregame_target_pos_entries(entries: dict[str, dict], *, now_ts: Optional[float] = None) -> None:
+    path = get_pregame_target_pos_file(ensure_parent=True)
+    now = float(time.time() if now_ts is None else now_ts)
+    payload = {
+        "schema_version": 1,
+        "ttl_sec": int(PREGAME_TARGET_POS_TTL_SEC),
+        "updated_at": round(now, 3),
+        "by_char": entries,
+    }
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def load_pregame_target_pos_map(*, now_ts: Optional[float] = None) -> dict[int, str]:
+    """读取当前未过期的「角色ID → 临时转练目标位置」映射。"""
+    with _PREGAME_TARGET_POS_LOCK:
+        entries = _load_pregame_target_pos_entries(now_ts=now_ts)
+    return {int(k): str(v["pos"]) for k, v in entries.items()}
+
+
+def get_char_pregame_target_pos(
+    char_id: int,
+    native_pos: str = "",
+    *,
+    now_ts: Optional[float] = None,
+) -> str:
+    """获取指定角色当前未过期的跨位目标位置；若与原生位一致或已过期则返回空字符串。"""
+    try:
+        cid_key = str(int(char_id))
+    except (TypeError, ValueError):
+        return ""
+    norm_native = normalize_pos_code(native_pos)
+    with _PREGAME_TARGET_POS_LOCK:
+        entries = _load_pregame_target_pos_entries(now_ts=now_ts)
+    item = entries.get(cid_key)
+    if not item:
+        return ""
+    pos = normalize_pos_code(item.get("pos") or "")
+    if not pos or (norm_native and pos == norm_native):
+        return ""
+    return pos
+
+
+def set_char_pregame_target_pos(
+    char_id: int,
+    target_pos: str,
+    native_pos: str = "",
+    *,
+    now_ts: Optional[float] = None,
+) -> str:
+    """写入或清除指定角色的临时转练目标位置（与作战室/HUD 自动同步，6 小时自动过期）。"""
+    try:
+        cid_key = str(int(char_id))
+    except (TypeError, ValueError):
+        return ""
+    now = float(time.time() if now_ts is None else now_ts)
+    norm_native = normalize_pos_code(native_pos)
+    norm_target = normalize_pos_code(target_pos)
+    eff_target = "" if (not norm_target or (norm_native and norm_target == norm_native)) else norm_target
+    with _PREGAME_TARGET_POS_LOCK:
+        entries = _load_pregame_target_pos_entries(now_ts=now)
+        if eff_target:
+            entries[cid_key] = {"pos": eff_target, "ts": round(now, 3)}
+        else:
+            entries.pop(cid_key, None)
+        _write_pregame_target_pos_entries(entries, now_ts=now)
+    return eff_target
+
+
+def cycle_char_pregame_target_pos(
+    char_id: int,
+    native_pos: str = "",
+    *,
+    step: int = 1,
+    now_ts: Optional[float] = None,
+) -> str:
+    """按「原生 → 非原生 4 位 → 原生」循环切换指定角色的临时转练位置并同步落盘。"""
+    norm_native = normalize_pos_code(native_pos)
+    ring = [""] + [p for p in _PREGAME_POS_ORDER if p != norm_native]
+    cur = get_char_pregame_target_pos(char_id, norm_native, now_ts=now_ts)
+    try:
+        idx = ring.index(cur)
+    except ValueError:
+        idx = 0
+    nxt = ring[(idx + int(step or 1)) % len(ring)]
+    return set_char_pregame_target_pos(char_id, nxt, norm_native, now_ts=now_ts)
 
 
 _ACCOUNT_SD_HINTS_LOCK = threading.Lock()
@@ -2110,11 +2266,16 @@ def sync_note_and_actor_pool(
             skill_group_only: bool = False,
             fast_delta_prev_size: int = 0,
             cur_file_size: int = 0,
+            active_role_id: str = "",
+            is_primary_active: bool = True,
+            filter_by_role: bool = False,
         ) -> tuple[bool, str, Optional[str]]:
             """
             逐行流式提取笔记同步所需切片（严禁整文件 f.read()，避免超大日志触发 MemoryError）。
+            支持 `filter_by_role=True` 时按行追踪 `RoleIdentityTracker`，严格只消费当前激活账号区间内的事件，
+            杜绝同客户端进程切号时漏扫或跨账号串池。
             返回 (has_rel, extracted_text, fast_delta_only_text)：
-            - 当 fast_delta_prev_size > 0 且末尾追加 <=2MB 的增量段不含 note_data / borrow_note_info / 脏标时，
+            - 当 fast_delta_prev_size > 0 且末尾追加 <=2MB 的增量段不含 note_data / borrow_note_info / 脏标 / 登录切号时，
               在同一文件句柄上直接返回 (False, "", delta_txt)，彻底跳过数十 MB 前缀扫描且严格保持单次 open。
             """
             has_rel = False
@@ -2124,6 +2285,7 @@ def sync_note_and_actor_pool(
             blk_depth = 0
             blk_chars = 0
             blk_max_chars = 512 * 1024
+            role_tracker = RoleIdentityTracker() if filter_by_role else None
 
             def _open_blk_depth(s: str, start_idx: int) -> int:
                 bp = s.find("{", start_idx)
@@ -2145,6 +2307,7 @@ def sync_note_and_actor_pool(
                         "note_data" in delta_txt
                         or "borrow_note_info" in delta_txt
                         or any(mk in delta_txt for mk, _ in note_dirty_markers)
+                        or (filter_by_role and ("sc_enter_game" in delta_txt or "cs_choose_role" in delta_txt))
                     )
                     if not has_delta_note_change:
                         return False, "", delta_txt
@@ -2154,6 +2317,19 @@ def sync_note_and_actor_pool(
                     if not raw_line:
                         continue
                     line = raw_line.decode("utf-8", errors="ignore")
+                    if role_tracker is not None:
+                        prev_rid = role_tracker.role_id
+                        role_tracker.feed_line(line)
+                        cur_rid = role_tracker.role_id
+                        if cur_rid != prev_rid:
+                            in_blk = False
+                        role_allowed = (
+                            (not cur_rid and is_primary_active)
+                            or (bool(cur_rid) and cur_rid == active_role_id)
+                        )
+                        if not role_allowed:
+                            in_blk = False
+                            continue
                     is_ts_hdr = False
                     if line[0] == "[" or line[0] == "\ufeff":
                         tm_h = _note_ts_hdr_re.match(line)
@@ -2269,9 +2445,15 @@ def sync_note_and_actor_pool(
                         continue
                     log_ident = extract_role_identity_from_log_file(lp, max_lines=6000)
                     log_rid = str(log_ident.get("role_id") or "").strip()
-                    if (log_rid and log_rid != active_role_id) or (not log_rid and not is_primary_active):
-                        role_skipped_logs[log_name] = skipped_sig
-                        continue
+                    head_matches = (
+                        (bool(log_rid) and log_rid == active_role_id)
+                        or (not log_rid and is_primary_active)
+                    )
+                    if not head_matches:
+                        all_roles = extract_all_role_identities_from_log_file(lp)
+                        if not active_role_id or active_role_id not in all_roles:
+                            role_skipped_logs[log_name] = skipped_sig
+                            continue
                     role_skipped_logs.pop(log_name, None)
                 prev_size = int(prev_sig.get("size") or 0) if (not force_rescan and isinstance(prev_sig, dict)) else 0
                 # 单次打开逐行流式过滤：活跃大日志小幅追加且无笔记变动时在同句柄快检跳过，空日常日志不占 max_new_logs 配额
@@ -2281,6 +2463,9 @@ def sync_note_and_actor_pool(
                         skill_group_only=False,
                         fast_delta_prev_size=prev_size,
                         cur_file_size=int(st.st_size),
+                        active_role_id=active_role_id,
+                        is_primary_active=is_primary_active,
+                        filter_by_role=filter_logs_by_role,
                     )
                 except Exception:
                     continue
@@ -2576,12 +2761,24 @@ def sync_note_and_actor_pool(
                             continue
                         bf_ident = extract_role_identity_from_log_file(lp, max_lines=6000)
                         bf_rid = str(bf_ident.get("role_id") or "").strip()
-                        if (bf_rid and bf_rid != active_role_id) or (not bf_rid and not is_primary_active):
-                            role_skipped_logs[bf_log_name] = bf_skipped_sig
-                            continue
+                        bf_head_matches = (
+                            (bool(bf_rid) and bf_rid == active_role_id)
+                            or (not bf_rid and is_primary_active)
+                        )
+                        if not bf_head_matches:
+                            bf_all_roles = extract_all_role_identities_from_log_file(lp)
+                            if not active_role_id or active_role_id not in bf_all_roles:
+                                role_skipped_logs[bf_log_name] = bf_skipped_sig
+                                continue
                         role_skipped_logs.pop(bf_log_name, None)
                     try:
-                        _, t_bf, _ = _stream_extract_note_sync_text(lp, skill_group_only=True)
+                        _, t_bf, _ = _stream_extract_note_sync_text(
+                            lp,
+                            skill_group_only=True,
+                            active_role_id=active_role_id,
+                            is_primary_active=is_primary_active,
+                            filter_by_role=filter_logs_by_role,
+                        )
                     except Exception:
                         continue
                     legacy_601_checked_logs[bf_log_name] = bf_sig
@@ -5025,7 +5222,8 @@ def evaluate_compatibility(
         combat_attr_bonus = 0.0
         skill_eval_bonus = 0.0
 
-    apt_eval_bonus = round(apt_outcome["apt_eval_bonus"] * 0.55, 1) if (norm_mode == "combat" and eff_target_pos) else 0.0
+    use_pos_apt = bool((norm_mode == "combat" or is_cross_pos) and eff_target_pos)
+    apt_eval_bonus = round(apt_outcome["apt_eval_bonus"] * 0.55, 1) if use_pos_apt else 0.0
     snow_combat_bonus = round(snow_raw_bonus * compat_sp_mult, 1) if norm_mode == "combat" else 0.0
     base_eval_r = round(base_eval_score, 1)
     raw_combat_total = (
@@ -5036,7 +5234,7 @@ def evaluate_compatibility(
         + snow_combat_bonus
     )
     combat_eval_score = round(raw_combat_total, 1)
-    eval_score = combat_eval_score if norm_mode == "combat" else base_eval_r
+    eval_score = combat_eval_score if (norm_mode == "combat" or is_cross_pos) else base_eval_r
 
     return {
         "core_id": core_id,
@@ -5573,10 +5771,9 @@ def recommend_notes_for_character(
     min_rank = int(pool.get("min_kept_rank", 5))
     norm_mode = "combat" if str(plan_mode or "").strip().lower() == "combat" else "score"
     native_pos = normalize_pos_code(char_obj.get("best_pos") or "")
-    eff_target_pos = normalize_pos_code(target_pos) if norm_mode == "combat" else native_pos
-    if not eff_target_pos:
-        eff_target_pos = native_pos
-    is_cross_pos = bool(norm_mode == "combat" and eff_target_pos and native_pos and eff_target_pos != native_pos)
+    eff_target_pos = normalize_pos_code(target_pos) or native_pos
+    is_cross_pos = bool(eff_target_pos and native_pos and eff_target_pos != native_pos)
+    use_pos_apt = bool((norm_mode == "combat" or is_cross_pos) and eff_target_pos)
 
     sd_ctx = _sd_ctx if _sd_ctx is not None else _csd.build_supply_demand_context(
         char_obj,
@@ -5712,7 +5909,7 @@ def recommend_notes_for_character(
     combat_attr_prof = get_char_combat_attr_profile(core_id, rec_stats=rec_stats, char_obj=char_obj) if norm_mode == "combat" else None
     eval_attr_prof = get_char_combat_attr_profile(core_id, rec_stats=rec_stats) if norm_mode == "combat" else None
     rel_map = rel_scores.get(int(core_id), {})
-    use_pos_bucket = bool(norm_mode == "combat" and eff_target_pos)
+    use_pos_bucket = use_pos_apt
 
     # 单张笔记对当前 core_id 的预计算缓存，剪枝与后续两两组合评估共用（O(N) 而非 O(N^2)）
     core_note_cache: dict[int, tuple] = {}
@@ -5735,7 +5932,7 @@ def recommend_notes_for_character(
             for k, val, _st in stat_star_items:
                 if k in rec_set:
                     m_stat += val
-        if norm_mode == "combat":
+        if use_pos_apt:
             pa = get_pos_apt(n, eff_target_pos) if eff_target_pos else {"has_apt": False, "known": False, "star": None, "trig_prob": 0.0}
             pa_has = bool(pa["has_apt"])
             pa_trig = float(pa["trig_prob"]) if pa_has else 0.0
@@ -5918,7 +6115,7 @@ def recommend_notes_for_character(
                 (SNOW_COMBAT_STAR_BONUS.get(p1[10], 0.0) if prio_s1 else 0.0)
                 + (SNOW_COMBAT_STAR_BONUS.get(p2[10], 0.0) if prio_s2 else 0.0)
             )
-            snow_combat_b = round(snow_raw_b * sp_mult, 1)
+            snow_combat_b = round(snow_raw_b * sp_mult, 1) if norm_mode == "combat" else 0.0
             sd_ev = _csd.calc_note_cap_and_stat_ev(
                 sd_ctx,
                 p1[11],
@@ -6061,7 +6258,7 @@ def recommend_notes_for_character(
             selected.append(ev)
         return selected
 
-    _select_combos = _select_and_materialize_combat if norm_mode == "combat" else _select_and_materialize_score
+    _select_combos = _select_and_materialize_combat if (norm_mode == "combat" or is_cross_pos) else _select_and_materialize_score
 
     # 1. 纯自备组合 (2 Own Notes，且两本笔记原主人不可相同)
     pure_own_pairs = [
@@ -6382,12 +6579,24 @@ def format_character_note_advice_terminal(adv: dict) -> str:
     pos = c.get("best_pos", "")
     rec_stats = adv["rec_stats"]
     rec_str = adv["rec_stats_str"]
+    is_cross_pos = bool(adv.get("is_cross_pos", False))
+    target_pos_code = str(adv.get("target_pos") or "").strip().upper()
+    cross_hdr = f" → 转练 {target_pos_code} {SAME_POS_CN_NAMES.get(target_pos_code, '')}" if is_cross_pos else ""
 
     lines = [
         "=" * 88,
-        f"📒 【开局选人 · 笔记最优配对参谋】目标球员：{cname} (ID:{c['id']} · {pos}) | 核心主属性：{rec_str}",
+        f"📒 【开局选人 · 笔记最优配对参谋】目标球员：{cname} (ID:{c['id']} · {pos}{cross_hdr}) | 核心主属性：{rec_str}",
         "-" * 88,
     ]
+
+    def _fmt_cross_header(cb: dict) -> str:
+        if not is_cross_pos:
+            return ""
+        pu = int(round(float(cb.get("p_unlock") or 0.0) * 100))
+        pp = int(round(float(cb.get("p_purple") or 0.0) * 100))
+        if int(cb.get("pos_apt_count") or 0) <= 0 or pu <= 0:
+            return f" | ⚠️无{target_pos_code}适性"
+        return f" | 🔓{target_pos_code}解锁{pu}%·紫{pp}%"
 
     def _fmt_sp_header(cb: dict) -> str:
         if not (cb.get("sp_known_1") or cb.get("sp_known_2")):
@@ -6433,8 +6642,9 @@ def format_character_note_advice_terminal(adv: dict) -> str:
             mark = "👑 首选" if idx == 1 else f"#{idx} 备选"
             tier_note = f" | {cb['compat_tier_note']}" if cb.get("compat_tier_note") else ""
             sp_note = _fmt_sp_header(cb)
+            cross_note = _fmt_cross_header(cb)
             lines.append(
-                f"  {mark} 👉 【契合 {cb['total_compat']}分 · {cb['rank_name']}(Lv.{cb['level']}) | {cb['learn_times']}次学习 × 单次{cb['trig_min']}~{cb['trig_max']}词条 (期望{cb['expected_triggers']}条){sp_note}{tier_note}】"
+                f"  {mark} 👉 【契合 {cb['total_compat']}分 · {cb['rank_name']}(Lv.{cb['level']}) | {cb['learn_times']}次学习 × 单次{cb['trig_min']}~{cb['trig_max']}词条 (期望{cb['expected_triggers']}条){cross_note}{sp_note}{tier_note}】"
             )
             lines.append(
                 f"     ├─ 📗 自备：{n1['actor_name']} ({QUALITY_NAMES.get(n1['rank'], '')} {n1['score']}分 | 关系+{cb['r1']} {h1}) ➔ {hl1}"
@@ -6471,8 +6681,9 @@ def format_character_note_advice_terminal(adv: dict) -> str:
             mark = "⭐ 首选" if idx == 1 else f"#{idx} 备选"
             tier_note = f" | {cb['compat_tier_note']}" if cb.get("compat_tier_note") else ""
             sp_note = _fmt_sp_header(cb)
+            cross_note = _fmt_cross_header(cb)
             lines.append(
-                f"  {mark} 👉 【契合 {cb['total_compat']}分 · {cb['rank_name']}(Lv.{cb['level']}) | {cb['learn_times']}次学习 × 单次{cb['trig_min']}~{cb['trig_max']}词条 (期望{cb['expected_triggers']}条){sp_note}{tier_note}】"
+                f"  {mark} 👉 【契合 {cb['total_compat']}分 · {cb['rank_name']}(Lv.{cb['level']}) | {cb['learn_times']}次学习 × 单次{cb['trig_min']}~{cb['trig_max']}词条 (期望{cb['expected_triggers']}条){cross_note}{sp_note}{tier_note}】"
             )
             lines.append(
                 f"     ├─ 📗 自备1：{n1['actor_name']} ({QUALITY_NAMES.get(n1['rank'], '')} {n1['score']}分 | 关系+{cb['r1']} {h1}) ➔ {hl1}"
@@ -6683,8 +6894,27 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
     char_name = str(c.get("short_name") or "").strip()
     raw_pos = str(c.get("best_pos") or "").strip()
     pos_parts = raw_pos.split()
-    pos_code = pos_parts[0] if pos_parts else ""
-    pos_cn = pos_parts[1] if len(pos_parts) > 1 else ""
+    native_pos_code = normalize_pos_code(adv.get("native_pos") or (pos_parts[0] if pos_parts else ""))
+    target_pos_code = normalize_pos_code(adv.get("target_pos") or "") or native_pos_code
+    is_cross_pos = bool(adv.get("is_cross_pos") and native_pos_code and target_pos_code and target_pos_code != native_pos_code)
+    if is_cross_pos:
+        pos_code = f"{native_pos_code}→{target_pos_code}"
+        pos_cn = f"转{SAME_POS_CN_NAMES.get(target_pos_code, target_pos_code)}"
+    else:
+        pos_code = pos_parts[0] if pos_parts else native_pos_code
+        pos_cn = pos_parts[1] if len(pos_parts) > 1 else SAME_POS_CN_NAMES.get(native_pos_code, "")
+
+    def _build_cross_apt_tag(combo: dict) -> tuple[str, int, int, int]:
+        if not is_cross_pos:
+            return ("", 0, 0, 0)
+        cnt = int(combo.get("pos_apt_count") or 0)
+        p_unlock = int(round(float(combo.get("p_unlock") or 0.0) * 100))
+        p_purple = int(round(float(combo.get("p_purple") or 0.0) * 100))
+        if cnt <= 0 or p_unlock <= 0:
+            return ("无适性", 0, 0, 0)
+        if p_purple >= 15:
+            return (f"解锁{p_unlock}%·紫{p_purple}%", p_unlock, p_purple, cnt)
+        return (f"解锁{p_unlock}%", p_unlock, p_purple, cnt)
 
     lines: list[str] = []
     card_rows: list[dict] = []
@@ -6711,6 +6941,9 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         else:
             friend_disp = friend_raw
         sp_tag = _format_combo_superpower_tag(n1, nb)
+        apt_tag, p_unlock_pct, p_purple_pct, pos_apt_cnt = _build_cross_apt_tag(cb)
+        if apt_tag:
+            sp_tag = f"{apt_tag} · {sp_tag}" if sp_tag else apt_tag
 
         src_short, src_long = get_borrow_source_tag(nb, ba_allowed if ba_allowed else None)
         if src_short == "协":
@@ -6769,6 +7002,10 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             "borrow_source_long": src_long,
             "friend": friend_disp,
             "superpower": sp_tag,
+            "apt_tag": apt_tag,
+            "p_unlock": p_unlock_pct,
+            "p_purple": p_purple_pct,
+            "pos_apt_count": pos_apt_cnt,
         })
         if ba_status == "guild_only":
             g_rem = ba.get("guild_remaining")
@@ -6786,6 +7023,9 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         rank_nm = str(cb.get("rank_name") or "")
         is_primary = not card_rows
         sp_tag = _format_combo_superpower_tag(n1, n2)
+        apt_tag, p_unlock_pct, p_purple_pct, pos_apt_cnt = _build_cross_apt_tag(cb)
+        if apt_tag:
+            sp_tag = f"{apt_tag} · {sp_tag}" if sp_tag else apt_tag
         left_tag = str(cb.get("disambig_tag_1") or own_disambig.get(id(n1), "") or "").strip()
         right_tag = str(cb.get("disambig_tag_2") or own_disambig.get(id(n2), "") or "").strip()
         left_tag_mk = f"<span foreground='#0369A1' weight='bold'>·{html.escape(left_tag)}</span>" if left_tag else ""
@@ -6824,6 +7064,10 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
             "right_is_borrow": False,
             "friend": "",
             "superpower": sp_tag,
+            "apt_tag": apt_tag,
+            "p_unlock": p_unlock_pct,
+            "p_purple": p_purple_pct,
+            "pos_apt_count": pos_apt_cnt,
         })
         if is_primary and ba.get("active") and not note_hint:
             er = str(ba.get("empty_reason") or "")
@@ -6839,6 +7083,13 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
                 note_hint = f"协会已用完 · 好友{f_txt}（暂无收录好友笔记）"
             elif er == "all_borrowed_today":
                 note_hint = "当前可借池内已录笔记今日均已借过 · 已优先展示纯自备"
+
+    if is_cross_pos and card_rows and not note_hint:
+        if all(int(r.get("pos_apt_count") or 0) <= 0 for r in card_rows):
+            t_cn = SAME_POS_CN_NAMES.get(target_pos_code, target_pos_code)
+            note_hint = f"笔记池暂无{t_cn}适性词条 · 已按最高强度兜底（右键胶囊复原原生）"
+        else:
+            note_hint = "点位置胶囊切位 · 右键秒回原生"
 
     if note_hint and lines:
         lines.append(f"<span size='small' foreground='#64748B'>▸ {html.escape(note_hint)}</span>")
@@ -6922,6 +7173,9 @@ def format_character_note_advice_hud_markup(adv: dict, scan_status_line: str = "
         "pos_code": pos_code,
         "pos_cn": pos_cn,
         "pos_full": raw_pos,
+        "native_pos": native_pos_code,
+        "target_pos": target_pos_code,
+        "is_cross_pos": is_cross_pos,
         "rows": card_rows,
         "note_hint": note_hint,
         "equip_items": list(adv.get("equip_icon_items") or [])[:5],
@@ -8005,7 +8259,7 @@ def main():
     parser.add_argument("--note", "-n", type=str, help="查询指定单本笔记（按分数如511/666、角色名或ID）能激活的所有角色真值表")
     parser.add_argument("--plan", "-p", action="store_true", help="运行「下一位练哪个角色（为了刷笔记）」养成循环战略规划器")
     parser.add_argument("--loop-plan", action="store_true", help="运行按 PG/SG/SF/PF/C 分桶的「同位闭环刷彩规划器」（可搭配 --pos 筛选）")
-    parser.add_argument("--pos", type=str, default=None, help="搭配 --loop-plan 使用，筛选指定位置（PG/SG/SF/PF/C）")
+    parser.add_argument("--pos", type=str, default=None, help="搭配 --char（转练目标位置）或 --loop-plan 使用（PG/SG/SF/PF/C）")
     parser.add_argument("--pool", action="store_true", help="查看当前已同步的自备笔记池与好友借用笔记池明细")
     parser.add_argument("--scan", "-s", nargs="?", const="", default=None, help="直接截取当前游戏画面（或指定图片路径）识别自备/借用笔记并更新笔记池")
     parser.add_argument("--scan-scroll", type=int, nargs="?", const=10, default=None, metavar="PAGES", help="在当前打开的列表先归零到顶，再向下自动拖拽翻页到底连续扫描（默认最多 10 页）")
@@ -8089,6 +8343,7 @@ def main():
         b_quota = load_live_note_borrow_quota() if b_scope != "all" else None
         adv = recommend_notes_for_character(
             cid, chars, rules, rel_scores, pool,
+            target_pos=(args.pos or ""),
             borrow_quota=b_quota,
             borrow_scope=b_scope,
         )

@@ -763,7 +763,7 @@ class TestBlizzardArchiveReplayer(unittest.TestCase):
             self.assertEqual(cr_known["extra_trigger_count"], 1)
 
     def test_ch5_zero_regression_and_schema_v11_summary_stripping(self):
-        self.assertEqual(az.MANIFEST_SCHEMA_VERSION, 11)
+        self.assertGreaterEqual(az.MANIFEST_SCHEMA_VERSION, 12)
         # 构造最小 ch5 东部局，确保无任何雪原专有字段污染
         parts = [
             "[12-20 12:00:00]:[INFO]    request_call:    education.cs_start_education    {initactor_cfg_id = 1041}\n"

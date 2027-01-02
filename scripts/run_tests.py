@@ -39,6 +39,7 @@ _WEIGHT_CACHE_PATH = os.path.join(tempfile.gettempdir(), "lqsncoach_test_weights
 # 仅在 release_manifest.json 尚未落盘或导出仓无 manifest 时作为回退
 PRIVATE_ONLY_TESTS = {
     "test_anti_spam_guard.py",
+    "test_auto_fuse_crowd_dict.py",
     "test_card_swap.py",
     "test_check_upstream_diff.py",
     "test_crowd_ui_cli.py",

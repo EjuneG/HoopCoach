@@ -42,7 +42,7 @@ import profile_store
 from storage_io import atomic_write_json, path_lock, read_json_safe
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 MAX_LOGS_TO_SCAN = 12
 FORBIDDEN_DIR_NAMES = frozenset({"k3_pvp_replay"})
 PVP_MODES = ("arena", "group_pvp", "guild_war")
@@ -1884,6 +1884,7 @@ def parse_point_challenge_from_log(
     skill_catalog: Optional[dict[int, dict[str, Any]]] = None,
     verified_styles: Optional[dict[int, str]] = None,
     my_eid: str = "",
+    collect_roles: Optional[dict[str, str]] = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """
     流式逐行扫描单份 Logs/*.txt，提取全部圣山模拟战记录（完整局与跳过局均保留）。
@@ -1926,8 +1927,13 @@ def parse_point_challenge_from_log(
     try:
         with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
             for lineno, line in enumerate(f, 1):
-                if not explicit_eid:
-                    role_tracker.feed_line(line)
+                if not explicit_eid or collect_roles is not None:
+                    role_ev = role_tracker.feed_line(line)
+                    if role_ev and collect_roles is not None:
+                        ev_rid = str(role_ev.get("role_id") or "").strip()
+                        ev_rname = str(role_ev.get("role_name") or "").strip()
+                        if ev_rid and (ev_rname or ev_rid not in collect_roles):
+                            collect_roles[ev_rid] = ev_rname
                 ts_val = _parse_log_line_ts(line, ref_year, ref_month)
                 if ts_val is not None:
                     last_ts = ts_val
@@ -2167,6 +2173,9 @@ def parse_point_challenge_from_log(
         return results
 
     _flush_current()
+    if collect_roles is not None and role_tracker.role_id:
+        if role_tracker.role_name or role_tracker.role_id not in collect_roles:
+            collect_roles[role_tracker.role_id] = role_tracker.role_name
     # 清理内部临时字段 _ts
     for _, detail in results:
         for ev in detail.get("timeline") or []:
@@ -2221,6 +2230,7 @@ def _sync_single_battles_dir(
     logs_detected: bool,
     force: bool,
     extra_log_roles: Optional[dict[str, dict[str, Any]]] = None,
+    preparsed_logs: Optional[dict[str, tuple[float, int, list[tuple[dict[str, Any], dict[str, Any]]]]]] = None,
 ) -> dict[str, Any]:
     """将指定子集的回放 JSON 与圣山日志增量写入单个 `battles/` 目录。"""
     detail_dir = os.path.join(bdir, "detail")
@@ -2346,6 +2356,38 @@ def _sync_single_battles_dir(
             }
             parsed_files += 1
 
+        # 2b. 多账号逐场分桶预解析圣山结果（单份日志内支持跨账号切号，零重复大文件 IO）
+        if preparsed_logs:
+            for abs_lp, (mt_val, sz_val, runs) in preparsed_logs.items():
+                wm_key = f"log::{abs_lp}"
+                old_wm = prev_watermarks.get(wm_key)
+                old_bids = set(old_wm.get("battle_ids") or []) if isinstance(old_wm, dict) else set()
+                bids: list[str] = []
+                for summary, detail in runs:
+                    bid = summary["battle_id"]
+                    battles_by_id[bid] = summary
+                    atomic_write_json(os.path.join(detail_dir, f"{bid}.json"), detail, indent=None)
+                    bids.append(bid)
+                removed_bids = old_bids - set(bids)
+                for stale_bid in removed_bids:
+                    battles_by_id.pop(stale_bid, None)
+                    stale_fp = os.path.join(detail_dir, f"{stale_bid}.json")
+                    if os.path.isfile(stale_fp):
+                        try:
+                            os.remove(stale_fp)
+                        except OSError:
+                            pass
+                if bids:
+                    new_watermarks[wm_key] = {
+                        "mtime": mt_val,
+                        "size": sz_val,
+                        "battle_ids": bids,
+                    }
+                    parsed_files += 1
+                elif wm_key in new_watermarks:
+                    new_watermarks.pop(wm_key, None)
+                    parsed_files += 1
+
         # 仅当有解析变动或首次建库时重刷 index.json
         battles_sorted = sorted(
             battles_by_id.values(),
@@ -2423,6 +2465,8 @@ def sync_battles(
         base_dir=eff_base,
     )
     prev_primary_idx = {} if force else _read_json(os.path.join(primary_bdir, "index.json"), default={})
+    if not isinstance(prev_primary_idx, dict) or prev_primary_idx.get("schema_version") != SCHEMA_VERSION:
+        prev_primary_idx = {}
     prev_log_roles: dict[str, dict[str, Any]] = (
         dict(prev_primary_idx.get("log_role_cache") or {})
         if isinstance(prev_primary_idx, dict)
@@ -2443,7 +2487,52 @@ def sync_battles(
         tpid = profile_store.resolve_profile_id_for_role(clean_eid, base_dir=eff_base)
         replays_by_pid[tpid].append((fp, clean_eid))
 
-    logs_by_pid: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    # 惰性缓存各账号 index.json 以校验多账号圣山日志 watermark（无变动时 O(1) 跳过重读大日志）
+    idx_cache_by_pid: dict[str, dict[str, Any]] = {
+        profile_store.DEFAULT_PROFILE_ID: prev_primary_idx,
+    }
+
+    def _get_bucket_prev_idx(pid: str) -> dict[str, Any]:
+        if pid not in idx_cache_by_pid:
+            bdir_p = profile_store.get_battles_dir(profile_id=pid, base_dir=eff_base)
+            raw_p = {} if force else _read_json(os.path.join(bdir_p, "index.json"), default={})
+            if not isinstance(raw_p, dict) or raw_p.get("schema_version") != SCHEMA_VERSION:
+                raw_p = {}
+            idx_cache_by_pid[pid] = raw_p
+        return idx_cache_by_pid[pid]
+
+    def _bucket_log_wm_valid(pid: str, abs_lp: str, mt: float, sz: int) -> bool:
+        pidx = _get_bucket_prev_idx(pid)
+        wms = pidx.get("source_watermarks") if isinstance(pidx, dict) else None
+        if not isinstance(wms, dict):
+            return False
+        wm = wms.get(f"log::{abs_lp}")
+        if not isinstance(wm, dict) or wm.get("mtime") != mt or wm.get("size") != sz:
+            return False
+        bdir_p = profile_store.get_battles_dir(profile_id=pid, base_dir=eff_base)
+        detail_p = os.path.join(bdir_p, "detail")
+        known_ids = {
+            str(b.get("battle_id"))
+            for b in (pidx.get("battles") or [])
+            if isinstance(b, dict) and b.get("battle_id")
+        }
+        return all(
+            bid in known_ids and os.path.isfile(os.path.join(detail_p, f"{bid}.json"))
+            for bid in (wm.get("battle_ids") or [])
+        )
+
+    shared_catalogs: list[Any] = [None, None, None]
+
+    def _ensure_shared_catalogs() -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]], dict[int, str]]:
+        if shared_catalogs[0] is None:
+            shared_catalogs[0] = load_characters_map(repo_root)
+            shared_catalogs[1] = load_skill_catalog(repo_root)
+            shared_catalogs[2] = load_verified_skill_styles(repo_root, shared_catalogs[1])
+        return shared_catalogs[0], shared_catalogs[1], shared_catalogs[2]
+
+    preparsed_logs_by_pid: dict[str, dict[str, tuple[float, int, list[tuple[dict[str, Any], dict[str, Any]]]]]] = defaultdict(dict)
+    touched_log_pids: set[str] = set()
+
     for lp in log_files:
         abs_lp = os.path.abspath(lp)
         try:
@@ -2456,30 +2545,59 @@ def sync_battles(
             and isinstance(cached_role, dict)
             and cached_role.get("mtime") == st.st_mtime
             and cached_role.get("size") == st.st_size
-            and "role_id" in cached_role
+            and isinstance(cached_role.get("roles"), dict)
+            and isinstance(cached_role.get("pids"), list)
         ):
-            rid = str(cached_role.get("role_id") or "").strip()
-            rname = str(cached_role.get("role_name") or "").strip()
-        else:
-            ident = extract_role_identity_from_log_file(lp)
-            rid = str(ident.get("role_id") or "").strip()
-            rname = str(ident.get("role_name") or "").strip()
+            cached_pids = [str(p) for p in cached_role.get("pids") or [] if str(p)]
+            if all(_bucket_log_wm_valid(cpid, abs_lp, st.st_mtime, st.st_size) for cpid in cached_pids):
+                new_log_roles[abs_lp] = dict(cached_role)
+                touched_log_pids.update(cached_pids)
+                continue
+
+        # 逐行流式解析单份圣山日志（内嵌 RoleIdentityTracker），按每场真实 my_eid 分桶
+        cm, sc, vs = _ensure_shared_catalogs()
+        seen_roles: dict[str, str] = {}
+        runs = parse_point_challenge_from_log(
+            lp,
+            chars_map=cm,
+            skill_catalog=sc,
+            verified_styles=vs,
+            my_eid="",
+            collect_roles=seen_roles,
+        )
+        for rid, rname in seen_roles.items():
+            clean_rid = str(rid or "").strip()
+            if clean_rid:
+                profile_store.record_seen_profile(
+                    clean_rid,
+                    str(rname or "").strip(),
+                    source="battle_log",
+                    base_dir=eff_base,
+                    auto_switch=False,
+                )
+
+        runs_by_pid: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+        for summary, detail in runs:
+            run_eid = str(summary.get("my_eid") or "").strip()
+            tpid = profile_store.resolve_profile_id_for_role(run_eid, base_dir=eff_base)
+            runs_by_pid[tpid].append((summary, detail))
+
+        prev_pids = (
+            [str(p) for p in (cached_role.get("pids") or []) if str(p)]
+            if isinstance(cached_role, dict)
+            else []
+        )
+        cur_pids = sorted(runs_by_pid.keys())
+        for pid_t in set(cur_pids) | set(prev_pids):
+            preparsed_logs_by_pid[pid_t][abs_lp] = (st.st_mtime, st.st_size, runs_by_pid.get(pid_t, []))
+            touched_log_pids.add(pid_t)
+
         new_log_roles[abs_lp] = {
             "mtime": st.st_mtime,
             "size": st.st_size,
-            "role_id": rid,
-            "role_name": rname,
+            "roles": seen_roles,
+            "pids": cur_pids,
         }
-        if rid:
-            profile_store.record_seen_profile(
-                rid,
-                rname,
-                source="battle_log",
-                base_dir=eff_base,
-                auto_switch=False,
-            )
-        tpid = profile_store.resolve_profile_id_for_role(rid, base_dir=eff_base)
-        logs_by_pid[tpid].append((lp, rid))
 
     raw_active = profile_id if profile_id is not None else profile_store.get_active_profile_id(base_dir=eff_base)
     active_pid = (
@@ -2490,7 +2608,8 @@ def sync_battles(
 
     target_pids = sorted(
         set(replays_by_pid.keys())
-        | set(logs_by_pid.keys())
+        | set(preparsed_logs_by_pid.keys())
+        | touched_log_pids
         | {profile_store.DEFAULT_PROFILE_ID, active_pid}
     )
     results_by_pid: dict[str, dict[str, Any]] = {}
@@ -2499,12 +2618,13 @@ def sync_battles(
         results_by_pid[pid] = _sync_single_battles_dir(
             target_bdir,
             replays_by_pid.get(pid, []),
-            logs_by_pid.get(pid, []),
+            [],
             repo_root=repo_root,
             docs_detected=bool(r_docs),
             logs_detected=bool(r_logs),
             force=force,
             extra_log_roles=new_log_roles if pid == profile_store.DEFAULT_PROFILE_ID else None,
+            preparsed_logs=preparsed_logs_by_pid.get(pid) or None,
         )
 
     active_res = dict(results_by_pid[active_pid])

@@ -255,6 +255,26 @@ class TestLiveLogMirrorRoleDetection(unittest.TestCase):
                 self.assertEqual(ps.get_primary_role_id(base_dir=tmp), "771557")
                 self.assertEqual(mirror.state["active_profile_info"]["display_name"], "外服玩家")
 
+    def test_fast_replay_picks_latest_mid_log_account_switch_before_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = os.path.join(tmp, "Logs")
+            os.makedirs(logs_dir)
+            lp = os.path.join(logs_dir, "01_02___15_20_09___log.txt")
+            with open(lp, "w", encoding="utf-8") as f:
+                f.write("dispatch: client.sc_enter_game { eid = 10001, uid = 90001 }\n")
+                f.write('[SDK_JF] CommitEvent {"roleId":"10001","roleName":"大号"}\n')
+                f.write("noise filler line\n" * 60000)
+                f.write("dispatch: client.sc_enter_game { eid = 20002, uid = 90002 }\n")
+                f.write('[SDK_JF] CommitEvent {"roleId":"20002","roleName":"若雪飘零"}\n')
+                f.write("noise filler line\n" * 40000)
+                f.write("request_call:    education.cs_start_education { initactor_cfg_id = 1046 }\n")
+
+            self.assertGreater(LiveLogMirror._find_fast_replay_offset(lp), 0)
+            with LiveLogMirror(logs_dir, profile_base_dir=tmp) as mirror:
+                self.assertTrue(mirror.attach_latest())
+                self.assertEqual(mirror.state["active_profile_info"]["role_id"], "20002")
+                self.assertEqual(mirror.state["active_profile_info"]["display_name"], "若雪飘零")
+
 
 class TestAnalyzerPerProfileArchiving(unittest.TestCase):
     def test_routes_primary_legacy_and_secondary_runs_without_auto_switch(self) -> None:
@@ -365,6 +385,63 @@ class TestAnalyzerPerProfileArchiving(unittest.TestCase):
             self.assertEqual(runs[0]["my_eid"], "77777")
             self.assertTrue(os.path.isfile(os.path.join(runs_dir, "detailed_runs.json")))
             self.assertFalse(os.path.exists(os.path.join(tmp, "data", "profiles")))
+
+    def test_same_log_mid_session_account_switch_routes_per_run_and_cleans_stale_bucket(self) -> None:
+        """Issue #80 回归：同客户端进程连续多小时日志中途切号，每局严格归入开局账号桶且清理旧错桶残档。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = os.path.join(tmp, "Logs")
+            os.makedirs(logs_dir)
+            shared_log = os.path.join(logs_dir, "01_02___15_20_09___log.txt")
+            with open(shared_log, "w", encoding="utf-8") as f:
+                # 15:20 登录大号 10001 打第 1 局
+                f.write("dispatch: client.sc_enter_game { eid = 10001, uid = 90001 }\n")
+                f.write('[SDK_JF] CommitEvent {"roleId":"10001","roleName":"大号"}\n')
+                f.write(_make_synthetic_run_text())
+                # 填充超过旧版 max_lines=12000 的长日志噪声
+                f.write("idle noise line\n" * 13000)
+                # 晚间同进程切号到副号 20002（若雪飘零）打第 2 局
+                f.write("dispatch: client.sc_enter_game { eid = 20002, uid = 90002 }\n")
+                f.write('[SDK_JF] CommitEvent {"roleId":"20002","roleName":"若雪飘零"}\n')
+                f.write(_make_synthetic_run_text())
+                # 第 2 局完赛后在大厅又切号到 30003（未新开局），绝不得覆盖第 2 局归属
+                f.write("dispatch: client.sc_enter_game { eid = 30003, uid = 90003 }\n")
+                f.write('[SDK_JF] CommitEvent {"roleId":"30003","roleName":"三号"}\n')
+
+            # 模拟旧版 Bug 遗留在主账号 archive/ 下的第 2 局错桶残档
+            stale_run_id = az.sanitize_run_id("01_02___15_20_09___log.txt#2")
+            prim_arch_dir = os.path.join(tmp, "data", "runs", "archive")
+            os.makedirs(prim_arch_dir, exist_ok=True)
+            stale_arch_fp = os.path.join(prim_arch_dir, f"{stale_run_id}.json")
+            with open(stale_arch_fp, "w", encoding="utf-8") as f:
+                json.dump({"run_id": stale_run_id, "my_eid": "10001", "final_rank": 9200}, f)
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LQSN_PROFILE", None)
+                prim_runs = az.extract_all_runs(log_dir=logs_dir, base_dir=tmp)
+
+            # 主账号只应有第 1 局（#1），且错桶残档（#2）已被清理
+            self.assertEqual(len(prim_runs), 1)
+            self.assertEqual(prim_runs[0]["my_eid"], "10001")
+            self.assertEqual(prim_runs[0]["role_name"], "大号")
+            self.assertEqual(prim_runs[0]["run_id"], az.sanitize_run_id("01_02___15_20_09___log.txt#1"))
+            self.assertFalse(os.path.exists(stale_arch_fp))
+
+            # 副账号 20002（若雪飘零）精准收到第 2 局（#2），未被大厅切去的 30003 覆盖
+            sec_out = os.path.join(tmp, "data", "profiles", "20002", "runs", "detailed_runs.json")
+            self.assertTrue(os.path.isfile(sec_out))
+            with open(sec_out, "r", encoding="utf-8") as f:
+                sec_runs = json.load(f)
+            self.assertEqual(len(sec_runs), 1)
+            self.assertEqual(sec_runs[0]["my_eid"], "20002")
+            self.assertEqual(sec_runs[0]["role_name"], "若雪飘零")
+            self.assertEqual(sec_runs[0]["run_id"], stale_run_id)
+
+            # 三号已注册但未误拿第 2 局
+            third_out = os.path.join(tmp, "data", "profiles", "30003", "runs", "detailed_runs.json")
+            self.assertFalse(os.path.exists(third_out))
+            reg = ps.load_profiles_state(base_dir=tmp)
+            self.assertEqual(reg["profiles"]["20002"]["role_name"], "若雪飘零")
+            self.assertEqual(reg["profiles"]["30003"]["role_name"], "三号")
 
 
 class TestBattleAnalyzerPerProfileArchiving(unittest.TestCase):
@@ -482,6 +559,56 @@ class TestBattleAnalyzerPerProfileArchiving(unittest.TestCase):
             self.assertEqual(len(ov["battles"]), 1)
             self.assertEqual(ov["battles"][0]["my_eid"], "42424")
             self.assertFalse(os.path.exists(os.path.join(tmp, "data", "profiles")))
+
+    def test_same_log_mid_session_switch_routes_holy_mountain_per_match(self) -> None:
+        """同份日志中途切号打圣山模拟战，逐场归入各自账号桶且不串表。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = os.path.join(tmp, "Documents")
+            logs_dir = os.path.join(tmp, "Logs")
+            os.makedirs(docs_dir)
+            os.makedirs(logs_dir)
+
+            shared_hm = os.path.join(logs_dir, "01_02___15_20_09___hm.txt")
+            with open(shared_hm, "w", encoding="utf-8") as f:
+                f.write(
+                    _make_holy_mountain_log(
+                        prefix_lines=(
+                            "dispatch: client.sc_enter_game { eid = 10001, uid = 90001 }\n"
+                            '[SDK_JF] CommitEvent {"roleId":"10001","roleName":"大号"}\n'
+                        ),
+                        chapter_id=1001,
+                        total_point=77000,
+                    )
+                )
+                f.write("idle noise line\n" * 13000)
+                f.write(
+                    _make_holy_mountain_log(
+                        prefix_lines=(
+                            "dispatch: client.sc_enter_game { eid = 20002, uid = 90002 }\n"
+                            '[SDK_JF] CommitEvent {"roleId":"20002","roleName":"若雪飘零"}\n'
+                        ),
+                        chapter_id=1003,
+                        total_point=96000,
+                    )
+                )
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LQSN_PROFILE", None)
+                ov_prim = ba.load_battles_overview(
+                    repo_root=tmp,
+                    auto_sync=True,
+                    docs_root=docs_dir,
+                    log_dir=logs_dir,
+                )
+
+            self.assertEqual(len(ov_prim["battles"]), 1)
+            self.assertEqual(ov_prim["battles"][0]["my_eid"], "10001")
+            self.assertEqual(ov_prim["battles"][0]["total_point"], 77000)
+
+            ov_sec = ba.load_battles_overview(repo_root=tmp, auto_sync=False, profile_id="20002")
+            self.assertEqual(len(ov_sec["battles"]), 1)
+            self.assertEqual(ov_sec["battles"][0]["my_eid"], "20002")
+            self.assertEqual(ov_sec["battles"][0]["total_point"], 96000)
 
 
 if __name__ == "__main__":

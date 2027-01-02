@@ -1060,6 +1060,7 @@ def render_pregame_card_rgba(
     pos_code = _strip_unsupported_emoji(str(card.get("pos_code") or "").strip())
     pos_cn = _strip_unsupported_emoji(str(card.get("pos_cn") or "").strip())
     pos_pill_text = f"{pos_code} {pos_cn}".strip() if (pos_code or pos_cn) else _strip_unsupported_emoji(str(card.get("pos_full") or "").strip())
+    is_cross_pos = bool(card.get("is_cross_pos", False))
 
     raw_focus = (focus_badge or "").strip()
     clean_focus = _strip_unsupported_emoji(raw_focus).strip()
@@ -1096,6 +1097,7 @@ def render_pregame_card_rgba(
         norm_cid,
         char_name,
         pos_pill_text,
+        is_cross_pos,
         clean_focus,
         drag_mode,
         tuple(
@@ -1573,16 +1575,26 @@ def render_pregame_card_rgba(
     canvas = Image.alpha_composite(canvas, t_layer)
 
     name_x = tx + tag_pill_w + int(round(9 * scale * ss))
+    pos_pill_rect_logical = None
     if pos_pill_w:
         px_pill = name_x + nw + int(round(7 * scale * ss))
         py_pill = y0 + int(round((header_h - int(round(20 * scale * ss))) * 0.5))
         ph_pill = int(round(20 * scale * ss))
+        pos_pill_rect_logical = (
+            px_pill / float(ss),
+            py_pill / float(ss),
+            pos_pill_w / float(ss),
+            ph_pill / float(ss),
+        )
+        pill_fill = (254, 243, 199, 255) if is_cross_pos else (226, 236, 255, 255)
+        pill_outline = (245, 158, 11, 255) if is_cross_pos else (191, 211, 248, 255)
+        pill_outline_w = max(1, int(round((1.35 if is_cross_pos else 1.0) * ss)))
         ImageDraw.Draw(canvas).rounded_rectangle(
             [px_pill, py_pill, px_pill + pos_pill_w, py_pill + ph_pill],
             radius=min(int(round(6 * scale * ss)), ph_pill // 2),
-            fill=(226, 236, 255, 255),
-            outline=(191, 211, 248, 255),
-            width=max(1, int(round(1.0 * ss))),
+            fill=pill_fill,
+            outline=pill_outline,
+            width=pill_outline_w,
         )
 
     if clean_focus:
@@ -1620,9 +1632,9 @@ def render_pregame_card_rgba(
             px_pill + int(round(6 * scale * ss)),
             py_pill,
             ph_pill,
-            [(pos_pill_text, "#3B527A", 1.0, True)],
+            [(pos_pill_text, "#B45309" if is_cross_pos else "#3B527A", 1.0, True)],
             pos_px,
-            False,
+            bool(is_cross_pos),
             pos_h,
             pos_top,
         )
@@ -1900,6 +1912,8 @@ def render_pregame_card_rgba(
     canvas = Image.alpha_composite(canvas, border_layer)
 
     out = canvas.resize((win_w2 // ss, win_h2 // ss), Image.Resampling.LANCZOS)
+    if pos_pill_rect_logical is not None:
+        out.info["pos_pill_rect"] = pos_pill_rect_logical
     _BADGE_IMG_CACHE[cache_key] = out
     if len(_BADGE_IMG_CACHE) > _BADGE_IMG_CACHE_MAX:
         _BADGE_IMG_CACHE.popitem(last=False)

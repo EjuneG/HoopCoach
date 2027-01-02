@@ -914,7 +914,7 @@ function bindEvents() {
     targetPosSel.addEventListener("change", (e) => {
       state.plannerTargetPos = e.target.value || "";
       targetPosSel.classList.toggle("is-cross", Boolean(state.plannerTargetPos));
-      loadPlanner();
+      loadPlanner({ syncTargetPos: true });
     });
   }
   $("planner-note-tab").querySelectorAll(".seg-btn").forEach((b) => {

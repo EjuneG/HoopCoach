@@ -725,3 +725,104 @@ def extract_role_identity_from_log_file(path: str, max_lines: int = 12000) -> di
     except OSError:
         return {"role_id": "", "role_name": ""}
     return {"role_id": tracker.role_id, "role_name": tracker.role_name}
+
+
+def extract_all_role_identities_from_log_file(path: str) -> dict[str, str]:
+    """
+    流式扫描整份日志文件，提取其中出现过的全部权威账号映射 `{role_id: role_name}`。
+    仅触发含登录/SDK 锚点及未闭合块的行解析，O(1) 内存，适用于同进程切号大日志。
+    """
+    if not path:
+        return {}
+    tracker = RoleIdentityTracker()
+    seen: dict[str, str] = {}
+    try:
+        with open(path, "rb") as fb:
+            for raw_line in fb:
+                if (
+                    tracker._pending_kind is None
+                    and b"cs_choose_role" not in raw_line
+                    and b"sc_enter_game" not in raw_line
+                    and b"CommitEvent" not in raw_line
+                ):
+                    continue
+                line = raw_line.decode("utf-8", errors="ignore")
+                ev = tracker.feed_line(line)
+                if ev:
+                    rid = str(ev.get("role_id") or "").strip()
+                    rname = str(ev.get("role_name") or "").strip()
+                    if rid:
+                        if rname or rid not in seen:
+                            seen[rid] = rname
+    except OSError:
+        return {}
+    if tracker.role_id:
+        if tracker.role_name or tracker.role_id not in seen:
+            seen[tracker.role_id] = tracker.role_name
+    return seen
+
+
+def extract_last_role_identity_before_offset(
+    path: str,
+    end_offset: int,
+    *,
+    chunk_bytes: int = 4 * 1024 * 1024,
+) -> dict[str, str]:
+    """
+    反向块扫描 `[0, end_offset)` 中最后一次出现的权威登录身份 `(role_id, role_name)`。
+    用于冷启动快速回放跳过前段大日志时，仍能命中中途切号后的真实当前账号。
+    """
+    if not path or end_offset <= 0:
+        return extract_role_identity_from_log_file(path, max_lines=12000)
+    step = max(64 * 1024, int(chunk_bytes))
+    overlap = 64 * 1024
+    try:
+        with open(path, "rb") as fb:
+            fb.seek(0, 2)
+            file_size = fb.tell()
+            limit = min(int(end_offset), file_size)
+            if limit <= 0:
+                return {"role_id": "", "role_name": ""}
+
+            cursor = limit
+            anchor_start = -1
+            while cursor > 0:
+                win_start = max(0, cursor - step)
+                read_end = min(limit, cursor + overlap) if cursor < limit else limit
+                fb.seek(win_start)
+                buf = fb.read(read_end - win_start)
+                pos_enter = buf.rfind(b"sc_enter_game")
+                pos_choose = buf.rfind(b"cs_choose_role")
+                best = max(pos_enter, pos_choose)
+                if best != -1:
+                    line_nl = buf.rfind(b"\n", 0, best)
+                    anchor_start = win_start + (line_nl + 1 if line_nl != -1 else 0)
+                    break
+                if win_start == 0:
+                    break
+                cursor = win_start
+
+            if anchor_start < 0:
+                return extract_role_identity_from_log_file(path, max_lines=12000)
+
+            tracker = RoleIdentityTracker()
+            fb.seek(anchor_start)
+            pos = anchor_start
+            while pos < limit:
+                raw_line = fb.readline()
+                if not raw_line:
+                    break
+                pos += len(raw_line)
+                if (
+                    tracker._pending_kind is None
+                    and b"cs_choose_role" not in raw_line
+                    and b"sc_enter_game" not in raw_line
+                    and b"CommitEvent" not in raw_line
+                ):
+                    continue
+                tracker.feed_line(raw_line.decode("utf-8", errors="ignore"))
+            if tracker.role_id:
+                return {"role_id": tracker.role_id, "role_name": tracker.role_name}
+    except OSError:
+        return {"role_id": "", "role_name": ""}
+    return extract_role_identity_from_log_file(path, max_lines=12000)

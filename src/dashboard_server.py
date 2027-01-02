@@ -4376,7 +4376,8 @@ class DashboardEngine:
         mode: str = "",
         focus_stat: str = "",
         plan_mode: str = "",
-        target_pos: str = "",
+        target_pos: Optional[str] = None,
+        sync_target_pos: bool = False,
         equip_mode: str = "",
         borrow_scope: str = "auto",
         equip_tab: str = "owned",
@@ -4386,6 +4387,7 @@ class DashboardEngine:
         note_pool = _safe_read_json(_get_note_pool_file(), {})
         cobj = self.chars[char_id]
         rec_ids = note_advisor.get_char_rec_stat_ids(cobj)
+        native_pos_code = note_advisor.normalize_pos_code(cobj.get("best_pos") or "")
 
         cur_hud_cfg = lc.load_hud_config()
         cur_skill_mode = skill_advisor.normalize_skill_mode(cur_hud_cfg.get("skill_mode"))
@@ -4413,7 +4415,15 @@ class DashboardEngine:
             # 统一默认按金技适配 + 突破/觉醒 + 供需上限红利 + 偏科综合选优；仅显式传参时启用拼形兼容模式
             eff_equip_mode = "score"
 
-        eff_target_pos = note_advisor.normalize_pos_code(target_pos) if eff_plan_mode == "combat" else ""
+        if sync_target_pos:
+            eff_target_pos = note_advisor.set_char_pregame_target_pos(
+                char_id, str(target_pos or ""), native_pos_code
+            )
+        elif target_pos is not None:
+            norm_tp = note_advisor.normalize_pos_code(target_pos)
+            eff_target_pos = "" if (not norm_tp or norm_tp == native_pos_code) else norm_tp
+        else:
+            eff_target_pos = note_advisor.get_char_pregame_target_pos(char_id, native_pos_code)
         eff_borrow_scope = str(borrow_scope or "auto").strip().lower()
         if eff_borrow_scope not in ("auto", "all", "friend", "guild"):
             eff_borrow_scope = "auto"
@@ -6609,7 +6619,9 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                     mode = (qs.get("mode") or [""])[0]
                     focus = (qs.get("focus") or [""])[0]
                     plan_mode = (qs.get("plan_mode") or [""])[0]
-                    target_pos = (qs.get("target_pos") or [""])[0]
+                    has_target_pos = "target_pos" in qs
+                    target_pos = (qs.get("target_pos") or [""])[0] if has_target_pos else None
+                    sync_pos = (qs.get("sync_pos") or ["0"])[0] in ("1", "true")
                     equip_mode = (qs.get("equip_mode") or [""])[0]
                     borrow_scope = (qs.get("borrow_scope") or ["auto"])[0]
                     equip_tab = (qs.get("equip_tab") or ["owned"])[0]
@@ -6620,6 +6632,7 @@ def make_handler(engine: DashboardEngine, live_monitor: LiveMonitor):
                             focus_stat=focus,
                             plan_mode=plan_mode,
                             target_pos=target_pos,
+                            sync_target_pos=sync_pos,
                             equip_mode=equip_mode,
                             borrow_scope=borrow_scope,
                             equip_tab=equip_tab,

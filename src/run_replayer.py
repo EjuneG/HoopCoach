@@ -24,7 +24,7 @@ from coach_catalogs import (
     load_event_db,
     load_strategy,
 )
-from edu_log_parser import apply_facility_book_purchase, parse_train_cmd_block
+from edu_log_parser import RoleIdentityTracker, apply_facility_book_purchase, parse_train_cmd_block
 from edu_state_machine import (
     BLIZZARD_BUILD_ID_TO_MAT,
     apply_load_story_event,
@@ -417,21 +417,39 @@ def inspect_log_prefix_boundary(log_path: str) -> tuple[bool, bool]:
     return has_start, bool(has_cont and not has_settled)
 
 
-def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
+def iter_compact_runs_from_log_file(
+    log_path: str,
+    *,
+    need_prefix: bool = True,
+    with_role_identity: bool = False,
+):
     """
     逐行流式解析单份日志文件，按 `request_call: education.cs_start_education` 切分对局，
     并剔除 90%+ 无关 Unity/大厅/通用效果噪声，仅保留战绩归档与离线回放所需的育成协议与 `[EDU_MODEL]` 块。
     彻底消除大日志（数百 MB ~ 数 GB）整文件 `f.read()` 引发的 `MemoryError`。
 
-    按顺序产出：
+    按顺序产出（`with_role_identity=False` 默认保持 3 元组向后兼容）：
       - `("prefix", compact_prefix_text, prefix_has_cont)`（首个 `cs_start_education` 之前，或整文件无开局时在 EOF 产出；
         当 `need_prefix=False` 时不缓冲前缀文本，`compact_prefix_text` 为 `""`）；
       - `("run", run_index, compact_run_text)`（每局独立产出，1-indexed）。
+    当 `with_role_identity=True` 时，每条 `prefix`/`run` 末尾附加该段发生时的权威账号快照
+    `{"role_id": str, "role_name": str}`（支持同进程切号按局精确归属），并在文件末尾额外产出
+    `("roles_summary", {role_id: role_name, ...})`。
     """
     cur_run_idx = 0
     prefix_has_cont = False
     prefix_emitted = False
     chunks: list[str] = []
+
+    role_tracker = RoleIdentityTracker() if with_role_identity else None
+    seen_roles: dict[str, str] = {}
+    cur_seg_role_id = ""
+    cur_seg_role_name = ""
+
+    def _current_seg_identity() -> dict[str, str]:
+        rid = cur_seg_role_id
+        rname = seen_roles.get(rid) or cur_seg_role_name if rid else ""
+        return {"role_id": rid, "role_name": rname}
 
     in_kept_block = False
     kept_depth = 0
@@ -480,6 +498,29 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
         for line in f:
             if not line:
                 continue
+            # 0. 流式追踪权威登录账号（须置于块跳过分支之前，防止多行 sc_enter_game / CommitEvent 被吞）
+            if role_tracker is not None:
+                role_ev = role_tracker.feed_line(line)
+                if role_ev:
+                    ev_rid = str(role_ev.get("role_id") or "").strip()
+                    ev_rname = str(role_ev.get("role_name") or "").strip()
+                    if ev_rid:
+                        if ev_rname or ev_rid not in seen_roles:
+                            seen_roles[ev_rid] = ev_rname
+                        if cur_run_idx == 0:
+                            # 前缀尚未进入实质续玩前允许随切号更新；已进入续玩后锁定该段归属
+                            if not prefix_has_cont or not cur_seg_role_id:
+                                cur_seg_role_id = ev_rid
+                                cur_seg_role_name = seen_roles.get(ev_rid) or ev_rname
+                            elif ev_rid == cur_seg_role_id and ev_rname:
+                                cur_seg_role_name = ev_rname
+                        else:
+                            # 已开启的对局严格锁定开局时的账号，绝不被完赛后大厅切号覆盖
+                            if not cur_seg_role_id:
+                                cur_seg_role_id = ev_rid
+                                cur_seg_role_name = seen_roles.get(ev_rid) or ev_rname
+                            elif ev_rid == cur_seg_role_id and ev_rname:
+                                cur_seg_role_name = ev_rname
             is_ts_line = False
             if line[0] == "[":
                 tm = _RE_LOG_TS_PREFIX.match(line)
@@ -499,11 +540,20 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
                 recent_lines.clear()
                 if cur_run_idx == 0:
                     prefix_emitted = True
-                    yield ("prefix", "".join(chunks) if need_prefix else "", prefix_has_cont)
+                    if with_role_identity:
+                        yield ("prefix", "".join(chunks) if need_prefix else "", prefix_has_cont, _current_seg_identity())
+                    else:
+                        yield ("prefix", "".join(chunks) if need_prefix else "", prefix_has_cont)
                 else:
-                    yield ("run", cur_run_idx, "".join(chunks))
+                    if with_role_identity:
+                        yield ("run", cur_run_idx, "".join(chunks), _current_seg_identity())
+                    else:
+                        yield ("run", cur_run_idx, "".join(chunks))
                 chunks = []
                 cur_run_idx += 1
+                if role_tracker is not None:
+                    cur_seg_role_id = role_tracker.role_id
+                    cur_seg_role_name = seen_roles.get(cur_seg_role_id) or role_tracker.role_name
                 emitted_ts_for_last = ""
                 _emit_line(line, need_ts=True)
                 d_start = _line_opens_multiline_brace(line)
@@ -673,9 +723,20 @@ def iter_compact_runs_from_log_file(log_path: str, *, need_prefix: bool = True):
                 recent_lines.append(line[:256])
 
     if not prefix_emitted:
-        yield ("prefix", "".join(chunks) if need_prefix else "", prefix_has_cont)
+        if with_role_identity:
+            yield ("prefix", "".join(chunks) if need_prefix else "", prefix_has_cont, _current_seg_identity())
+        else:
+            yield ("prefix", "".join(chunks) if need_prefix else "", prefix_has_cont)
     elif cur_run_idx > 0:
-        yield ("run", cur_run_idx, "".join(chunks))
+        if with_role_identity:
+            yield ("run", cur_run_idx, "".join(chunks), _current_seg_identity())
+        else:
+            yield ("run", cur_run_idx, "".join(chunks))
+    if with_role_identity:
+        if role_tracker is not None and role_tracker.role_id:
+            if role_tracker.role_name or role_tracker.role_id not in seen_roles:
+                seen_roles[role_tracker.role_id] = role_tracker.role_name
+        yield ("roles_summary", dict(seen_roles))
 
 
 def _list_logs_chronologically(log_dir: str) -> list[str]:

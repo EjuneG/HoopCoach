@@ -23,14 +23,22 @@ if _SRC_DIR not in sys.path:
 
 from platform_compat import BASE_DIR, resolve_game_dirs
 try:
-    from edu_log_parser import extract_role_identity_from_log_file
+    from edu_log_parser import (
+        RoleIdentityTracker,
+        extract_all_role_identities_from_log_file,
+        extract_role_identity_from_log_file,
+    )
     import cap_supply_demand as _csd
     import game_constants
     import hud_badges
     import profile_store
     import storage_io
 except ImportError:  # pragma: no cover
-    from src.edu_log_parser import extract_role_identity_from_log_file
+    from src.edu_log_parser import (
+        RoleIdentityTracker,
+        extract_all_role_identities_from_log_file,
+        extract_role_identity_from_log_file,
+    )
     from src import cap_supply_demand as _csd
     from src import game_constants, hud_badges, profile_store, storage_io
 
@@ -517,8 +525,12 @@ def _scan_single_equip_log(
     log_name: str,
     log_mtime: float,
     id_to_name: dict[int, str],
+    *,
+    active_role_id: str = "",
+    is_primary_active: bool = True,
+    filter_by_role: bool = False,
 ) -> dict:
-    """按行流式扫描单份游戏日志，提取器材实例、5 重官方归属实锤、实时升级/突破及库存变动脏标。"""
+    """按行流式扫描单份游戏日志，提取器材实例、5 重官方归属实锤、实时升级/突破及库存变动脏标（支持同进程切号行级隔离）。"""
     seen_cards: dict[int, dict] = {}
     own_cids: set[int] = set()
     borrow_cids: set[int] = set()
@@ -527,6 +539,7 @@ def _scan_single_equip_log(
     upgrade_breaks: dict[int, int] = {}
     dirty_by_key: dict[str, dict] = {}
     has_relevant_data = False
+    role_tracker = RoleIdentityTracker() if filter_by_role else None
 
     cur_line_ts = round(float(log_mtime), 3)
 
@@ -640,6 +653,42 @@ def _scan_single_equip_log(
         for line in f:
             if line.startswith("[") or line.startswith("\ufeff["):
                 cur_line_ts = round(float(_parse_log_line_ts(line, log_mtime)), 3)
+            if role_tracker is not None:
+                prev_rid = role_tracker.role_id
+                prev_allowed = (
+                    (not prev_rid and is_primary_active)
+                    or (bool(prev_rid) and prev_rid == active_role_id)
+                )
+                role_tracker.feed_line(line)
+                cur_rid = role_tracker.role_id
+                if cur_rid != prev_rid:
+                    if prev_allowed:
+                        if in_borrow:
+                            _finish_borrow_block()
+                        if in_sup:
+                            _finish_sup_block()
+                        if in_card_ids:
+                            _finish_card_ids_block()
+                    else:
+                        in_borrow = False
+                        borrow_buf = []
+                        in_sup = False
+                        sup_buf = []
+                        sup_brace_depth = 0
+                        in_card_ids = False
+                        card_ids_buf = []
+                    pending_borrow_active = False
+                    pending_borrow_cid = None
+                    pending_borrow_empty = False
+                    pending_borrow_gap = 0
+                    pending_upgrade_cid = None
+                    pending_break_cid = None
+                cur_allowed = (
+                    (not cur_rid and is_primary_active)
+                    or (bool(cur_rid) and cur_rid == active_role_id)
+                )
+                if not cur_allowed:
+                    continue
             if pending_borrow_active and not in_sup:
                 pending_borrow_gap += 1
                 if pending_borrow_gap > 15:
@@ -972,12 +1021,26 @@ def sync_equip_pool(
                         continue
                     log_ident = extract_role_identity_from_log_file(lp, max_lines=6000)
                     log_rid = str(log_ident.get("role_id") or "").strip()
-                    if (log_rid and log_rid != active_role_id) or (not log_rid and not is_primary_active):
-                        role_skipped_logs[log_name] = skipped_sig
-                        continue
+                    head_matches = (
+                        (bool(log_rid) and log_rid == active_role_id)
+                        or (not log_rid and is_primary_active)
+                    )
+                    if not head_matches:
+                        all_roles = extract_all_role_identities_from_log_file(lp)
+                        if not active_role_id or active_role_id not in all_roles:
+                            role_skipped_logs[log_name] = skipped_sig
+                            continue
                     role_skipped_logs.pop(log_name, None)
                 try:
-                    parsed = _scan_single_equip_log(lp, log_name, st.st_mtime, id_to_name)
+                    parsed = _scan_single_equip_log(
+                        lp,
+                        log_name,
+                        st.st_mtime,
+                        id_to_name,
+                        active_role_id=active_role_id,
+                        is_primary_active=is_primary_active,
+                        filter_by_role=filter_logs_by_role,
+                    )
                     scanned_logs[log_name] = log_sig
                     if parsed["has_relevant_data"]:
                         relevant_budget_used += 1

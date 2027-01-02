@@ -232,12 +232,16 @@ export async function loadPlanner(opts = {}) {
       borrow_scope: state.plannerBorrowScope || "auto",
       equip_tab: state.plannerEquipTab === "bis" ? "bis" : "owned",
     });
+    const shouldSyncPos = Boolean(opts && opts.syncTargetPos);
     if (state.plannerPlanMode === "score" || state.plannerPlanMode === "combat") {
       qs.set("plan_mode", state.plannerPlanMode);
       qs.set("equip_mode", "score");
-      if (state.plannerPlanMode === "combat" && state.plannerTargetPos) {
-        qs.set("target_pos", state.plannerTargetPos);
-      }
+    }
+    if (shouldSyncPos) {
+      qs.set("target_pos", state.plannerTargetPos || "");
+      qs.set("sync_pos", "1");
+    } else if (state.plannerTargetPos && alreadyMatches) {
+      qs.set("target_pos", state.plannerTargetPos);
     }
     const data = await apiGet("/api/planner?" + qs.toString());
     if (reqId !== _plannerReqSeq) return;
@@ -245,10 +249,18 @@ export async function loadPlanner(opts = {}) {
     const effPlanMode = data.plan_mode === "combat" ? "combat" : "score";
     state.plannerPlanMode = effPlanMode;
     state.plannerMode = (data.equipments && data.equipments.mode) || "score";
-    if (effPlanMode !== "combat") {
-      state.plannerTargetPos = "";
-    }
+    state.plannerTargetPos = data.is_cross_pos && data.target_pos ? String(data.target_pos).toUpperCase() : "";
     renderPlanner({ immediate: Boolean(opts.immediate || isSilentSameChar) });
+    if (shouldSyncPos) {
+      const POS_CN_SHORT = { PG: "控卫", SG: "分卫", SF: "小前", PF: "大前", C: "中锋" };
+      const tp = state.plannerTargetPos;
+      if (tp) {
+        const cn = POS_CN_SHORT[tp] ? `(${POS_CN_SHORT[tp]})` : "";
+        showNoteUndoToast(`已切转练 ${tp}${cn} · 已同步开局 HUD`);
+      } else {
+        showNoteUndoToast("已复原原生位置 · 已同步开局 HUD");
+      }
+    }
   } catch (err) {
     if (reqId !== _plannerReqSeq) return;
     setSoftLoading(notesHost, false);
@@ -270,8 +282,6 @@ export async function loadPlanner(opts = {}) {
 
 function syncPlannerSubControls({ modeOverride = null, immediate = false } = {}) {
   const p = state.plannerData;
-  const effMode = modeOverride || (p && p.plan_mode) || state.plannerPlanMode || "score";
-  const isCombat = effMode === "combat";
   const firstMount = !_plannerSubControlsMounted;
   _plannerSubControlsMounted = true;
   const skipAnim = Boolean(immediate || firstMount);
@@ -279,29 +289,29 @@ function syncPlannerSubControls({ modeOverride = null, immediate = false } = {})
   const posWrap = $("planner-target-pos-wrap");
   const posSel = $("planner-target-pos-select");
   if (posSel) {
-    if (isCombat) {
-      const meta = getPlannerCharMeta(state.plannerCharId);
-      const nativePos = String(
-        (p && (p.native_pos || (p.character && p.character.pos))) || (meta && (meta.pos || meta.best_pos)) || ""
-      ).trim().toUpperCase();
-      const curTarget = String(
-        state.plannerTargetPos || (p && p.target_pos) || nativePos
-      ).trim().toUpperCase();
-      const orderedPos = ["PG", "SG", "SF", "PF", "C"];
-      const optsHtml = [
-        `<option value="">位置：${esc(nativePos || "原生")}（原生）</option>`,
-        ...orderedPos
-          .filter((pos) => pos !== nativePos)
-          .map((pos) => `<option value="${pos}">位置：转练 ${pos}</option>`),
-      ].join("");
-      if (posSel.innerHTML !== optsHtml) {
-        posSel.innerHTML = optsHtml;
-      }
-      const wantVal = curTarget && curTarget !== nativePos ? curTarget : "";
-      posSel.value = wantVal;
-      posSel.classList.toggle("is-cross", Boolean(wantVal));
+    const meta = getPlannerCharMeta(state.plannerCharId);
+    const nativePos = String(
+      (p && (p.native_pos || (p.character && p.character.pos))) || (meta && (meta.pos || meta.best_pos)) || ""
+    ).trim().toUpperCase().split(/\s+/)[0] || "";
+    const curTarget = String(
+      state.plannerTargetPos || (p && p.is_cross_pos ? p.target_pos : "") || ""
+    ).trim().toUpperCase();
+    const orderedPos = ["PG", "SG", "SF", "PF", "C"];
+    const POS_CN_SHORT = { PG: "控卫", SG: "分卫", SF: "小前", PF: "大前", C: "中锋" };
+    const nativeCn = POS_CN_SHORT[nativePos] ? ` ${POS_CN_SHORT[nativePos]}` : "";
+    const optsHtml = [
+      `<option value="">位置：${esc(nativePos || "原生")}${esc(nativeCn)}（原生）</option>`,
+      ...orderedPos
+        .filter((pos) => pos !== nativePos)
+        .map((pos) => `<option value="${pos}">位置：转练 ${pos} ${POS_CN_SHORT[pos] || ""}</option>`),
+    ].join("");
+    if (posSel.innerHTML !== optsHtml) {
+      posSel.innerHTML = optsHtml;
     }
-    setInlineReveal(posWrap, isCombat, { immediate: skipAnim });
+    const wantVal = curTarget && curTarget !== nativePos ? curTarget : "";
+    posSel.value = wantVal;
+    posSel.classList.toggle("is-cross", Boolean(wantVal));
+    setInlineReveal(posWrap, true, { immediate: skipAnim });
   }
 }
 
@@ -392,9 +402,6 @@ function _ensurePlannerBannerShell(host) {
         // 1. 零延迟乐观过渡：滑块、条件子控件与内容柔光同步起动
         state.plannerPlanMode = nextMode;
         state.plannerMode = "score";
-        if (nextMode === "score") {
-          state.plannerTargetPos = "";
-        }
         seg.querySelectorAll("button[data-smode]").forEach((b) => {
           b.classList.toggle("active", b.dataset.smode === nextMode);
         });
@@ -795,7 +802,7 @@ export function renderPlannerNotes(opts = {}) {
 
   const shownCombos = combos.slice(0, 5);
   const isCombat = p.plan_mode === "combat";
-  const isCrossPos = Boolean(isCombat && p.is_cross_pos);
+  const isCrossPos = Boolean(p.is_cross_pos);
   const targetPos = String(p.target_pos || (p.character && p.character.pos) || "").trim();
   const POS_CN_SHORT = { PG: "控卫", SG: "分卫", SF: "小前", PF: "大前", C: "中锋" };
   const targetPosCn = POS_CN_SHORT[targetPos.toUpperCase()] || "";
@@ -806,7 +813,7 @@ export function renderPlannerNotes(opts = {}) {
   };
 
   const renderPosAptNoteBadge = (n) => {
-    if (!isCombat || isGenericFallback || !n || !n.pos_apt_has || !targetPos) return "";
+    if ((!isCombat && !isCrossPos) || isGenericFallback || !n || !n.pos_apt_has || !targetPos) return "";
     if (n.pos_apt_known && n.pos_apt_star) {
       return `<span class="note-clause-chip is-pos-apt" title="日志实锤带 ${esc(targetPos)} 位置适性 ${n.pos_apt_star}★（单轮触发率 1★10% / 2★22% / 3★35%）">🎯 ${esc(targetPos)}适性 ${n.pos_apt_star}★</span>`;
     }
@@ -917,7 +924,7 @@ export function renderPlannerNotes(opts = {}) {
   };
 
   const renderPosOutcomeBadge = (cb) => {
-    if (!isCombat || isGenericFallback) return "";
+    if ((!isCombat && !isCrossPos) || isGenericFallback) return "";
     if (isCrossPos) {
       const pUnlock = Math.round(Number(cb.p_unlock || 0) * 100);
       const pPurple = Math.round(Number(cb.p_purple || 0) * 100);
@@ -940,7 +947,7 @@ export function renderPlannerNotes(opts = {}) {
   };
 
   const renderCombatLedger = (cb, idx) => {
-    if (!isCombat || isGenericFallback) return "";
+    if ((!isCombat && !isCrossPos) || isGenericFallback) return "";
     const d = cb.delta_vs_score_top1;
     if (!d) return "";
     if (d.is_same_as_score_top1) {
@@ -964,7 +971,7 @@ export function renderPlannerNotes(opts = {}) {
   const bannerHtml = isGenericFallback
     ? '<div class="panel-sub" style="margin-bottom:8px">◆ 暂未同步个人笔记池，以下基于全角色关系矩阵给出通用最高契合双搭档参考（优先挑选带对应主属性上限词条的高分笔记）</div>'
     : (isCrossPos
-      ? `<div class="panel-sub combo-cross-note">◆ 跨位转练 <strong>${esc(targetPos)}</strong>（原生 ${esc(p.native_pos || "")}）：优先保障解锁上场概率（0→灰），同时兼顾契合度与面板下限</div>`
+      ? `<div class="panel-sub combo-cross-note">◆ 跨位转练 <strong>${esc(targetPos)} ${esc(targetPosCn)}</strong>（原生 ${esc(p.native_pos || "")}）：优先保障解锁上场概率（0→灰），同时兼顾契合度与面板强度 · 已同步至游戏开局 HUD</div>`
       : "");
 
   const renderComboCard = (cb, idx) => {

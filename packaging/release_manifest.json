@@ -167,6 +167,7 @@
     "tests/test_cap_supply_demand.py",
     "tests/test_cloud_sync.py",
     "tests/test_crowd_dict.py",
+    "tests/test_cross_pos_sync.py",
     "tests/test_crowd_hooks.py",
     "tests/test_custom_strategies.py",
     "tests/test_daily_tracker.py",

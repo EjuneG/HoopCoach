@@ -126,13 +126,18 @@ import profile_store
 from linux_focus_tracker import LinuxGameFocusTracker
 from note_advisor import (
     capture_game_screenshot,
+    cycle_char_pregame_target_pos,
     format_character_note_advice_hud_markup,
     format_character_note_advice_terminal,
+    get_char_pregame_target_pos,
+    get_pregame_target_pos_file,
     load_live_note_borrow_quota,
     load_static_db as load_note_static_db,
+    normalize_pos_code,
     recommend_notes_for_character,
     scan_notes_from_screen,
     screenshot_diff_score,
+    set_char_pregame_target_pos,
     sync_note_and_actor_pool,
 )
 from platform_compat import IS_WINDOWS
@@ -817,6 +822,7 @@ def measure_pregame_card_cairo(
     pos_code = _clean_pregame_text(card.get("pos_code") or "")
     pos_cn = _clean_pregame_text(card.get("pos_cn") or "")
     pos_pill_text = f"{pos_code} {pos_cn}".strip() if (pos_code or pos_cn) else _clean_pregame_text(card.get("pos_full") or "")
+    is_cross_pos = bool(card.get("is_cross_pos", False))
 
     clean_focus = _clean_pregame_text(focus_badge or "")
     if clean_focus and not clean_focus.startswith(("★", "◆", "▸", "●", "✓")):
@@ -868,8 +874,10 @@ def measure_pregame_card_cairo(
     name_mk = f"<span font_desc='Noto Sans CJK SC Black {pt_title}' foreground='{HUD_TEXT_INK}'>{html.escape(char_name)}</span>"
     nw, nh = _m_markup(name_mk)
 
+    pos_fg = "#B45309" if is_cross_pos else "#3B527A"
+    pos_wt = "Black" if is_cross_pos else "Bold"
     pos_mk = (
-        f"<span font_desc='Noto Sans CJK SC Bold {pt_pill}' foreground='#3B527A'>{html.escape(pos_pill_text)}</span>"
+        f"<span font_desc='Noto Sans CJK SC {pos_wt} {pt_pill}' foreground='{pos_fg}'>{html.escape(pos_pill_text)}</span>"
         if pos_pill_text
         else ""
     )
@@ -1237,6 +1245,15 @@ def measure_pregame_card_cairo(
     win_w = int(card_w + 6)
     win_h = int(card_h + 6)
 
+    pos_pill_rect = None
+    if pos_pill_w > 0:
+        _tx_p = x0 + pad_x + av_px + 7.0 * scale
+        _name_x_p = _tx_p + tag_pill_w + 9.0 * scale
+        _px_p = _name_x_p + float(nw) + 7.0 * scale
+        _ph_p = max(18.0, float(pos_h) + 5.0 * scale)
+        _py_p = y0 + (header_h - _ph_p) * 0.5
+        pos_pill_rect = (_px_p, _py_p, float(pos_pill_w), _ph_p)
+
     return {
         "scale": scale,
         "char_id": norm_cid,
@@ -1264,6 +1281,8 @@ def measure_pregame_card_cairo(
         "pos_w": pos_w,
         "pos_h": pos_h,
         "pos_pill_w": pos_pill_w,
+        "is_cross_pos": is_cross_pos,
+        "pos_pill_rect": pos_pill_rect,
         "focus_mk": focus_mk,
         "fw": fw,
         "fh": fh,
@@ -1422,11 +1441,18 @@ def draw_pregame_card_cairo(
         ph_pill = max(18.0, float(layout["pos_h"]) + 5.0 * scale)
         py_pill = y0 + (header_h - ph_pill) * 0.5
         _cairo_rounded_rect_path(cr, px_pill, py_pill, float(layout["pos_pill_w"]), ph_pill, min(5.5 * scale, ph_pill * 0.5))
-        cr.set_source_rgba(226 / 255.0, 236 / 255.0, 255 / 255.0, 1.0)
-        cr.fill_preserve()
-        cr.set_source_rgba(191 / 255.0, 211 / 255.0, 248 / 255.0, 1.0)
-        cr.set_line_width(1.0)
-        cr.stroke()
+        if layout.get("is_cross_pos"):
+            cr.set_source_rgba(254 / 255.0, 243 / 255.0, 199 / 255.0, 1.0)
+            cr.fill_preserve()
+            cr.set_source_rgba(245 / 255.0, 158 / 255.0, 11 / 255.0, 1.0)
+            cr.set_line_width(1.3)
+            cr.stroke()
+        else:
+            cr.set_source_rgba(226 / 255.0, 236 / 255.0, 255 / 255.0, 1.0)
+            cr.fill_preserve()
+            cr.set_source_rgba(191 / 255.0, 211 / 255.0, 248 / 255.0, 1.0)
+            cr.set_line_width(1.0)
+            cr.stroke()
         _show_mk(layout["pos_mk"], px_pill + (float(layout["pos_pill_w"]) - layout["pos_w"]) * 0.5, py_pill + (ph_pill - layout["pos_h"]) * 0.5 - 0.5)
 
     if layout["focus_pill_w"] > 0:
@@ -1666,6 +1692,10 @@ class FloatingHUD(HUDControllerBase):
         self._pregame_layout_cache = None
         self._pregame_layout_sig = None
         self._pregame_header_h = 38
+        self._pregame_pos_pill_rect = None
+        self._pos_pill_pressed = False
+        self.on_pregame_pos_cycle_cb = None
+        self.on_pregame_pos_reset_cb = None
         self._main_pending_reveal = False
         self._main_reveal_src_id = None
         self._main_reveal_target_size = None
@@ -2201,6 +2231,9 @@ class FloatingHUD(HUDControllerBase):
             id(card),
             card.get("char_id"),
             card.get("char_name"),
+            card.get("pos_code"),
+            card.get("pos_cn"),
+            bool(card.get("is_cross_pos", False)),
             len(card.get("rows") or ()),
             len(card.get("equip_items") or ()),
             len(card.get("borrow_alts") or ()),
@@ -2226,6 +2259,7 @@ class FloatingHUD(HUDControllerBase):
         self._pregame_layout_cache = layout
         self._pregame_layout_sig = sig
         self._pregame_header_h = max(32, int(round(layout["header_h"] + layout["y0"])))
+        self._pregame_pos_pill_rect = layout.get("pos_pill_rect")
         return layout
 
     def _maybe_finish_main_reveal_after_draw(self, w: int, h: int) -> None:
@@ -3248,9 +3282,20 @@ class FloatingHUD(HUDControllerBase):
                     hit_h = alloc.height if self.collapsed else max(30, h_alloc.height if h_alloc.height > 1 else 30)
 
                 in_interactive = (wx - 3 <= px <= wx + hit_w + 3) and (wy - 3 <= py <= wy + hit_h + 3)
+                in_pos_pill = False
+                if self._is_pregame_card_mode():
+                    prect = getattr(self, "_pregame_pos_pill_rect", None)
+                    if isinstance(prect, tuple) and len(prect) == 4:
+                        rx_p, ry_p = float(px - wx), float(py - wy)
+                        ppx, ppy, ppw, pph = prect
+                        in_pos_pill = (ppx - 4.0 <= rx_p <= ppx + ppw + 4.0) and (ppy - 4.0 <= ry_p <= ppy + pph + 4.0)
 
                 if btn1 and not self._prev_btn1:
-                    if in_interactive:
+                    if in_pos_pill:
+                        self._pos_pill_pressed = True
+                        self._drag_ctrl.cancel()
+                        self.drag_active = False
+                    elif in_interactive:
                         now = time.time()
                         if (
                             now - self._last_btn1_press_ts <= 0.40
@@ -3327,6 +3372,14 @@ class FloatingHUD(HUDControllerBase):
                         )
                     ):
                         self._trigger_predictive_weekend_back(self._active_view_mode)
+                elif not btn1 and getattr(self, "_pos_pill_pressed", False):
+                    self._pos_pill_pressed = False
+                    if in_pos_pill:
+                        cb_c = getattr(self, "on_pregame_pos_cycle_cb", None)
+                        card_c = getattr(self, "_last_pregame_card", None)
+                        cid_c = int((card_c or {}).get("char_id") or getattr(self, "_active_char_id", 0) or 0)
+                        if callable(cb_c) and cid_c > 0:
+                            cb_c(cid_c)
                 elif btn1 and self._drag_ctrl.phase in ("arming", "unlocked"):
                     self._update_hold_pointer(px, py)
                 elif not btn1 and self._drag_ctrl.phase in ("arming", "unlocked"):
@@ -3336,7 +3389,15 @@ class FloatingHUD(HUDControllerBase):
                     self._gdk_display.error_trap_pop_ignored()
 
             if btn3 and not self._prev_btn3:
-                if in_interactive and not self._is_native_slot_mode() and self._active_view_mode != "initactor":
+                if self._is_pregame_card_mode():
+                    card_r = getattr(self, "_last_pregame_card", None)
+                    is_cross_r = bool(isinstance(card_r, dict) and card_r.get("is_cross_pos"))
+                    if in_pos_pill or (in_interactive and is_cross_r):
+                        cb_r = getattr(self, "on_pregame_pos_reset_cb", None)
+                        cid_r = int((card_r or {}).get("char_id") or getattr(self, "_active_char_id", 0) or 0)
+                        if callable(cb_r) and cid_r > 0:
+                            cb_r(cid_r)
+                elif in_interactive and not self._is_native_slot_mode() and self._active_view_mode != "initactor":
                     # 风格切换收归工具/配置，浮窗右键仅在紧凑卡片模式下折叠/展开正文
                     self._toggle_collapse_debounced()
 
@@ -4677,6 +4738,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     )
     daily_status_f_init = profile_store.get_daily_status_path(base_dir=BASE_DIR)
     daily_status_mtime = os.path.getmtime(daily_status_f_init) if os.path.exists(daily_status_f_init) else 0.0
+    target_pos_f_init = get_pregame_target_pos_file()
+    target_pos_mtime = os.path.getmtime(target_pos_f_init) if os.path.exists(target_pos_f_init) else 0.0
     active_profile_rev = _get_active_profile_revision_safe()
     active_profile_id = profile_store.get_active_profile_id(base_dir=BASE_DIR)
     role_tracker = RoleIdentityTracker()
@@ -4690,7 +4753,10 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         )
 
     def _build_pre_edu_note_sd_kwargs(cid: int) -> dict:
-        """零磁盘 IO 命中内存缓存：组装与作战室 100% 同口径的供需参数（流速/强化/偏科/实盘器材）。"""
+        """零磁盘 IO 命中内存缓存：组装与作战室 100% 同口径的供需与同步目标位置参数。"""
+        cobj_pre = note_chars.get(int(cid), {}) if isinstance(note_chars, dict) else {}
+        native_pos_pre = normalize_pos_code(cobj_pre.get("best_pos") or "")
+        synced_target_pos = get_char_pregame_target_pos(int(cid), native_pos_pre)
         try:
             import cap_supply_demand as _csd_hud
             import equipment_advisor as _eq_hud
@@ -4704,8 +4770,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             pace_tbl = hints.get("pace_prior_tbl") or {}
             enh_lv = hints.get("enhance_lv")
             runs_ref = hints.get("runs") or []
-            cobj = note_chars.get(int(cid), {}) if isinstance(note_chars, dict) else {}
-            arch = _csd_hud.infer_char_archetype(cobj, runs=runs_ref, hud_cfg=hud_cfg)
+            arch = _csd_hud.infer_char_archetype(cobj_pre, runs=runs_ref, hud_cfg=hud_cfg)
             focus_st = hud_cfg.get("focus_stat") or None
             eq_adv = _eq_hud.recommend_equipments_for_character(
                 int(cid),
@@ -4718,6 +4783,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
             )
             eq_cards = eq_adv.get("owned_loadout") or eq_adv.get("bis_loadout") or None
             return {
+                "target_pos": synced_target_pos,
                 "archetype": arch,
                 "equip_cards": eq_cards,
                 "focus_stat": focus_st,
@@ -4725,7 +4791,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 "enhance_lv": enh_lv,
             }
         except Exception:
-            return {}
+            return {"target_pos": synced_target_pos}
 
     def _note_pool_brief_sig(pool_obj: Optional[dict]) -> tuple:
         if not isinstance(pool_obj, dict):
@@ -5366,6 +5432,21 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 hud._on_hud_config_applied(hud_cfg)
         try:
             cur_mode = compute_active_hud_view_mode(state)
+            if cur_mode == "initactor" and state.get("pre_edu_char_id"):
+                pre_cid_cfg = int(state["pre_edu_char_id"])
+                adv_cfg = recommend_notes_for_character(
+                    pre_cid_cfg,
+                    note_chars,
+                    note_rules,
+                    note_rel_scores,
+                    note_pool,
+                    plan_mode=hud_cfg.get("skill_mode", "score"),
+                    borrow_quota=_load_cur_borrow_quota(),
+                    **_build_pre_edu_note_sd_kwargs(pre_cid_cfg),
+                )
+                if hud and adv_cfg:
+                    hud.render_note_selection(adv_cfg, "", "")
+                return
             if cur_mode == "skill_choice" and state.get("cur_skill_choices"):
                 invalidate_http_scorer()
                 trigger_skill_choice_advice(force=True)
@@ -5420,8 +5501,38 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
         if hud and hasattr(hud, "set_hud_config"):
             hud.set_hud_config(hud_cfg, state=state)
 
+    def _on_pregame_pos_change(cid: int, *, reset: bool = False) -> None:
+        nonlocal target_pos_mtime
+        try:
+            cobj_p = note_chars.get(int(cid), {}) if isinstance(note_chars, dict) else {}
+            native_p = normalize_pos_code(cobj_p.get("best_pos") or "")
+            if reset:
+                new_p = set_char_pregame_target_pos(int(cid), "", native_p)
+            else:
+                new_p = cycle_char_pregame_target_pos(int(cid), native_p, step=1)
+            tp_f = get_pregame_target_pos_file()
+            if os.path.exists(tp_f):
+                target_pos_mtime = os.path.getmtime(tp_f)
+            adv_p = recommend_notes_for_character(
+                int(cid),
+                note_chars,
+                note_rules,
+                note_rel_scores,
+                note_pool,
+                plan_mode=hud_cfg.get("skill_mode", "score"),
+                borrow_quota=_load_cur_borrow_quota(),
+                **_build_pre_edu_note_sd_kwargs(int(cid)),
+            )
+            if hud and adv_p and compute_active_hud_view_mode(state) == "initactor":
+                badge_p = f"转练 {new_p}" if new_p else "已回原生位"
+                hud.render_note_selection(adv_p, badge_p, "")
+        except Exception as pos_err:
+            print(f"⚠️ [星奈军师] 选人转位切换异常: {pos_err}")
+
     if hud:
         hud.on_auto_scan_cb = trigger_hud_auto_scan
+        hud.on_pregame_pos_cycle_cb = lambda cid: _on_pregame_pos_change(cid, reset=False)
+        hud.on_pregame_pos_reset_cb = lambda cid: _on_pregame_pos_change(cid, reset=True)
 
     # 预先填充当前回合的底层训练/周末缓存（即使此刻叠加打开了商店或选技能弹窗，关弹窗瞬间也有完整数据可回显）
     try:
@@ -5516,7 +5627,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
     def poll_log():
         nonlocal f, latest_log, buf, partial_line
-        nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, daily_status_mtime, last_rendered_skill_sig
+        nonlocal cur_pre_edu_cid, note_pool, note_pool_mtime, daily_status_mtime, target_pos_mtime, last_rendered_skill_sig
         nonlocal hud_cfg, hud_cfg_mtime, last_train_cmds
         nonlocal last_cfg_check_ts, last_dir_scan_ts, last_dir_mtime, last_pool_check_ts
         nonlocal active_profile_rev, active_profile_id, role_tracker
@@ -5557,7 +5668,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         invalidate_http_scorer()
             now_mono = time.monotonic()
             def _apply_profile_switch_reload(notice_payload: Optional[dict] = None) -> None:
-                nonlocal active_profile_rev, active_profile_id, note_pool, note_pool_mtime, daily_status_mtime, cur_pre_edu_cid
+                nonlocal active_profile_rev, active_profile_id, note_pool, note_pool_mtime, daily_status_mtime, target_pos_mtime, cur_pre_edu_cid
                 cur_rev_p = _get_active_profile_revision_safe()
                 cur_pid_p = profile_store.get_active_profile_id(base_dir=BASE_DIR)
                 pid_changed = cur_pid_p != active_profile_id
@@ -5581,6 +5692,8 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 note_pool_mtime = os.path.getmtime(pf_now) if os.path.exists(pf_now) else 0.0
                 df_now = profile_store.get_daily_status_path(base_dir=BASE_DIR)
                 daily_status_mtime = os.path.getmtime(df_now) if os.path.exists(df_now) else 0.0
+                tpf_now = get_pregame_target_pos_file()
+                target_pos_mtime = os.path.getmtime(tpf_now) if os.path.exists(tpf_now) else 0.0
                 invalidate_http_scorer(new_run=True)
                 notice_eff = notice_payload
                 if notice_eff is None:
@@ -6116,10 +6229,6 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                     last_rendered_skill_sig = None
                     skill_state_buf[0] = ""
                     last_train_cmds = []
-                    if hasattr(role_tracker, "reset"):
-                        role_tracker.reset()
-                    else:
-                        role_tracker = RoleIdentityTracker()
                     invalidate_http_scorer(new_run=True)
                     prev_blz_learned = dict(state.get("blizzard_gasha_learned_map") or {})
                     prev_blz_diag = dict(state.get("_gasha_blizzard_learned_diag") or {})
@@ -6482,6 +6591,7 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 else:
                     pool_f = _resolve_active_note_pool_file()
                     daily_f = profile_store.get_daily_status_path(base_dir=BASE_DIR)
+                    tp_f = get_pregame_target_pos_file()
                     refreshed_by = ""
                     if os.path.exists(pool_f):
                         cur_mtime = os.path.getmtime(pool_f)
@@ -6496,6 +6606,12 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                             daily_status_mtime = cur_daily_mt
                             if not refreshed_by:
                                 refreshed_by = "daily"
+                    if os.path.exists(tp_f):
+                        cur_tp_mt = os.path.getmtime(tp_f)
+                        if cur_tp_mt > target_pos_mtime + 0.05:
+                            target_pos_mtime = cur_tp_mt
+                            if not refreshed_by:
+                                refreshed_by = "target_pos"
                     if refreshed_by:
                         adv_note = recommend_notes_for_character(
                             cur_pre_edu_cid,
@@ -6509,7 +6625,12 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         )
                         print("\n" + format_character_note_advice_terminal(adv_note))
                         if hud and adv_note and compute_active_hud_view_mode(state) == "initactor":
-                            badge_lbl = "✅库存已刷新" if refreshed_by == "pool" else "✅借用额度已更新"
+                            if refreshed_by == "pool":
+                                badge_lbl = "✅库存已刷新"
+                            elif refreshed_by == "target_pos":
+                                badge_lbl = f"转练 {adv_note.get('target_pos')}" if adv_note.get("is_cross_pos") else "已回原生位"
+                            else:
+                                badge_lbl = "✅借用额度已更新"
                             hud.render_note_selection(adv_note, badge_lbl, "")
         except Exception as e:
             print(f"⚠️ [星奈军师] 实时日志解析异常（已自动恢复继续监听）: {e}")

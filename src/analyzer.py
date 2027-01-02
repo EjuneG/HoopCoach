@@ -1468,7 +1468,7 @@ def build_single_run_archive(
     return {"summary": summary, "detail": detail}
 
 
-MANIFEST_SCHEMA_VERSION = 11
+MANIFEST_SCHEMA_VERSION = 12
 _SUMMARY_STRIP_DETAIL_KEYS = (
     "weekday_timeline",
     "weekend_timeline",
@@ -1868,6 +1868,10 @@ def _extract_all_runs_locked(
                 meta["role_name"] = str(old_m.get("role_name") or "")
             if "profile_id" in old_m:
                 meta["profile_id"] = str(old_m.get("profile_id") or "")
+            if isinstance(old_m.get("profile_ids"), list):
+                meta["profile_ids"] = [str(x) for x in old_m["profile_ids"] if str(x)]
+            if isinstance(old_m.get("roles"), dict):
+                meta["roles"] = {str(k): str(v or "") for k, v in old_m["roles"].items() if str(k)}
         cur_log_meta[bn] = meta
 
     # 快速通道 1：无任何日志变更时直接返回目标账号 detailed_runs.json
@@ -1997,41 +2001,34 @@ def _extract_all_runs_locked(
                     except Exception:
                         pass
 
-    # 为 dirty_log_set 中的日志文件流式提取权威账号身份 (role_id, role_name) 并按需注册（绝不强制切号）
-    log_identities: dict[str, dict[str, str]] = {}
-    for lp in logs:
-        bn = os.path.basename(lp)
-        if bn not in dirty_log_set:
-            continue
-        cached_m = cur_log_meta.get(bn) or {}
-        if not force_rebuild and bn not in changed_logs and "role_id" in cached_m:
-            ident = {
-                "role_id": str(cached_m.get("role_id") or ""),
-                "role_name": str(cached_m.get("role_name") or ""),
-            }
-        else:
-            ident = extract_role_identity_from_log_file(lp)
-            cur_log_meta[bn]["role_id"] = ident["role_id"]
-            cur_log_meta[bn]["role_name"] = ident["role_name"]
-        rid = str(ident.get("role_id") or "").strip()
-        rname = str(ident.get("role_name") or "").strip()
-        if rid and not override_mode:
-            rec = profile_store.record_seen_profile(
-                rid,
-                rname,
-                source="analyzer",
-                base_dir=base_dir,
-                auto_switch=False,
-            )
-            tpid = str(rec.get("profile_id") or profile_store.DEFAULT_PROFILE_ID)
-        elif rid:
-            tpid = profile_store.DEFAULT_PROFILE_ID
-        else:
-            tpid = profile_store.DEFAULT_PROFILE_ID
-        cur_log_meta[bn]["profile_id"] = tpid
-        log_identities[bn] = {"role_id": rid, "role_name": rname, "profile_id": tpid}
+    # 2. 仅对尾部 dirty_log_set 执行逐行流式过滤 + 逐局实时账号身份追踪 + 单局即时归档与分桶落盘（严禁整文件 f.read()）
+    # 彻底解耦“单日志文件仅归属单一账号”假设，支持同客户端进程内多账号切换精确分桶
+    known_role_names: dict[str, str] = {}
+    if not override_mode:
+        for _rid, _entry in (profile_store.load_profiles_state(base_dir=base_dir).get("profiles") or {}).items():
+            if isinstance(_entry, dict):
+                _nm = str(_entry.get("role_name") or "").strip()
+                if _rid and _nm:
+                    known_role_names[str(_rid)] = _nm
 
-    # 2. 仅对尾部 dirty_log_set 执行逐行流式过滤 + 单局即时归档与分桶落盘（严禁整文件 f.read()）
+    def _register_seen_role(rid: str, rname: str) -> str:
+        clean_rid = str(rid or "").strip()
+        clean_rname = str(rname or "").strip()
+        if clean_rid and clean_rname:
+            known_role_names[clean_rid] = clean_rname
+        elif clean_rid and not clean_rname:
+            clean_rname = known_role_names.get(clean_rid, "")
+        if not clean_rid or override_mode:
+            return profile_store.DEFAULT_PROFILE_ID
+        rec = profile_store.record_seen_profile(
+            clean_rid,
+            clean_rname,
+            source="analyzer",
+            base_dir=base_dir,
+            auto_switch=False,
+        )
+        return str(rec.get("profile_id") or profile_store.DEFAULT_PROFILE_ID)
+
     pending_run: dict | None = None
 
     def _flush_pending_run() -> None:
@@ -2046,20 +2043,29 @@ def _extract_all_runs_locked(
             else f"{cur_item['log']}#{cur_item['run_index']}"
         )
         run_id = sanitize_run_id(log_tag)
-        start_ident = log_identities.get(cur_item["log"]) or {}
-        end_ident = log_identities.get(cur_item["end_log"]) or {}
-        run_my_eid = str(start_ident.get("role_id") or end_ident.get("role_id") or "").strip()
-        run_role_name = str(start_ident.get("role_name") or end_ident.get("role_name") or "").strip()
-        target_pid = (
-            profile_store.DEFAULT_PROFILE_ID
-            if override_mode
-            else profile_store.resolve_profile_id_for_role(run_my_eid, base_dir=base_dir)
-        )
+        run_my_eid = str(cur_item.get("role_id") or "").strip()
+        run_role_name = str(cur_item.get("role_name") or known_role_names.get(run_my_eid) or "").strip()
+        if run_my_eid:
+            target_pid = _register_seen_role(run_my_eid, run_role_name)
+        else:
+            target_pid = profile_store.DEFAULT_PROFILE_ID
         bk = _get_bucket(target_pid, ensure_dirs=True)
         bk["touched"] = True
         if run_id in bk["already_kept_ids"]:
             return
         arch_file = os.path.join(bk["arch_dir"], f"{run_id}.json")
+        # 若该局此前因旧版“单文件单账号”被误归档到其他账号桶，主动清理错桶残档，防日后原始日志清理后被兜底召回
+        if not override_mode:
+            for other_bk in buckets.values():
+                if other_bk["pid"] == bk["pid"]:
+                    continue
+                stale_arch = os.path.join(other_bk["arch_dir"], f"{run_id}.json")
+                if os.path.isfile(stale_arch):
+                    try:
+                        os.remove(stale_arch)
+                        other_bk["touched"] = True
+                    except OSError:
+                        pass
         involved_changed = (cur_item["log"] in changed_logs) or (cur_item["end_log"] in changed_logs)
         seg_text = "\n".join(cur_item["chunks"])
         cur_item["chunks"] = []
@@ -2080,7 +2086,10 @@ def _extract_all_runs_locked(
                 if not _is_plausible_archived_run(arch_data):
                     raise ValueError("implausible archived run")
                 # 补齐旧归档中缺失的 my_eid / role_name（不强行重算老局）
-                if run_my_eid and str(arch_data.get("my_eid") or "") != run_my_eid:
+                if run_my_eid and (
+                    str(arch_data.get("my_eid") or "") != run_my_eid
+                    or (run_role_name and not arch_data.get("role_name"))
+                ):
                     arch_data["my_eid"] = run_my_eid
                     if run_role_name and not arch_data.get("role_name"):
                         arch_data["role_name"] = run_role_name
@@ -2142,24 +2151,46 @@ def _extract_all_runs_locked(
         if bn not in dirty_log_set:
             continue
         need_pre = bool(pending_run is not None and not pending_run["has_settled"])
+        file_roles_map: dict[str, str] = {}
         try:
-            for ev in iter_compact_runs_from_log_file(lp, need_prefix=need_pre):
-                if ev[0] == "prefix":
-                    _, prefix_txt, has_cont = ev
+            for ev in iter_compact_runs_from_log_file(lp, need_prefix=need_pre, with_role_identity=True):
+                ev_kind = ev[0]
+                if ev_kind == "roles_summary":
+                    file_roles_map = dict(ev[1] or {})
+                elif ev_kind == "prefix":
+                    _, prefix_txt, has_cont, pre_ident = ev
+                    pre_rid = str((pre_ident or {}).get("role_id") or "").strip()
+                    pre_rname = str((pre_ident or {}).get("role_name") or "").strip()
+                    if pre_rid and pre_rname:
+                        known_role_names[pre_rid] = pre_rname
                     if (
                         prefix_txt
                         and pending_run is not None
                         and not pending_run["has_settled"]
                         and has_cont
                     ):
-                        pending_run["chunks"].append(prefix_txt)
-                        pending_run["end_log"] = bn
-                        if lc.has_education_result(prefix_txt):
-                            pending_run["has_settled"] = True
+                        pend_rid = str(pending_run.get("role_id") or "").strip()
+                        # 若跨文件续玩时前段与后段明确分属不同账号，绝不跨账号错误拼接
+                        if pend_rid and pre_rid and pend_rid != pre_rid:
                             _flush_pending_run()
+                        else:
+                            if not pend_rid and pre_rid:
+                                pending_run["role_id"] = pre_rid
+                            if not pending_run.get("role_name") and pre_rname:
+                                if not pend_rid or pend_rid == pre_rid:
+                                    pending_run["role_name"] = pre_rname
+                            pending_run["chunks"].append(prefix_txt)
+                            pending_run["end_log"] = bn
+                            if lc.has_education_result(prefix_txt):
+                                pending_run["has_settled"] = True
+                                _flush_pending_run()
                 else:
-                    _, run_idx, run_txt = ev
+                    _, run_idx, run_txt, run_ident = ev
                     _flush_pending_run()
+                    run_rid = str((run_ident or {}).get("role_id") or "").strip()
+                    run_rname = str((run_ident or {}).get("role_name") or "").strip()
+                    if run_rid and run_rname:
+                        known_role_names[run_rid] = run_rname
                     is_settled = lc.has_education_result(run_txt)
                     pending_run = {
                         "log": bn,
@@ -2167,11 +2198,39 @@ def _extract_all_runs_locked(
                         "run_index": run_idx,
                         "chunks": [run_txt],
                         "has_settled": is_settled,
+                        "role_id": run_rid,
+                        "role_name": run_rname,
                     }
                     if is_settled:
                         _flush_pending_run()
         except OSError:
             continue
+
+        # 注册该日志中观测到的全部账号身份（不切号），并写入 log_meta 供多账号摘要与增量复用
+        file_pids: list[str] = []
+        last_rid = ""
+        last_rname = ""
+        for rid, rname in file_roles_map.items():
+            clean_rid = str(rid or "").strip()
+            clean_rname = str(rname or "").strip()
+            if not clean_rid:
+                continue
+            tpid = _register_seen_role(clean_rid, clean_rname)
+            if tpid not in file_pids:
+                file_pids.append(tpid)
+            last_rid = clean_rid
+            last_rname = clean_rname or known_role_names.get(clean_rid, "")
+        if not file_pids:
+            file_pids = [profile_store.DEFAULT_PROFILE_ID]
+        cur_log_meta[bn]["role_id"] = last_rid
+        cur_log_meta[bn]["role_name"] = last_rname
+        cur_log_meta[bn]["profile_id"] = file_pids[-1]
+        cur_log_meta[bn]["profile_ids"] = file_pids
+        cur_log_meta[bn]["roles"] = {
+            str(k): str(v or known_role_names.get(str(k), ""))
+            for k, v in file_roles_map.items()
+            if str(k).strip()
+        }
 
     _flush_pending_run()
 
@@ -2193,6 +2252,15 @@ def _extract_all_runs_locked(
                 arch_end_log = str(arch_data.get("end_log") or arch_log)
                 if (arch_log and arch_log in cur_log_names) or (arch_end_log and arch_end_log in cur_log_names):
                     continue
+                if not override_mode:
+                    arch_eid = str(arch_data.get("my_eid") or "").strip()
+                    if arch_eid:
+                        expected_pid = _canonical_bucket_pid(
+                            profile_store.resolve_profile_id_for_role(arch_eid, base_dir=base_dir),
+                            base_dir=base_dir,
+                        )
+                        if expected_pid != bk["pid"]:
+                            continue
                 if not _is_plausible_archived_run(arch_data):
                     continue
                 summ = {
@@ -2261,7 +2329,9 @@ def _extract_all_runs_locked(
             bk_manifest["log_meta"] = cur_log_meta
         else:
             bk_manifest["log_meta"] = {
-                bn: m for bn, m in cur_log_meta.items() if m.get("profile_id") == bk["pid"]
+                bn: m
+                for bn, m in cur_log_meta.items()
+                if m.get("profile_id") == bk["pid"] or bk["pid"] in (m.get("profile_ids") or [])
             }
         bk_manifest["runs_order"] = bk["runs_order"]
         bk_manifest["runs_meta"] = bk["runs_meta"]

@@ -22,6 +22,7 @@ from edu_log_parser import (
     RoleIdentityTracker,
     apply_facility_book_purchase,
     extract_complete_edu_model_token,
+    extract_last_role_identity_before_offset,
     extract_role_identity_from_log_file,
 )
 from edu_state_machine import apply_load_story_event
@@ -431,7 +432,7 @@ class LiveLogMirror:
         self.recent_events.clear()
         start_off = self._find_fast_replay_offset(latest)
         if start_off > 0:
-            head_ident = extract_role_identity_from_log_file(latest, max_lines=12000)
+            head_ident = extract_last_role_identity_before_offset(latest, start_off)
             head_rid = str(head_ident.get("role_id") or "").strip()
             if head_rid:
                 head_rname = str(head_ident.get("role_name") or "").strip()

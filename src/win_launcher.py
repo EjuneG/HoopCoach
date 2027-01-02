@@ -697,6 +697,8 @@ class LQSNCoachDesktopApp:
             )
         self.hud.on_diegetic_changed_cb = self._on_hud_diegetic_synced
         self.hud.on_positions_changed_cb = self._on_hud_positions_synced
+        self.hud.on_pregame_pos_cycle_cb = lambda cid: self._on_hud_pregame_pos_changed(cid, reset=False)
+        self.hud.on_pregame_pos_reset_cb = lambda cid: self._on_hud_pregame_pos_changed(cid, reset=True)
         self.var_diegetic_mode.set("diegetic" if self.hud.diegetic_mode else "compact")
         self._sync_mode_segment_styles(animate=False)
         self._sync_skill_mode_segment_styles(animate=False)
@@ -7219,6 +7221,34 @@ class LQSNCoachDesktopApp:
             if hasattr(self.hud, "_last_pregame_card"):
                 self.hud._last_pregame_card = None
 
+    def _get_pregame_target_pos_for_char(self, char_id: Any) -> str:
+        try:
+            cid = int(char_id or 0)
+        except (TypeError, ValueError):
+            return ""
+        if cid <= 0:
+            return ""
+        try:
+            chars, _r, _rel, _ent = self._get_note_static_db()
+            cobj = chars.get(cid, {}) if isinstance(chars, dict) else {}
+            native_p = note_advisor.normalize_pos_code(cobj.get("best_pos") or "")
+            return note_advisor.get_char_pregame_target_pos(cid, native_p)
+        except Exception:
+            return ""
+
+    def _on_hud_pregame_pos_changed(self, char_id: int, *, reset: bool = False) -> None:
+        try:
+            chars, _r, _rel, _ent = self._get_note_static_db()
+            cobj = chars.get(int(char_id), {}) if isinstance(chars, dict) else {}
+            native_p = note_advisor.normalize_pos_code(cobj.get("best_pos") or "")
+            if reset:
+                note_advisor.set_char_pregame_target_pos(int(char_id), "", native_p)
+            else:
+                note_advisor.cycle_char_pregame_target_pos(int(char_id), native_p, step=1)
+            self._render_current_state(force=True)
+        except Exception as exc:
+            self._record_runtime_error("选人转位切换", exc)
+
     def _render_current_state(self, force: bool = False) -> None:
         if not self.mirror:
             return
@@ -7345,6 +7375,7 @@ class LQSNCoachDesktopApp:
                 bool((state.get("story_visual_ocr") or {}).get("ok")),
             ) if isinstance(state.get("story_visual_ocr"), dict) else None,
             state.get("pre_edu_char_id"),
+            self._get_pregame_target_pos_for_char(state.get("pre_edu_char_id")) if mode == "initactor" else "",
             state.get("main_char_id"),
             tuple(sorted(int(c) for c in (state.get("teammate_char_ids") or []) if c)),
             skill_sig,
@@ -7452,6 +7483,7 @@ class LQSNCoachDesktopApp:
                     }
                 except Exception:
                     sd_kwargs = {}
+                pre_target_pos = self._get_pregame_target_pos_for_char(pre_cid)
                 adv = lc.recommend_notes_for_character(
                     pre_cid,
                     chars,
@@ -7459,6 +7491,7 @@ class LQSNCoachDesktopApp:
                     rel_scores,
                     pool,
                     plan_mode=self.hud_cfg.get("skill_mode", "score"),
+                    target_pos=pre_target_pos,
                     borrow_quota=borrow_quota,
                     **sd_kwargs,
                 )
