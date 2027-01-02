@@ -305,7 +305,8 @@ const OVERLAY_SET_INGEST_KEYS = new Set([
   "notes",
   "min_client_version",
 ]);
-const OVERLAY_STORE_BUCKETS = new Set(["blizzard", "ch5"]);
+const OVERLAY_STORE_BUCKETS = new Set(["blizzard", "ch5", "other"]);
+const OVERLAY_VERIFIED_OVERRIDE_CHAPTERS = new Set(["blizzard", "ch5"]);
 const OVERLAY_STORE_ITEM_KEYS = new Set([
   "name",
   "cat",
@@ -2420,12 +2421,14 @@ function validateOverlayStoreItems(rawStoreItems) {
     }
   }
   const cleanStoreItems = { blizzard: {}, ch5: {} };
-  for (const bucketName of ["blizzard", "ch5"]) {
+  for (const bucketName of ["blizzard", "ch5", "other"]) {
     if (rawStoreItems[bucketName] === undefined) continue;
     const bucket = rawStoreItems[bucketName];
     if (!isPlainObject(bucket)) {
       return { ok: false, error: `invalid_store_bucket:${bucketName}` };
     }
+    const targetBucket =
+      bucketName === "blizzard" || bucketName === "ch5" ? cleanStoreItems[bucketName] : {};
     for (const itemKey of Object.keys(bucket)) {
       if (!NUMERIC_ID_RE.test(itemKey)) {
         return { ok: false, error: `invalid_store_item_id:${itemKey}` };
@@ -2434,7 +2437,10 @@ function validateOverlayStoreItems(rawStoreItems) {
       if (!checked.ok) {
         return checked;
       }
-      cleanStoreItems[bucketName][itemKey] = checked.value;
+      targetBucket[itemKey] = checked.value;
+    }
+    if (bucketName === "other" && Object.keys(targetBucket).length > 0) {
+      cleanStoreItems.other = targetBucket;
     }
   }
   return { ok: true, value: cleanStoreItems };
@@ -2610,12 +2616,14 @@ function validateOverlayGashaSpecs(rawSpecs) {
     }
   }
   const cleanSpecs = { blizzard: {}, ch5: {} };
-  for (const bucketName of ["blizzard", "ch5"]) {
+  for (const bucketName of ["blizzard", "ch5", "other"]) {
     if (rawSpecs[bucketName] === undefined) continue;
     const bucket = rawSpecs[bucketName];
     if (!isPlainObject(bucket)) {
       return { ok: false, error: `invalid_gasha_specs_bucket:${bucketName}` };
     }
+    const targetBucket =
+      bucketName === "blizzard" || bucketName === "ch5" ? cleanSpecs[bucketName] : {};
     for (const itemKey of Object.keys(bucket)) {
       if (bucketName === "blizzard") {
         if (!BLIZZARD_GASHA_KEY_RE.test(itemKey)) {
@@ -2630,7 +2638,10 @@ function validateOverlayGashaSpecs(rawSpecs) {
       if (!checked.ok) {
         return checked;
       }
-      cleanSpecs[bucketName][itemKey] = checked.value;
+      targetBucket[itemKey] = checked.value;
+    }
+    if (bucketName === "other" && Object.keys(targetBucket).length > 0) {
+      cleanSpecs.other = targetBucket;
     }
   }
   return { ok: true, value: cleanSpecs };
@@ -3048,7 +3059,7 @@ function validateOverlayVerifiedOverrides(rawOverrides) {
     if (bucketName === "store_items" || bucketName === "gasha_specs") {
       const cleanSub = {};
       for (const fam of Object.keys(bVal)) {
-        if (!OVERLAY_STORE_BUCKETS.has(fam)) {
+        if (!OVERLAY_VERIFIED_OVERRIDE_CHAPTERS.has(fam)) {
           return { ok: false, error: `unknown_verified_override_fam:${fam}` };
         }
         const famMap = bVal[fam];

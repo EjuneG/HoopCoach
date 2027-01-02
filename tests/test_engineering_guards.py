@@ -1054,6 +1054,69 @@ class TestEngineeringGuards(unittest.TestCase):
                 f"docs/cloud-datapack-and-worker.md 漏记以下 D1 表: {missing_tables}",
             )
 
+    def test_crowd_dict_worker_whitelist_zero_drift(self):
+        """防双端漂移守卫：校验 src/crowd_dict.py 与 Worker index.js 全部白名单集合字节级对齐。"""
+        worker_path = next(
+            (
+                p
+                for p in (
+                    os.path.join(ROOT_DIR, "packaging", "worker", "index.js"),
+                    os.path.join(ROOT_DIR, "worker", "index.js"),
+                )
+                if os.path.isfile(p)
+            ),
+            None,
+        )
+        if not worker_path:
+            self.skipTest("当前环境不含 Worker 源码 (packaging/worker/index.js 或 worker/index.js)")
+
+        import re
+        import crowd_dict as cd
+
+        with open(worker_path, "r", encoding="utf-8") as f:
+            wk_text = f.read()
+
+        def _extract_js_set(const_name: str) -> set[str]:
+            m = re.search(rf"const\s+{re.escape(const_name)}\s*=\s*new\s+Set\(\[(.*?)\]\);", wk_text, re.S)
+            self.assertIsNotNone(m, f"Worker 源码缺少集合常量 {const_name}")
+            body = m.group(1)
+            vals = set(re.findall(r'"([^"]*)"', body))
+            for spread_name in re.findall(r"\.\.\.([A-Z0-9_]+)", body):
+                vals |= _extract_js_set(spread_name)
+            return vals
+
+        parity_pairs = [
+            ("OBSERVE_KINDS", set(cd.OBSERVE_KINDS), "OBSERVE_KINDS"),
+            ("CHAPTER_FAMILIES", set(cd.CHAPTER_FAMILIES), "CHAPTER_FAMILIES"),
+            ("OVERLAY_STORE_BUCKETS", set(cd.CHAPTER_FAMILIES), "OVERLAY_STORE_BUCKETS"),
+            ("CLEAN_GRADES", set(cd.CLEAN_GRADES), "CLEAN_GRADES"),
+            ("STORE_OVERLAY_ALLOWED_KEYS", set(cd.STORE_OVERLAY_ALLOWED_KEYS), "OVERLAY_STORE_ITEM_KEYS"),
+            ("STORE_OVERLAY_ALLOWED_CATS", set(cd.STORE_OVERLAY_ALLOWED_CATS), "OVERLAY_STORE_CATS"),
+            ("STORE_OVERLAY_ALLOWED_MODES", set(cd.STORE_OVERLAY_ALLOWED_MODES), "OVERLAY_STORE_MODES"),
+            ("STORE_OVERLAY_ALLOWED_TIERS", set(cd.STORE_OVERLAY_ALLOWED_TIERS), "OVERLAY_STORE_TIERS"),
+            ("GASHA_OVERLAY_ALLOWED_KEYS", set(cd.GASHA_OVERLAY_ALLOWED_KEYS), "OVERLAY_GASHA_ITEM_KEYS"),
+            ("GASHA_SPEC_ALLOWED_KEYS", set(cd.GASHA_SPEC_ALLOWED_KEYS), "OVERLAY_GASHA_SPEC_KEYS"),
+            ("GASHA_TIER_COLORS", set(cd.GASHA_TIER_COLORS), "OVERLAY_TIER_COLORS"),
+            ("EVENT_CHOICE_ALLOWED_KEYS", set(cd.EVENT_CHOICE_ALLOWED_KEYS), "OVERLAY_EVENT_CHOICE_KEYS"),
+            ("EVENT_BRANCH_ALLOWED_KEYS", set(cd.EVENT_BRANCH_ALLOWED_KEYS), "OVERLAY_EVENT_BRANCH_KEYS"),
+            ("WISH_TASK_ALLOWED_KEYS", set(cd.WISH_TASK_ALLOWED_KEYS), "OVERLAY_WISH_TASK_KEYS"),
+            ("WISH_TASK_KINDS", set(cd.WISH_TASK_KINDS), "WISH_TASK_KINDS"),
+            ("WISH_GUIDE_ALLOWED_KEYS", set(cd.WISH_GUIDE_ALLOWED_KEYS), "OVERLAY_WISH_GUIDE_KEYS"),
+            ("SKILL_OVERLAY_ALLOWED_KEYS", set(cd.SKILL_OVERLAY_ALLOWED_KEYS), "OVERLAY_SKILL_OVERRIDE_KEYS"),
+            ("VERIFIED_OVERRIDE_BUCKETS", set(cd.VERIFIED_OVERRIDE_BUCKETS), "OVERLAY_VERIFIED_OVERRIDE_BUCKETS"),
+            ("OBSERVE_PAYLOAD_ALLOWED_KEYS", set(cd.OBSERVE_PAYLOAD_ALLOWED_KEYS), "OBSERVE_PAYLOAD_ALLOWED_KEYS"),
+            ("OVERLAY_PUT_KEYS", set(cd.build_empty_overlay().keys()), "OVERLAY_PUT_KEYS"),
+            ("OVERLAY_VERIFIED_OVERRIDE_CHAPTERS", {"blizzard", "ch5"}, "OVERLAY_VERIFIED_OVERRIDE_CHAPTERS"),
+        ]
+        for label, py_set, js_name in parity_pairs:
+            js_set = _extract_js_set(js_name)
+            self.assertEqual(
+                py_set,
+                js_set,
+                f"Python({label}) 与 Worker({js_name}) 白名单漂移: "
+                f"py-js={sorted(py_set - js_set)}, js-py={sorted(js_set - py_set)}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

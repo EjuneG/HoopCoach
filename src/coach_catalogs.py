@@ -4008,10 +4008,10 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "gold_gain": 20,
         "is_free_gift": True,
         "uses_store_ppa": True,
-        "ppa_bucket": 4,  # R10实机+20(+2)=10%吃4/5桶，待跨局复核4与5分流
+        "ppa_bucket": 4,  # 金框，2027-01-03实机+20(+2)@sPPA[4]=10%及全盘4/5桶恒同锁定金桶4
         "tier": "T0",
         "verified_from_log": True,
-        "desc": "🎁随机一个属性+20，零用钱+20（无划线原价故orig_price=0，吃商店PPA；R10实机+20(+2)=10%吃4/5桶，待跨局复核4与5分流）",
+        "desc": "🎁随机一个属性+20，零用钱+20（无划线原价故orig_price=0，金框吃商店PPA[4]；2027-01-03实机实锤可被羽田升阶20→30，属性吃sPPA[4]+eff66实收floor(30×1.35)=+40、零用钱仅吃eff66不吃sPPA实收floor(30×1.25)=+37零误差）",
     },
     31212: {
         "name": "巧克力夹心薄饼",

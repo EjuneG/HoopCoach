@@ -2345,6 +2345,137 @@ try {
     assert.match(jsSha, /^[0-9a-f]{64}$/);
   }
 
+  // ==========================================================================
+  // 14. 未来新剧本 "other" 桶：非空透传/set_ingest 保留、空桶省略与 verified_overrides 隔离
+  // ==========================================================================
+  {
+    const db = createMockD1();
+    const env = { STATS_DB: db, STATS_KEY: "other-bucket-admin-key" };
+
+    // 14.1 PUT 包含非空 store_items.other 与 gasha_specs.other
+    const rPutOther = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "other-bucket-admin-key" },
+        body: JSON.stringify({
+          schema: 1,
+          dict_version: "2027-01-04.1",
+          ingest_enabled: true,
+          notes: "future chapter other bucket",
+          store_items: {
+            blizzard: {},
+            ch5: {},
+            other: {
+              "41001": { name: "新赛季能量棒", cat: "stamina", orig_price: 40, ps: 35, max_ps: 35 },
+            },
+          },
+          blizzard_gashapon: {},
+          gasha_specs: {
+            blizzard: {},
+            ch5: {},
+            other: {
+              "42001": {
+                name: "新赛季神秘蛋",
+                short: "投射+60",
+                tier_color: "gold",
+                orig_price: 80,
+                stat: 101,
+                per_stat_gain: 60,
+              },
+            },
+          },
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rPutOther.status, 200);
+    const dGetOther = await (
+      await worker.fetch(new Request("https://worker.test/api/dict/overlay.json", { method: "GET" }), env, {})
+    ).json();
+    assert.equal(dGetOther.store_items.other["41001"].ps, 35);
+    assert.equal(dGetOther.gasha_specs.other["42001"].per_stat_gain, 60);
+
+    // 14.2 set_ingest 远程开关必须完整保留已有 non-empty other 桶
+    const rToggle = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "other-bucket-admin-key" },
+        body: JSON.stringify({
+          action: "set_ingest",
+          ingest_enabled: false,
+          dict_version: "2027-01-04.2",
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rToggle.status, 200);
+    const dAfterToggle = await (
+      await worker.fetch(new Request("https://worker.test/api/dict/overlay.json", { method: "GET" }), env, {})
+    ).json();
+    assert.equal(dAfterToggle.ingest_enabled, false);
+    assert.equal(dAfterToggle.store_items.other["41001"].name, "新赛季能量棒");
+    assert.equal(dAfterToggle.gasha_specs.other["42001"].name, "新赛季神秘蛋");
+
+    // 14.3 传入空 other: {} 时省略键，保持老客户端零破坏兼容
+    const rEmptyOther = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "other-bucket-admin-key" },
+        body: JSON.stringify({
+          schema: 1,
+          dict_version: "2027-01-04.3",
+          ingest_enabled: true,
+          store_items: { blizzard: {}, ch5: {}, other: {} },
+          blizzard_gashapon: {},
+          gasha_specs: { blizzard: {}, ch5: {}, other: {} },
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rEmptyOther.status, 200);
+    const dEmptyOther = await (
+      await worker.fetch(new Request("https://worker.test/api/dict/overlay.json", { method: "GET" }), env, {})
+    ).json();
+    assert.equal("other" in dEmptyOther.store_items, false);
+    assert.equal("other" in dEmptyOther.gasha_specs, false);
+
+    // 14.4 verified_overrides 仅允许 blizzard/ch5（与 v0.38.0 客户端对齐）
+    const rBadVo = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-Stats-Key": "other-bucket-admin-key" },
+        body: JSON.stringify({
+          schema: 1,
+          dict_version: "2027-01-04.4",
+          ingest_enabled: true,
+          store_items: { blizzard: {}, ch5: {} },
+          blizzard_gashapon: {},
+          verified_overrides: {
+            store_items: {
+              other: {
+                "41001": {
+                  name: "非法勘误",
+                  cat: "stamina",
+                  orig_price: 40,
+                  ps: 30,
+                  max_client_version: "0.38.0",
+                },
+              },
+            },
+          },
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rBadVo.status, 400);
+    const dBadVo = await rBadVo.json();
+    assert.equal(dBadVo.error, "unknown_verified_override_fam:other");
+  }
+
   console.log("WORKER_CROWD_DICT_V1_OK");
 } finally {
   Date.now = origDateNow;
