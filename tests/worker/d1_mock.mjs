@@ -12,6 +12,7 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
   const dictObservations = [];
   const dictObsUniqueKeys = new Set();
   const dictOverlays = new Map();
+  const skillChoiceStats = new Map();
   const seenSql = [];
   let nextDictObsId = 1;
 
@@ -137,6 +138,55 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
     return rows.map((r) => ({ ...r }));
   }
 
+  function querySkillChoiceStats(sql, args) {
+    let rows = Array.from(skillChoiceStats.values());
+    const whereMatch = sql.match(/\bWHERE\b([\s\S]*?)(?:\bGROUP BY\b|\bORDER BY\b|\bLIMIT\b|$)/i);
+    const whereSql = whereMatch ? whereMatch[1] : "";
+
+    const dayGeMatch = whereSql.match(/day >= \?(\d+)/);
+    if (dayGeMatch) {
+      const minDay = String(args[Number(dayGeMatch[1]) - 1] ?? "");
+      rows = rows.filter((r) => String(r.day) >= minDay);
+    }
+    const modeMatch = whereSql.match(/skill_mode = \?(\d+)/);
+    if (modeMatch) {
+      const mode = String(args[Number(modeMatch[1]) - 1] ?? "");
+      rows = rows.filter((r) => String(r.skill_mode) === mode);
+    }
+    const charMatch = whereSql.match(/char_id = \?(\d+)/);
+    if (charMatch) {
+      const cid = Number(args[Number(charMatch[1]) - 1] ?? 0);
+      rows = rows.filter((r) => Number(r.char_id) === cid);
+    }
+
+    if (sql.includes("GROUP BY char_id, skill_id, skill_mode, style_key")) {
+      const groups = new Map();
+      for (const r of rows) {
+        const gKey = `${r.char_id}\0${r.skill_id}\0${r.skill_mode}\0${r.style_key}`;
+        let g = groups.get(gKey);
+        if (!g) {
+          g = {
+            char_id: r.char_id,
+            skill_id: r.skill_id,
+            skill_mode: r.skill_mode,
+            style_key: r.style_key,
+            shown_cnt: 0,
+            picked_cnt: 0,
+            override_picked_cnt: 0,
+            latest_day: r.day,
+          };
+          groups.set(gKey, g);
+        }
+        g.shown_cnt += Number(r.shown_cnt || 0);
+        g.picked_cnt += Number(r.picked_cnt || 0);
+        g.override_picked_cnt += Number(r.override_picked_cnt || 0);
+        if (String(r.day) > String(g.latest_day)) g.latest_day = r.day;
+      }
+      return Array.from(groups.values());
+    }
+    return rows.map((r) => ({ ...r }));
+  }
+
   function makeStatement(sql) {
     const norm = String(sql).replace(/\s+/g, " ").trim();
     seenSql.push(norm);
@@ -170,6 +220,9 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
         if (this._sql.startsWith("SELECT") && this._sql.includes("FROM dict_overlays")) {
           const rows = Array.from(dictOverlays.values()).map((r) => ({ ...r }));
           return { results: rows };
+        }
+        if (this._sql.startsWith("SELECT") && this._sql.includes("FROM skill_choice_stats")) {
+          return { results: querySkillChoiceStats(this._sql, this._args) };
         }
         return { results: [] };
       },
@@ -330,6 +383,43 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
           return { success: true, meta: { changes: 1 } };
         }
 
+        // --- skill_choice_stats ---
+        if (this._sql.startsWith("INSERT INTO skill_choice_stats")) {
+          const [day, app_version, char_id, skill_id, skill_mode, style_key, shown_inc, picked_inc, override_inc] =
+            this._args;
+          const pk = [day, app_version, char_id, skill_id, skill_mode, style_key].join("\0");
+          const prev = skillChoiceStats.get(pk);
+          if (prev) {
+            prev.shown_cnt += Number(shown_inc || 0);
+            prev.picked_cnt += Number(picked_inc || 0);
+            prev.override_picked_cnt += Number(override_inc || 0);
+          } else {
+            skillChoiceStats.set(pk, {
+              day: String(day),
+              app_version: String(app_version),
+              char_id: Number(char_id),
+              skill_id: Number(skill_id),
+              skill_mode: String(skill_mode),
+              style_key: String(style_key),
+              shown_cnt: Number(shown_inc || 0),
+              picked_cnt: Number(picked_inc || 0),
+              override_picked_cnt: Number(override_inc || 0),
+            });
+          }
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (this._sql.startsWith("DELETE FROM skill_choice_stats WHERE day <")) {
+          const [cutoff] = this._args;
+          let removed = 0;
+          for (const [k, v] of skillChoiceStats.entries()) {
+            if (String(v.day) < String(cutoff)) {
+              skillChoiceStats.delete(k);
+              removed += 1;
+            }
+          }
+          return { success: true, meta: { changes: removed } };
+        }
+
         return { success: true, meta: { changes: 0 } };
       },
     };
@@ -341,6 +431,7 @@ export function createMockD1({ failImageInsert = false, failStats = false } = {}
     feedbackImages,
     dictObservations,
     dictOverlays,
+    skillChoiceStats,
     seenSql,
     prepare(sql) {
       return makeStatement(sql);

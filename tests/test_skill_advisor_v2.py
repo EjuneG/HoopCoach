@@ -1010,6 +1010,79 @@ class TestSkillCatalogCoverageAndSlotGuard(unittest.TestCase):
         self.assertFalse(res_mochizuki_near["active"])
         self.assertLess(res_mochizuki_near["score"], 0.0)
 
+    def test_xiya_dali_qiangduan_real_card_style_and_overlay_hotfix(self):
+        """2027-01-02 实机截图回归：希雅(1046) 拿【力】大力抢断(210029, 防70%+弹30%)绝不得标错配慎选，
+        且未实锤三色的防守动作卡(210279 强力盯防)优雅降级中性；同时验证云端 skill_overrides 热更补丁与 disable_mismatch 熔断。"""
+        e29 = sa.get_base_skill_entry(210029)
+        self.assertIsNotNone(e29)
+        self.assertEqual(e29.get("card_style"), "力量")
+        self.assertEqual(e29.get("action_attr_weights"), {"防守": 70, "弹跳": 30})
+
+        # 1) 希雅(1046, 防守者+得分手, 力78%/速11%/技11%) 面对 [后段稳固 210418, 大力抢断 210029, 稳步精进 210288]
+        res = sa.evaluate_skill_choices(
+            1046,
+            [{"skill_id": 210418}, {"skill_id": 210029}, {"skill_id": 210288}],
+            skill_mode="combat",
+        )
+        by_id = {r["skill_id"]: r for r in res}
+        self.assertEqual(by_id[210418]["rank"], 1)
+        self.assertEqual(by_id[210418]["style_key"], "best")
+        self.assertEqual(by_id[210029]["offense_fit"], "neutral")
+        self.assertNotEqual(by_id[210029]["style_key"], "mismatch")
+        self.assertNotIn("错配", by_id[210029]["badge_text"])
+
+        # 2) 已实锤【速】防卡 210028 快速盯防（色=速度11% 且 动作盯防=技巧11% 均 <18%）对希雅仍正确标错配
+        res_bad = sa.evaluate_skill_choices(
+            1046,
+            [{"skill_id": 210418}, {"skill_id": 210028}],
+            skill_mode="combat",
+        )
+        by_bad = {r["skill_id"]: r for r in res_bad}
+        self.assertEqual(by_bad[210028]["offense_fit"], "mismatch")
+        self.assertEqual(by_bad[210028]["style_key"], "mismatch")
+        self.assertIn("属性不符[速度防卡]", by_bad[210028]["reason"])
+
+        # 3) 未实锤 card_style 的防守动作卡 210279 强力盯防 -> 优雅降级中性，绝不按动作名盲猜标错配
+        e279 = sa.get_base_skill_entry(210279)
+        self.assertFalse(e279.get("card_style"))
+        res_unverified = sa.evaluate_skill_choices(
+            1046,
+            [{"skill_id": 210418}, {"skill_id": 210279}],
+            skill_mode="combat",
+        )
+        by_unv = {r["skill_id"]: r for r in res_unverified}
+        self.assertEqual(by_unv[210279]["offense_fit"], "neutral")
+        self.assertNotEqual(by_unv[210279]["style_key"], "mismatch")
+
+        # 4) 云端 Data Pack skill_overrides 热更补丁：disable_mismatch 紧急熔断 + 免发 EXE 热补新技能 ID
+        fake_overlay = {
+            210028: {"disable_mismatch": True, "notes": "紧急热修熔断"},
+            299991: {
+                "name": "雪原秘技",
+                "rarity": "金",
+                "quality": 2,
+                "role_tag": "通用",
+                "desc": "云端热补新技能测试",
+            },
+        }
+        prev_provider = sa._OVERLAY_SKILL_PROVIDER
+        try:
+            sa.register_overlay_skill_provider(lambda sid: fake_overlay.get(int(sid)))
+            res_hotfix = sa.evaluate_skill_choices(
+                1046,
+                [{"skill_id": 210418}, {"skill_id": 210028}, {"skill_id": 299991}],
+                skill_mode="combat",
+            )
+            by_hf = {r["skill_id"]: r for r in res_hotfix}
+            self.assertEqual(by_hf[210028]["offense_fit"], "neutral")
+            self.assertNotEqual(by_hf[210028]["style_key"], "mismatch")
+            self.assertFalse(by_hf[299991]["is_unknown"])
+            self.assertFalse(by_hf[299991]["slot_uncertain"])
+            self.assertEqual(by_hf[299991]["skill_name"], "雪原秘技")
+            self.assertEqual(by_hf[299991]["rarity"], "金")
+        finally:
+            sa.register_overlay_skill_provider(prev_provider)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,7 +61,7 @@ const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9
 const APP_VERSION_RE = /^v?([0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,3}(?:[-+][A-Za-z0-9._-]{1,24})?)$/;
 const DICT_VERSION_RE = /^[A-Za-z0-9._-]{1,32}$/;
 const DEVICE_HASH_RE = /^[0-9a-f]{16}$/;
-const OBS_KEY_RE = /^(?:store|gasha|event|state|equip|wish|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}(?:_[0-9]{1,4})?$/;
+const OBS_KEY_RE = /^(?:store|gasha|event|state|equip|wish|skill|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}(?:_[0-9]{1,12})?$/;
 const SIG_STR_RE = /^[A-Za-z0-9+/=._:-]{0,256}$/;
 const NUMERIC_ID_RE = /^[1-9][0-9]{0,8}$/;
 const BLIZZARD_GASHA_KEY_RE = /^3[0-9]{4}$/;
@@ -85,6 +85,7 @@ const OBSERVE_KINDS = new Set([
   "gasha_card",
   "event_branch_diff",
   "wish_task_obs",
+  "skill_choice",
 ]);
 const CHAPTER_FAMILIES = new Set(["blizzard", "ch5", "other"]);
 const CLEAN_GRADES = new Set(["gold", "silver", "info_only"]);
@@ -96,7 +97,14 @@ const OBSERVE_MAP_KEYS = new Set([
   "reward_prop_deltas",
   "reward_prop_max_deltas",
 ]);
-const OBSERVE_INT_ARRAY_KEYS = new Set(["states_added", "trans_id_list", "reward_states_added"]);
+const OBSERVE_INT_ARRAY_KEYS = new Set([
+  "states_added",
+  "trans_id_list",
+  "reward_states_added",
+  "cand_skill_ids",
+  "cand_mismatch_ids",
+  "cand_warn_ids",
+]);
 const OBSERVE_STATS_LIST_KEYS = new Set(["stats"]);
 const OBSERVE_BOOL_KEYS = new Set([
   "price_clean",
@@ -112,6 +120,7 @@ const OBSERVE_BOOL_KEYS = new Set([
   "drain_all_ps",
   "no_drain_ps",
   "atomic_clean",
+  "is_override",
 ]);
 const OBSERVE_INT_KEYS = new Set([
   "item_id",
@@ -170,7 +179,12 @@ const OBSERVE_INT_KEYS = new Set([
   "inferred_stat_id",
   "reward_ps_delta",
   "reward_gold_delta",
+  "picked_skill_id",
+  "picked_rank",
+  "top1_skill_id",
 ]);
+const SKILL_CHOICE_MODES = new Set(["score", "combat"]);
+const SKILL_CHOICE_STYLE_KEYS = new Set(["best", "second", "mismatch", "warn", "dup", "unknown"]);
 const OBSERVE_ENTITY_KINDS = new Set(["event", "state", "equip"]);
 const WISH_TASK_KINDS = new Set([
   "gold_hold",
@@ -201,6 +215,9 @@ const OBSERVE_PAYLOAD_ALLOWED_KEYS = new Set([
   "card_desc",
   "obs_phase",
   "inferred_kind",
+  "skill_mode",
+  "picked_style_key",
+  "top1_style_key",
   ...OBSERVE_FREE_TEXT_KEYS,
 ]);
 const DICT_SENSITIVE_PATTERNS = [
@@ -274,6 +291,7 @@ const OVERLAY_PUT_KEYS = new Set([
   "event_choices",
   "wish_tasks",
   "wish_guides",
+  "skill_overrides",
   "verified_overrides",
   "sha256",
   "published_at",
@@ -375,6 +393,38 @@ const OVERLAY_WISH_TASK_KEYS = new Set([
   "short",
 ]);
 const OVERLAY_WISH_GUIDE_KEYS = new Set(["wish_name", "headline", "short", "trigger_views"]);
+const OVERLAY_SKILL_OVERRIDE_KEYS = new Set([
+  "name",
+  "rarity",
+  "quality",
+  "role_tag",
+  "desc",
+  "short_desc",
+  "is_action_card",
+  "card_style",
+  "preferred_style",
+  "preferred_roles",
+  "required_positions",
+  "bonus_positions",
+  "preferred_attrs",
+  "action_attr_weights",
+  "skill_trigger_domain",
+  "stance_zone",
+  "shot_actions",
+  "rank",
+  "pt_cost",
+  "disable_mismatch",
+  "notes",
+]);
+const OVERLAY_SKILL_RARITIES = new Set(["彩", "金", "蓝", "银", "白"]);
+const OVERLAY_SKILL_ROLE_TAGS = new Set(["通用", "得分手", "组织者", "防守者", "篮板手"]);
+const OVERLAY_SKILL_DUTY_ROLES = new Set(["得分手", "组织者", "防守者", "篮板手"]);
+const OVERLAY_SKILL_STYLES = new Set(["", "速度", "力量", "技巧"]);
+const OVERLAY_SKILL_POSITIONS = new Set(["PG", "SG", "SF", "PF", "C"]);
+const OVERLAY_SKILL_ATTRS = new Set(["投射", "弹跳", "防守", "体能", "运控", "意识"]);
+const OVERLAY_SKILL_DOMAINS = new Set(["", "stance_zone", "shot_action", "defense_action", "defense_counter"]);
+const OVERLAY_SKILL_STANCE_ZONES = new Set(["", "near", "mid", "far"]);
+const OVERLAY_SKILL_SHOT_ACTIONS = new Set(["dunk", "layup", "mid_shot", "three", "drive"]);
 const OVERLAY_VERIFIED_OVERRIDE_BUCKETS = new Set([
   "store_items",
   "gasha_specs",
@@ -384,6 +434,7 @@ const OVERLAY_VERIFIED_OVERRIDE_BUCKETS = new Set([
 const MAX_OVERLAY_EVENT_CHOICES = 500;
 const MAX_OVERLAY_WISH_TASKS = 300;
 const MAX_OVERLAY_WISH_GUIDES = 200;
+const MAX_OVERLAY_SKILL_OVERRIDES = 300;
 const MAX_OVERLAY_VERIFIED_OVERRIDES_PER_BUCKET = 100;
 
 const DEFAULT_SITE_ORIGINS = [
@@ -1777,6 +1828,30 @@ export function canonicalizeJsonValue(val) {
   return val;
 }
 
+export function stringifyCanonicalJson(val) {
+  if (val === null || typeof val !== "object") {
+    return JSON.stringify(val);
+  }
+  if (Array.isArray(val)) {
+    return (
+      "[" +
+      val
+        .map((item) => (item === undefined || typeof item === "function" || typeof item === "symbol" ? "null" : stringifyCanonicalJson(item)))
+        .join(",") +
+      "]"
+    );
+  }
+  if (isPlainObject(val)) {
+    // 严格按 UTF-16/codepoint 字典序拼接，彻底规避 V8 JSON.stringify 将纯整数字符串键按数值升序重排
+    // （否则多位数事件/商品 ID 如 "81074" 与 "31003014" 会与 Python json.dumps(sort_keys=True) 产生 SHA-256 漂移）
+    const keys = Object.keys(val)
+      .filter((k) => val[k] !== undefined && typeof val[k] !== "function" && typeof val[k] !== "symbol")
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return "{" + keys.map((k) => `${JSON.stringify(k)}:${stringifyCanonicalJson(val[k])}`).join(",") + "}";
+  }
+  return JSON.stringify(val);
+}
+
 export function canonicalOverlayJson(overlay) {
   const copy = {};
   if (isPlainObject(overlay)) {
@@ -1786,7 +1861,7 @@ export function canonicalOverlayJson(overlay) {
       }
     }
   }
-  return JSON.stringify(canonicalizeJsonValue(copy));
+  return stringifyCanonicalJson(copy);
 }
 
 export async function computeOverlaySha256(overlay) {
@@ -1951,6 +2026,7 @@ async function buildDefaultEmptyOverlay() {
     event_choices: {},
     wish_tasks: {},
     wish_guides: {},
+    skill_overrides: {},
     verified_overrides: {},
   };
   const sha256 = await computeOverlaySha256(base);
@@ -2049,6 +2125,18 @@ function validateObservePayloadField(key, val) {
   if (key === "inferred_kind") {
     if (typeof val !== "string" || !WISH_TASK_OBS_INFERRED_KINDS.has(val)) {
       return "payload_invalid_inferred_kind";
+    }
+    return null;
+  }
+  if (key === "skill_mode") {
+    if (typeof val !== "string" || !SKILL_CHOICE_MODES.has(val)) {
+      return "payload_invalid_skill_mode";
+    }
+    return null;
+  }
+  if (key === "picked_style_key" || key === "top1_style_key") {
+    if (typeof val !== "string" || !SKILL_CHOICE_STYLE_KEYS.has(val)) {
+      return `payload_invalid_${key}`;
     }
     return null;
   }
@@ -2762,6 +2850,158 @@ function validateOverlayWishGuides(rawGuides) {
   return { ok: true, value: clean };
 }
 
+function validateSkillOverrideEntry(rawEntry) {
+  if (!isPlainObject(rawEntry) || Object.keys(rawEntry).length === 0) {
+    return { ok: false, error: "invalid_skill_override_entry" };
+  }
+  for (const k of Object.keys(rawEntry)) {
+    if (!OVERLAY_SKILL_OVERRIDE_KEYS.has(k)) {
+      return { ok: false, error: `unknown_skill_override_key:${k}` };
+    }
+  }
+  const clean = {};
+  if (rawEntry.name !== undefined && rawEntry.name !== null) {
+    if (typeof rawEntry.name !== "string" || !rawEntry.name.trim() || !isCleanDictText(rawEntry.name.trim(), 24)) {
+      return { ok: false, error: "invalid_skill_override_name" };
+    }
+    clean.name = rawEntry.name.trim();
+  }
+  if (rawEntry.rarity !== undefined && rawEntry.rarity !== null) {
+    if (typeof rawEntry.rarity !== "string" || !OVERLAY_SKILL_RARITIES.has(rawEntry.rarity)) {
+      return { ok: false, error: "invalid_skill_override_rarity" };
+    }
+    clean.rarity = rawEntry.rarity;
+  }
+  if (rawEntry.quality !== undefined && rawEntry.quality !== null) {
+    if (!Number.isInteger(rawEntry.quality) || rawEntry.quality < 1 || rawEntry.quality > 4) {
+      return { ok: false, error: "invalid_skill_override_quality" };
+    }
+    clean.quality = rawEntry.quality;
+  }
+  if (rawEntry.role_tag !== undefined && rawEntry.role_tag !== null) {
+    if (typeof rawEntry.role_tag !== "string" || !OVERLAY_SKILL_ROLE_TAGS.has(rawEntry.role_tag)) {
+      return { ok: false, error: "invalid_skill_override_role_tag" };
+    }
+    clean.role_tag = rawEntry.role_tag;
+  }
+  for (const [sk, maxLen] of [
+    ["desc", 240],
+    ["short_desc", 120],
+    ["notes", 120],
+  ]) {
+    if (rawEntry[sk] !== undefined && rawEntry[sk] !== null) {
+      if (typeof rawEntry[sk] !== "string" || !isCleanDictText(rawEntry[sk].trim(), maxLen)) {
+        return { ok: false, error: `invalid_skill_override_${sk}` };
+      }
+      clean[sk] = rawEntry[sk].trim();
+    }
+  }
+  for (const bk of ["is_action_card", "disable_mismatch"]) {
+    if (rawEntry[bk] !== undefined && rawEntry[bk] !== null) {
+      if (typeof rawEntry[bk] !== "boolean") {
+        return { ok: false, error: `invalid_skill_override_${bk}` };
+      }
+      clean[bk] = rawEntry[bk];
+    }
+  }
+  for (const stKey of ["card_style", "preferred_style"]) {
+    if (rawEntry[stKey] !== undefined && rawEntry[stKey] !== null) {
+      if (typeof rawEntry[stKey] !== "string" || !OVERLAY_SKILL_STYLES.has(rawEntry[stKey])) {
+        return { ok: false, error: `invalid_skill_override_${stKey}` };
+      }
+      clean[stKey] = rawEntry[stKey];
+    }
+  }
+  for (const [lk, allowedSet, maxN] of [
+    ["preferred_roles", OVERLAY_SKILL_DUTY_ROLES, 4],
+    ["required_positions", OVERLAY_SKILL_POSITIONS, 5],
+    ["bonus_positions", OVERLAY_SKILL_POSITIONS, 5],
+    ["preferred_attrs", OVERLAY_SKILL_ATTRS, 6],
+    ["shot_actions", OVERLAY_SKILL_SHOT_ACTIONS, 5],
+  ]) {
+    if (rawEntry[lk] !== undefined && rawEntry[lk] !== null) {
+      if (!Array.isArray(rawEntry[lk]) || rawEntry[lk].length > maxN) {
+        return { ok: false, error: `invalid_skill_override_${lk}` };
+      }
+      const dedup = [];
+      for (const elem of rawEntry[lk]) {
+        if (typeof elem !== "string" || !allowedSet.has(elem)) {
+          return { ok: false, error: `invalid_skill_override_${lk}` };
+        }
+        if (!dedup.includes(elem)) dedup.push(elem);
+      }
+      clean[lk] = dedup;
+    }
+  }
+  if (rawEntry.action_attr_weights !== undefined && rawEntry.action_attr_weights !== null) {
+    if (!isPlainObject(rawEntry.action_attr_weights)) {
+      return { ok: false, error: "invalid_skill_override_action_attr_weights" };
+    }
+    const awKeys = Object.keys(rawEntry.action_attr_weights);
+    if (awKeys.length < 1 || awKeys.length > 6) {
+      return { ok: false, error: "invalid_skill_override_action_attr_weights" };
+    }
+    const cleanAw = {};
+    for (const ak of awKeys) {
+      const av = rawEntry.action_attr_weights[ak];
+      if (!OVERLAY_SKILL_ATTRS.has(ak) || !Number.isInteger(av) || av < 1 || av > 200) {
+        return { ok: false, error: "invalid_skill_override_action_attr_weights" };
+      }
+      cleanAw[ak] = av;
+    }
+    clean.action_attr_weights = cleanAw;
+  }
+  if (rawEntry.skill_trigger_domain !== undefined && rawEntry.skill_trigger_domain !== null) {
+    if (typeof rawEntry.skill_trigger_domain !== "string" || !OVERLAY_SKILL_DOMAINS.has(rawEntry.skill_trigger_domain)) {
+      return { ok: false, error: "invalid_skill_override_domain" };
+    }
+    clean.skill_trigger_domain = rawEntry.skill_trigger_domain;
+  }
+  if (rawEntry.stance_zone !== undefined && rawEntry.stance_zone !== null) {
+    if (typeof rawEntry.stance_zone !== "string" || !OVERLAY_SKILL_STANCE_ZONES.has(rawEntry.stance_zone)) {
+      return { ok: false, error: "invalid_skill_override_stance_zone" };
+    }
+    clean.stance_zone = rawEntry.stance_zone;
+  }
+  for (const ik of ["rank", "pt_cost"]) {
+    if (rawEntry[ik] !== undefined && rawEntry[ik] !== null) {
+      if (!Number.isInteger(rawEntry[ik]) || rawEntry[ik] < 0 || rawEntry[ik] > 200) {
+        return { ok: false, error: `invalid_skill_override_${ik}` };
+      }
+      clean[ik] = rawEntry[ik];
+    }
+  }
+  if (Object.keys(clean).length === 0) {
+    return { ok: false, error: "empty_skill_override_entry" };
+  }
+  return { ok: true, value: clean };
+}
+
+function validateOverlaySkillOverrides(rawSkills) {
+  if (rawSkills === undefined) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(rawSkills)) {
+    return { ok: false, error: "invalid_skill_overrides" };
+  }
+  const keys = Object.keys(rawSkills);
+  if (keys.length > MAX_OVERLAY_SKILL_OVERRIDES) {
+    return { ok: false, error: "too_many_skill_overrides" };
+  }
+  const clean = {};
+  for (const key of keys) {
+    if (!NUMERIC_ID_RE.test(key)) {
+      return { ok: false, error: `invalid_skill_override_id:${key}` };
+    }
+    const checked = validateSkillOverrideEntry(rawSkills[key]);
+    if (!checked.ok) {
+      return checked;
+    }
+    clean[key] = checked.value;
+  }
+  return { ok: true, value: clean };
+}
+
 function validateOverlayVerifiedOverrides(rawOverrides) {
   if (rawOverrides === undefined) {
     return { ok: true, value: {} };
@@ -3052,6 +3292,50 @@ async function handleDictObserveRequest(request, env) {
       const changes = Number(writeRes?.meta?.changes ?? writeRes?.changes ?? 0);
       if (changes > 0) {
         accepted += 1;
+        if (item.obs_kind === "skill_choice") {
+          try {
+            const pl = JSON.parse(item.payload_json);
+            const charId = Number(pl.main_char_id || 0);
+            const skillMode = String(pl.skill_mode || "");
+            const pickedId = Number(pl.picked_skill_id || 0);
+            const pickedStyle = String(pl.picked_style_key || "second");
+            const top1Id = Number(pl.top1_skill_id || 0);
+            const top1Style = String(pl.top1_style_key || "best");
+            const isOverride = Boolean(pl.is_override);
+            const candIds = Array.isArray(pl.cand_skill_ids) ? pl.cand_skill_ids : [];
+            const mismatchSet = new Set(Array.isArray(pl.cand_mismatch_ids) ? pl.cand_mismatch_ids.map(Number) : []);
+            const warnSet = new Set(Array.isArray(pl.cand_warn_ids) ? pl.cand_warn_ids.map(Number) : []);
+            if (charId > 0 && pickedId > 0 && SKILL_CHOICE_MODES.has(skillMode) && candIds.length >= 2) {
+              const upsertSql =
+                "INSERT INTO skill_choice_stats " +
+                "(day, app_version, char_id, skill_id, skill_mode, style_key, shown_cnt, picked_cnt, override_picked_cnt) " +
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) " +
+                "ON CONFLICT(day, app_version, char_id, skill_id, skill_mode, style_key) DO UPDATE SET " +
+                "shown_cnt = shown_cnt + excluded.shown_cnt, " +
+                "picked_cnt = picked_cnt + excluded.picked_cnt, " +
+                "override_picked_cnt = override_picked_cnt + excluded.override_picked_cnt";
+              const seenCands = new Set();
+              for (const rawSid of candIds) {
+                const sid = Number(rawSid || 0);
+                if (sid <= 0 || seenCands.has(sid)) continue;
+                seenCands.add(sid);
+                let styleKey = "second";
+                if (sid === pickedId) styleKey = pickedStyle;
+                else if (sid === top1Id) styleKey = top1Style;
+                else if (mismatchSet.has(sid)) styleKey = "mismatch";
+                else if (warnSet.has(sid)) styleKey = "warn";
+                if (!SKILL_CHOICE_STYLE_KEYS.has(styleKey)) styleKey = "second";
+                const pickedInc = sid === pickedId ? 1 : 0;
+                const overrideInc = sid === pickedId && isOverride ? 1 : 0;
+                await env.STATS_DB.prepare(upsertSql)
+                  .bind(day, appVersion, charId, sid, skillMode, styleKey, 1, pickedInc, overrideInc)
+                  .run();
+              }
+            }
+          } catch (radarErr) {
+            logWorkerError("dict_skill_radar_upsert_failed", radarErr);
+          }
+        }
       } else {
         deduplicated += 1;
       }
@@ -3138,7 +3422,7 @@ async function handleDictOverlayGetRequest(request, env, ctx) {
   if (!payloadText || !sha256) {
     const emptyOverlay = await buildDefaultEmptyOverlay();
     sha256 = emptyOverlay.sha256;
-    payloadText = JSON.stringify(canonicalizeJsonValue(emptyOverlay));
+    payloadText = stringifyCanonicalJson(emptyOverlay);
   }
 
   const etagHeader = `"${sha256}"`;
@@ -3417,6 +3701,127 @@ async function handleDictCandidatesRequest(request, env) {
   }
 }
 
+async function handleDictSkillRadarRequest(request, env) {
+  const noStore = { "Cache-Control": "no-store" };
+  if (!isAuthorizedStatsAdmin(request, env)) {
+    return jsonResp({ ok: false, error: "Unauthorized" }, 403, noStore);
+  }
+  if (!env || !env.STATS_DB) {
+    return jsonResp({ ok: false, error: "dict_storage_unavailable" }, 503, noStore);
+  }
+
+  const url = new URL(request.url);
+  const days = Math.max(1, Math.min(90, Number.parseInt(url.searchParams.get("days") || "14", 10) || 14));
+  const modeParam = (url.searchParams.get("mode") || "").trim().toLowerCase();
+  if (modeParam && !SKILL_CHOICE_MODES.has(modeParam)) {
+    return jsonResp({ ok: false, error: "invalid_mode" }, 400, noStore);
+  }
+  const charParam = (url.searchParams.get("char_id") || "").trim();
+  let charIdFilter = 0;
+  if (charParam) {
+    if (!NUMERIC_ID_RE.test(charParam)) {
+      return jsonResp({ ok: false, error: "invalid_char_id" }, 400, noStore);
+    }
+    charIdFilter = Number.parseInt(charParam, 10);
+  }
+  const minShown = Math.max(
+    1,
+    Math.min(1000, Number.parseInt(url.searchParams.get("min_shown") || "3", 10) || 3)
+  );
+  const onlyAnomalies = ["1", "true", "yes"].includes(
+    (url.searchParams.get("only_anomalies") || "").trim().toLowerCase()
+  );
+  const limit = Math.max(
+    1,
+    Math.min(200, Number.parseInt(url.searchParams.get("limit") || "50", 10) || 50)
+  );
+
+  const sinceDay = getBeijingDay(Date.now() - (days - 1) * 86400 * 1000);
+  const whereParts = ["day >= ?1"];
+  const binds = [sinceDay];
+  if (modeParam) {
+    binds.push(modeParam);
+    whereParts.push(`skill_mode = ?${binds.length}`);
+  }
+  if (charIdFilter > 0) {
+    binds.push(charIdFilter);
+    whereParts.push(`char_id = ?${binds.length}`);
+  }
+
+  const sql =
+    "SELECT char_id, skill_id, skill_mode, style_key, " +
+    "SUM(shown_cnt) AS shown_cnt, SUM(picked_cnt) AS picked_cnt, " +
+    "SUM(override_picked_cnt) AS override_picked_cnt, MAX(day) AS latest_day " +
+    `FROM skill_choice_stats WHERE ${whereParts.join(" AND ")} ` +
+    "GROUP BY char_id, skill_id, skill_mode, style_key";
+
+  try {
+    const res = await env.STATS_DB.prepare(sql).bind(...binds).all();
+    const rawRows = Array.isArray(res?.results) ? res.results : [];
+    const enriched = [];
+    for (const r of rawRows) {
+      const shown = Number(r.shown_cnt || 0);
+      if (shown < minShown) continue;
+      const picked = Number(r.picked_cnt || 0);
+      const ovPicked = Number(r.override_picked_cnt || 0);
+      const pickRate = shown > 0 ? picked / shown : 0;
+      const ovRate = shown > 0 ? ovPicked / shown : 0;
+      const stKey = String(r.style_key || "");
+      let anomalyLevel = "";
+      if ((stKey === "mismatch" || stKey === "warn") && pickRate >= 0.25) {
+        anomalyLevel = "high";
+      } else if (stKey === "second" && ovRate >= 0.35) {
+        anomalyLevel = "medium";
+      } else if (stKey === "best" && pickRate <= 0.35 && shown >= 5) {
+        anomalyLevel = "medium";
+      }
+      enriched.push({
+        char_id: Number(r.char_id || 0),
+        skill_id: Number(r.skill_id || 0),
+        skill_mode: String(r.skill_mode || ""),
+        style_key: stKey,
+        shown_cnt: shown,
+        picked_cnt: picked,
+        override_picked_cnt: ovPicked,
+        pick_rate: Number(pickRate.toFixed(4)),
+        override_rate: Number(ovRate.toFixed(4)),
+        anomaly_level: anomalyLevel,
+        latest_day: String(r.latest_day || ""),
+      });
+    }
+
+    const anomWeight = (lv) => (lv === "high" ? 2 : lv === "medium" ? 1 : 0);
+    enriched.sort(
+      (a, b) =>
+        anomWeight(b.anomaly_level) - anomWeight(a.anomaly_level) ||
+        b.override_picked_cnt - a.override_picked_cnt ||
+        b.pick_rate - a.pick_rate ||
+        b.shown_cnt - a.shown_cnt
+    );
+    const anomalyCount = enriched.filter((x) => x.anomaly_level !== "").length;
+    const filtered = onlyAnomalies ? enriched.filter((x) => x.anomaly_level !== "") : enriched;
+    return jsonResp(
+      {
+        ok: true,
+        days,
+        since_day: sinceDay,
+        mode: modeParam,
+        char_id: charIdFilter,
+        min_shown: minShown,
+        only_anomalies: onlyAnomalies,
+        total_groups: enriched.length,
+        anomaly_count: anomalyCount,
+        items: filtered.slice(0, limit),
+      },
+      200,
+      noStore
+    );
+  } catch (err) {
+    logWorkerError("dict_skill_radar_failed", err);
+    return jsonResp({ ok: false, error: "dict_query_error" }, 500, noStore);
+  }
+}
+
 async function handleDictOverlayPutRequest(request, env) {
   const noStore = { "Cache-Control": "no-store" };
   if (!isAuthorizedStatsAdmin(request, env)) {
@@ -3474,6 +3879,7 @@ async function handleDictOverlayPutRequest(request, env) {
   let cleanEventChoices;
   let cleanWishTasks;
   let cleanWishGuides;
+  let cleanSkillOverrides;
   let cleanVerifiedOverrides;
 
   if (body.action === "set_ingest") {
@@ -3556,6 +3962,10 @@ async function handleDictOverlayPutRequest(request, env) {
       currentOverlay && isPlainObject(currentOverlay.wish_guides)
         ? currentOverlay.wish_guides
         : {};
+    const baseSkillOverrides =
+      currentOverlay && isPlainObject(currentOverlay.skill_overrides)
+        ? currentOverlay.skill_overrides
+        : {};
     const baseVerifiedOverrides =
       currentOverlay && isPlainObject(currentOverlay.verified_overrides)
         ? currentOverlay.verified_overrides
@@ -3589,6 +3999,10 @@ async function handleDictOverlayPutRequest(request, env) {
     if (!checkedWishGuides.ok) {
       return jsonResp({ ok: false, error: checkedWishGuides.error }, 400, noStore);
     }
+    const checkedSkillOverrides = validateOverlaySkillOverrides(baseSkillOverrides);
+    if (!checkedSkillOverrides.ok) {
+      return jsonResp({ ok: false, error: checkedSkillOverrides.error }, 400, noStore);
+    }
     const checkedVerifiedOverrides = validateOverlayVerifiedOverrides(baseVerifiedOverrides);
     if (!checkedVerifiedOverrides.ok) {
       return jsonResp({ ok: false, error: checkedVerifiedOverrides.error }, 400, noStore);
@@ -3603,6 +4017,7 @@ async function handleDictOverlayPutRequest(request, env) {
     cleanEventChoices = checkedEventChoices.value;
     cleanWishTasks = checkedWishTasks.value;
     cleanWishGuides = checkedWishGuides.value;
+    cleanSkillOverrides = checkedSkillOverrides.value;
     cleanVerifiedOverrides = checkedVerifiedOverrides.value;
     cleanSig = checkedSig.value;
   } else {
@@ -3680,6 +4095,10 @@ async function handleDictOverlayPutRequest(request, env) {
     if (!checkedWishGuides.ok) {
       return jsonResp({ ok: false, error: checkedWishGuides.error }, 400, noStore);
     }
+    const checkedSkillOverrides = validateOverlaySkillOverrides(body.skill_overrides);
+    if (!checkedSkillOverrides.ok) {
+      return jsonResp({ ok: false, error: checkedSkillOverrides.error }, 400, noStore);
+    }
     const checkedVerifiedOverrides = validateOverlayVerifiedOverrides(body.verified_overrides);
     if (!checkedVerifiedOverrides.ok) {
       return jsonResp({ ok: false, error: checkedVerifiedOverrides.error }, 400, noStore);
@@ -3691,6 +4110,7 @@ async function handleDictOverlayPutRequest(request, env) {
     cleanEventChoices = checkedEventChoices.value;
     cleanWishTasks = checkedWishTasks.value;
     cleanWishGuides = checkedWishGuides.value;
+    cleanSkillOverrides = checkedSkillOverrides.value;
     cleanVerifiedOverrides = checkedVerifiedOverrides.value;
   }
 
@@ -3708,11 +4128,12 @@ async function handleDictOverlayPutRequest(request, env) {
     event_choices: cleanEventChoices,
     wish_tasks: cleanWishTasks,
     wish_guides: cleanWishGuides,
+    skill_overrides: cleanSkillOverrides,
     verified_overrides: cleanVerifiedOverrides,
   };
   const sha256 = await computeOverlaySha256(overlayNoHash);
   const finalOverlay = { ...overlayNoHash, sha256 };
-  const payloadJson = JSON.stringify(canonicalizeJsonValue(finalOverlay));
+  const payloadJson = stringifyCanonicalJson(finalOverlay);
   const sizeBytes = new TextEncoder().encode(payloadJson).byteLength;
   if (sizeBytes > MAX_DICT_OVERLAY_BODY_BYTES) {
     return jsonResp(
@@ -3814,6 +4235,13 @@ export default {
     if (path === "/api/dict/candidates") {
       if (request.method === "GET") {
         return handleDictCandidatesRequest(request, env);
+      }
+      return jsonResp({ ok: false, error: "Method Not Allowed" }, 405);
+    }
+
+    if (path === "/api/dict/skill-radar") {
+      if (request.method === "GET") {
+        return handleDictSkillRadarRequest(request, env);
       }
       return jsonResp({ ok: false, error: "Method Not Allowed" }, 405);
     }
@@ -4016,6 +4444,7 @@ export default {
     const dictObsPruneBefore = new Date(
       nowMs - DICT_OBS_RETENTION_DAYS * 86400 * 1000
     ).toISOString();
+    const skillRadarPruneBeforeDay = getBeijingDay(nowMs - DICT_OBS_RETENTION_DAYS * 86400 * 1000);
     const pruneTask = Promise.allSettled([
       env.STATS_DB.batch([
         env.STATS_DB.prepare("DELETE FROM app_daily_visitors WHERE day < ?1").bind(pruneBefore),
@@ -4034,6 +4463,12 @@ export default {
         .run()
         .catch((err) => {
           logWorkerError("scheduled_dict_obs_prune_failed", err);
+        }),
+      env.STATS_DB.prepare("DELETE FROM skill_choice_stats WHERE day < ?1")
+        .bind(skillRadarPruneBeforeDay)
+        .run()
+        .catch((err) => {
+          logWorkerError("scheduled_skill_radar_prune_failed", err);
         }),
     ]);
     if (ctx && typeof ctx.waitUntil === "function") {

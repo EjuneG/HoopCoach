@@ -1075,6 +1075,119 @@ class TestStoreVisualParser(unittest.TestCase):
         self.assertFalse(ctrl_cb.is_circuit_broken())
         ctrl_cb.close()
 
+    def test_issue81_shirakami_known_names_tier_isolation_and_orig_price_guard(self) -> None:
+        """#81 回归：白神 0★/30063 防撞、买空残影保护、超·/+ 阶梯隔离与 2★ 原价 0 拦截。"""
+        # 1) 完整复现 #81 货架（30021 免费 + 30057 折 0 金）：所有白神已知原名均须进入 known_names
+        st = esm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["round"] = 28
+        st["teammate_char_ids"] = [1045]
+        st["store_items"] = [
+            {"id": 30021, "num": 1, "price": 0, "orig_price": None, "frozen": False},
+            {"id": 30057, "num": 1, "price": 0, "orig_price": None, "frozen": False},
+        ]
+        unknowns, known_names = svp.collect_unknown_buyable_store_items(st["store_items"], st)
+        self.assertEqual([it["id"] for it in unknowns], [30057])
+        for exp_nm in (
+            "白神的训练手册",
+            "白神的馈赠",
+            "白神的笔记",
+            "白神特制饮料",
+            "超白神特制饮料",
+        ):
+            self.assertIn(exp_nm, known_names)
+
+        # 端到端：详情页 OCR 为 0★ 白神特制饮料 (+70体)，必须返回 selected_known_item 严禁误绑 30057
+        im = _make_synthetic_store_frame(selected_slot=0, rarity="gold", with_flame_bubble=False)
+        fake_ocr_drink = _FakeStoreOcrEngine([
+            {"ok": True, "text": "白神特制饮料", "lines": ["白神特制饮料"], "confidence": 0.99},
+        ])
+        res_drink = svp.parse_store_detail_frame(
+            im,
+            store_items=st["store_items"],
+            state=st,
+            ocr_engine=fake_ocr_drink,
+        )
+        self.assertFalse(res_drink["ok"])
+        self.assertEqual(res_drink["reason"], "selected_known_item")
+        self.assertEqual(fake_ocr_drink.calls, 1)
+
+        # 1b) 刚买空 30049 仅剩 30057（无 1045 字段时也凭 30001..30099 货架触发全名防残影）
+        st_ghost = esm.make_initial_state()
+        st_ghost["chapter_cfg_id"] = 6
+        st_ghost["round"] = 28
+        st_ghost["store_items"] = [
+            {"id": 30057, "num": 1, "price": 0, "orig_price": None, "frozen": False},
+        ]
+        unk_g, kn_g = svp.collect_unknown_buyable_store_items(st_ghost["store_items"], st_ghost)
+        self.assertEqual([it["id"] for it in unk_g], [30057])
+        m_ghost = svp.match_store_detail_to_unknown_item(
+            title="白神特制饮料",
+            unit_price=0,
+            unknown_items=unk_g,
+            known_names=kn_g,
+            slot_price=0,
+            slot_stock=1,
+            slot_orig_price=0,
+        )
+        self.assertFalse(m_ghost["ok"])
+        self.assertEqual(m_ghost["reason"], "selected_known_item")
+
+        # 2) 正向用例：同货架详情页为「超·白神的训练手册」（orig_price=30 或 None）不被「白神的训练手册」误杀，正确绑定 30057
+        for orig_p in (30, None):
+            m_super = svp.match_store_detail_to_unknown_item(
+                title="超·白神的训练手册",
+                unit_price=0,
+                unknown_items=unknowns,
+                known_names=known_names,
+                slot_price=0,
+                slot_stock=1,
+                slot_orig_price=orig_p,
+            )
+            self.assertTrue(m_super["ok"], f"orig_p={orig_p} res={m_super}")
+            self.assertEqual(m_super["item"]["id"], 30057)
+
+        # 2b) 端到端：超·白神的训练手册（orig_price=30, price=0）绑定 30057
+        fake_ocr_super = _FakeStoreOcrEngine([
+            {"ok": True, "text": "超·白神的训练手册", "lines": ["超·白神的训练手册"], "confidence": 0.99},
+            {"ok": True, "text": "免费", "lines": ["免费"], "confidence": 0.99},
+            {"ok": True, "text": "1", "lines": ["1"], "confidence": 0.99},
+            {"ok": True, "text": "剩余:1 30 免费", "lines": ["剩余:1", "30", "免费"], "confidence": 0.98},
+            {"ok": True, "text": "随机一个属性+60", "lines": ["随机一个属性+60"], "confidence": 0.98},
+        ])
+        res_super = svp.parse_store_detail_frame(
+            im,
+            store_items=st["store_items"],
+            state=st,
+            ocr_engine=fake_ocr_super,
+        )
+        self.assertTrue(res_super["ok"], res_super)
+        self.assertEqual(res_super["item_id"], 30057)
+        self.assertEqual(res_super["learned_entry"]["orig_price"], 30)
+
+        # 3) 双保险：2★ 白神未知项（orig_price 固定 30 > 0）遇到明确读出 slot_orig_price=0 必须拒绑 orig_price_mismatch
+        m_orig0 = svp.match_store_detail_to_unknown_item(
+            title="超·白神的训练手册",
+            unit_price=0,
+            unknown_items=unknowns,
+            known_names=known_names,
+            slot_price=0,
+            slot_stock=1,
+            slot_orig_price=0,
+        )
+        self.assertFalse(m_orig0["ok"])
+        self.assertEqual(m_orig0["reason"], "orig_price_mismatch")
+
+        # 4) 正向阶梯隔离用例：「精力饮料+」不被「精力饮料」误杀，「偶然饮料++」不被「偶然饮料+」误杀
+        self.assertFalse(svp._title_collides_with_known("精力饮料+", {"精力饮料"}))
+        self.assertFalse(svp._title_collides_with_known("偶然饮料++", {"偶然饮料+"}))
+        self.assertFalse(svp._title_collides_with_known("超·白神的训练手册", {"白神的训练手册"}))
+        # 同阶梯 1 字 OCR 误差仍正确防撞（含全角＋规整）
+        self.assertTrue(svp._title_collides_with_known("精力饮料＋", {"精力饮料+"}))
+        self.assertTrue(svp._title_collides_with_known("白神特制饮科", {"白神特制饮料"}))
+        self.assertTrue(svp._title_collides_with_known("超·白神特制饮科", {"超·白神特制饮料"}))
+        self.assertTrue(svp._title_collides_with_known("投射秘笈", {"投射秘籍"}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2574,6 +2574,141 @@ class TestCrowdDictV2DataPackAndGashaSpecs(unittest.TestCase):
         })
         self.assertEqual(obs.drain_state_events(st, hud_config=cfg_on), 0)
 
+    def test_skill_overrides_overlay_and_skill_choice_rebellion_radar(self):
+        """云端 Data Pack `skill_overrides` 热更桶 + 选技叛逆率雷达全链路（状态机 -> HUD -> crowd_dict -> 巡检格式化）。"""
+        import edu_state_machine as sm
+        import skill_advisor as sa
+        from hud_controller_base import HUDControllerBase
+
+        # 1) skill_overrides 校验、SHA-256 与只读查询（坏条目单条跳过不炸整包）
+        raw_ov = {
+            "schema": 1,
+            "dict_version": "2027-01-02.9",
+            "ingest_enabled": True,
+            "min_client_version": "0.37.0",
+            "published_at": "2027-01-02T15:00:00Z",
+            "notes": "skill overrides test",
+            "sig": "",
+            "store_items": {"blizzard": {}, "ch5": {}},
+            "blizzard_gashapon": {},
+            "gasha_specs": {"blizzard": {}, "ch5": {}},
+            "event_choices": {},
+            "wish_tasks": {},
+            "wish_guides": {},
+            "skill_overrides": {
+                "210028": {
+                    "card_style": "速度",
+                    "disable_mismatch": True,
+                    "action_attr_weights": {"防守": 70, "运控": 30},
+                    "notes": "实机复核热修",
+                },
+                "299992": {
+                    "name": "冰原抢断",
+                    "rarity": "蓝",
+                    "quality": 1,
+                    "role_tag": "通用",
+                    "is_action_card": True,
+                    "card_style": "力量",
+                },
+                "bad_id": {"name": "非法键"},
+                "299993": {"name": "含隐私 /home/alice/x"},
+            },
+            "verified_overrides": {},
+        }
+        raw_ov["sha256"] = cd.compute_overlay_sha256(raw_ov)
+        sanitized, stats = cd.validate_and_sanitize_overlay(raw_ov)
+        self.assertIsNotNone(sanitized)
+        self.assertEqual(stats["accepted_skill_overrides"], 2)
+        self.assertEqual(stats["skipped_items"], 2)
+
+        self._load_overlay_into_cache(raw_ov)
+        p28 = cd.lookup_overlay_skill_override(210028)
+        self.assertIsNotNone(p28)
+        self.assertTrue(p28["disable_mismatch"])
+        self.assertEqual(p28["action_attr_weights"], {"防守": 70, "运控": 30})
+        all_sk = cd.get_overlay_skill_overrides_map()
+        self.assertIn(299992, all_sk)
+        self.assertEqual(cd.get_overlay_status()["skill_overrides_count"], 2)
+
+        # 2) 状态机 cs_edu_choice_skill -> HUDControllerBase.flush_pending_skill_pick_to_crowd -> CrowdDictObserver
+        #    选用未打 disable_mismatch 补丁的【速】防卡 210046 急速盯防验证 mismatch 逆选上报
+        st = sm.make_initial_state()
+        st["main_char_id"] = 1046
+        st["round"] = 18
+        st["chapter_cfg_id"] = 7
+        sm.update_ui_state_from_line(
+            st,
+            "[EDU_MODEL]_SwitchState 进入状态: 22 { skill_list = { { skill_id = 210418, note_id = 0, skill_lib_type = 0 }, { skill_id = 210046, note_id = 0, skill_lib_type = 0 }, { skill_id = 210288, note_id = 0, skill_lib_type = 0 } } }",
+        )
+        evals = sa.evaluate_skill_choices(1046, list(st["cur_skill_choices"]), skill_mode="combat")
+
+        class _StubHUD(HUDControllerBase):
+            def __init__(self):
+                self.hud_config = {"skill_mode": "combat", "crowd_dict_enabled": True}
+                self._last_skill_evals = list(evals)
+                self._last_skill_eval_char_id = 1046
+
+        hud = _StubHUD()
+        # 玩家无视 HUD 对 210046 的 mismatch 警示，强行选择了 210046
+        sm.update_ui_state_from_line(st, "request_call: education.cs_edu_choice_skill { skill_id = 210046 }")
+        self.assertIn("_pending_skill_pick", st)
+        hud.flush_pending_skill_pick_to_crowd(st)
+        self.assertNotIn("_pending_skill_pick", st)
+
+        obs = cd.CrowdDictObserver()
+        cfg_on = {"crowd_dict_enabled": True, "crowd_dict_install_salt": "a" * 32}
+        enq = obs.drain_state_events(st, hud_config=cfg_on)
+        self.assertEqual(enq, 1)
+        item = obs.peek_queue()[-1]
+        self.assertEqual(item["obs_kind"], "skill_choice")
+        self.assertEqual(item["obs_key"], "skill:combat:1046_210046")
+        self.assertEqual(item["conflict_local"], 1)
+        self.assertEqual(item["payload"]["main_char_id"], 1046)
+        self.assertEqual(item["payload"]["picked_skill_id"], 210046)
+        self.assertEqual(item["payload"]["picked_style_key"], "mismatch")
+        self.assertTrue(item["payload"]["is_override"])
+        self.assertIn(210046, item["payload"]["cand_mismatch_ids"])
+        self.assertEqual(set(item["payload"]["cand_skill_ids"]), {210418, 210046, 210288})
+
+        # 3) 巡检脚本格式化校验（私有管理员脚本不随公开仓导出，公开导出仓跳过此段）
+        scripts_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+        if os.path.isfile(os.path.join(scripts_dir, "check_skill_radar.py")):
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import check_skill_radar as csr
+
+            rep = csr.format_radar_report(
+                {
+                    "days": 14,
+                    "since_day": "2026-12-20",
+                    "mode": "combat",
+                    "min_shown": 3,
+                    "total_groups": 1,
+                    "anomaly_count": 1,
+                    "items": [
+                        {
+                            "char_id": 1046,
+                            "skill_id": 210028,
+                            "skill_mode": "combat",
+                            "style_key": "mismatch",
+                            "shown_cnt": 10,
+                            "picked_cnt": 6,
+                            "override_picked_cnt": 6,
+                            "pick_rate": 0.6,
+                            "override_rate": 0.6,
+                            "anomaly_level": "high",
+                            "latest_day": "2027-01-02",
+                        }
+                    ],
+                },
+                {1046: "希雅"},
+                {210028: {"name": "快速盯防", "rarity": "蓝", "card_style": "速度"}},
+            )
+            self.assertIn("希雅(1046)", rep)
+            self.assertIn("快速盯防(210028", rep)
+            self.assertIn("高危误判嫌疑", rep)
+            self.assertIn("skill_overrides", rep)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -113,7 +113,8 @@ from log_mirror import LiveLogMirror, NOTE_VISUAL_VIEWS
 import note_advisor
 import platform_compat as pc
 import profile_store
-from skill_advisor import evaluate_skill_choices, get_char_role_tags
+from skill_advisor import evaluate_skill_choices, get_char_role_tags, register_overlay_skill_provider
+register_overlay_skill_provider(crowd_dict.lookup_overlay_skill_override)
 import storage_io
 import updater
 from win_floating_hud import WindowsFloatingHUD
@@ -4973,7 +4974,8 @@ class LQSNCoachDesktopApp:
             ver = str(st.get("dict_version") or "0")
             sc = int(st.get("store_blizzard_count", 0) or 0) + int(st.get("store_ch5_count", 0) or 0)
             gc = int(st.get("gasha_count", 0) or 0)
-            total = sc + gc
+            skc = int(st.get("skill_overrides_count", 0) or 0)
+            total = sc + gc + skc
             if total > 0:
                 return f"词典版本: v{ver} · 已同步 ({total} 项)"
             src = str(st.get("source") or "")
@@ -5563,6 +5565,9 @@ class LQSNCoachDesktopApp:
                 self._save_hud_cfg()
                 self._sync_crowd_cfg_to_hud()
 
+            hud_obj = getattr(self, "hud", None)
+            if hud_obj is not None and hasattr(hud_obj, "flush_pending_skill_pick_to_crowd"):
+                hud_obj.flush_pending_skill_pick_to_crowd(mirror.state)
             obs = crowd_dict.get_observer()
             obs.drain_state_events(mirror.state, hud_config=cfg)
             if not enabled:

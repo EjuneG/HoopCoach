@@ -4559,6 +4559,7 @@ def _flush_ui_line_buffers(
             skill_buf[0] = ""
             if parsed_cards:
                 state["cur_skill_choices"] = parsed_cards
+                state["_last_skill_choices_snapshot"] = list(parsed_cards)
                 skill_popup_ready_hit = True
         elif len(skill_buf[0]) > 16384:
             skill_buf[0] = ""
@@ -5014,6 +5015,7 @@ def _handle_ui_story_and_switch_state(
                     parsed_cards = parse_skill_state_block(line)
                     if parsed_cards:
                         state["cur_skill_choices"] = parsed_cards
+                        state["_last_skill_choices_snapshot"] = list(parsed_cards)
                         skill_popup_ready_hit = True
                 elif skill_buf is not None:
                     skill_buf[0] = line
@@ -5238,7 +5240,21 @@ def _handle_ui_request_and_dispatch(
                 sid_chosen = int(sk_m.group(1))
                 if sid_chosen > 0:
                     learned.add(sid_chosen)
+                    raw_cands = state.get("cur_skill_choices") or state.get("_last_skill_choices_snapshot") or []
+                    cand_ids = [
+                        int(c.get("skill_id") or c.get("id") or 0)
+                        for c in raw_cands
+                        if isinstance(c, dict) and int(c.get("skill_id") or c.get("id") or 0) > 0
+                    ]
+                    if sid_chosen in cand_ids and len(cand_ids) >= 2:
+                        state["_pending_skill_pick"] = {
+                            "char_id": int(state.get("main_char_id") or 0),
+                            "picked_skill_id": sid_chosen,
+                            "cand_ids": cand_ids,
+                            "round": int(state.get("round") or 0),
+                        }
             state["cur_skill_choices"] = []
+            state["_last_skill_choices_snapshot"] = []
             _ui_views_discard_suffix(views, "education_skill_choice_view_v2")
             if state.get("edu_state_id") == 22:
                 state["edu_state_id"] = 1

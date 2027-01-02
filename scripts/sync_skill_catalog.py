@@ -74,6 +74,7 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
     },
     210390: {
         "is_action_card": True,
+        "card_style": "速度",
         "preferred_roles": ["防守者"],
         "preferred_attrs": ["防守", "弹跳"],
         "action_attr_weights": {"防守": 80, "弹跳": 40},
@@ -86,6 +87,7 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "rarity": "彩",
         "quality": 4,
         "is_action_card": True,
+        "card_style": "速度",
         "preferred_roles": ["防守者"],
         "preferred_attrs": ["防守", "弹跳"],
         "action_attr_weights": {"防守": 90, "弹跳": 50},
@@ -93,6 +95,28 @@ VERIFIED_SKILL_OVERRIDES: dict[int, dict[str, Any]] = {
         "desc": "获得急速盖帽动作[速]，动作威力：防守*90%+弹跳*50%\n获得技能效果：防守回合，中概率中幅提升自己及我方分卫和小前干扰能力，持续1回合",
         "short_desc": "获得[速]急速盖帽动作(防守90%+弹跳50%)\n防守回合提自己与分卫/小前干扰",
     },
+    # 2026-12-02 / 12-05 回放克制矩阵 + 2027-01-02 实机选技截图实锤：防守动作卡真实三色（card_style）与属性公式
+    # 注：未实锤的跨色防卡（210277/210278 灵活/灵巧抢断、210279/210280 强力/强硬盯防）留空，运行时走中性兜底不盲猜。
+    210028: {"card_style": "速度"},  # 23001 瑜伽垫 快速盯防（12-05 回放矩阵 15/15 实锤【速】）
+    210046: {"card_style": "速度"},  # 急速盯防（210028 上位金卡，【速】）
+    210029: {
+        "card_style": "力量",
+        "preferred_attrs": ["防守", "弹跳"],
+        "action_attr_weights": {"防守": 70, "弹跳": 30},
+        "desc": "获得动作卡【大力抢断】[力]，动作威力：防守*70%+弹跳*30%",
+        "short_desc": "获得[力]大力抢断动作(防守70%+弹跳30%)",
+    },  # 23003 壶铃 / 高级壶铃B型 大力抢断（12-02 回放矩阵 + 2027-01-02 实拍截图 100% 实锤）
+    210047: {"card_style": "力量"},  # 强力抢断（210029 上位金卡，【力】）
+    210030: {
+        "card_style": "技巧",
+        "preferred_attrs": ["防守", "投射"],
+        "action_attr_weights": {"防守": 70, "投射": 30},
+    },  # 灵活盖帽（12-01 实锤 防守*70%+投射*30%，【技】）
+    210048: {"card_style": "技巧"},  # 灵巧盖帽（210030 上位金卡，【技】）
+    210281: {"card_style": "速度"},  # 26001 动感单车 快速盖帽（11-29 圣山白神战实锤【速】）
+    210282: {"card_style": "速度"},  # 急速盖帽（210281 上位金卡，【速】）
+    210400: {"card_style": "速度"},  # 公测蓝卡 快速盖帽（防守*70%+运控*30%，【速】）
+    210405: {"card_style": "速度"},  # 掌落无声（蓝，急速盖帽，【速】）
     # 2027-01-01 实机详情截图 + 上游 skills.json 交叉实锤：13004 黑星瑜伽垫白/金技 210464 快速锁防 <-> 210465 疾影锁防 上下位覆盖链
     210464: {
         "preferred_roles": ["防守者"],
@@ -146,6 +170,7 @@ VERIFIED_NEW_SKILLS: dict[int, dict[str, Any]] = {
         "level": 3,
         "skill_group": 210390,
         "is_action_card": True,
+        "card_style": "速度",
         "preferred_roles": ["防守者"],
         "preferred_attrs": ["防守", "弹跳"],
         "action_attr_weights": {"防守": 90, "弹跳": 50},

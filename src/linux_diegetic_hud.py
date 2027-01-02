@@ -149,9 +149,11 @@ from skill_advisor import (
     has_experimental_skill_learner,
     has_unknown_skills,
     learn_unknown_skills_from_window_async,
+    register_overlay_skill_provider,
     register_staging_skill_provider,
     register_unknown_skill_learner,
 )
+register_overlay_skill_provider(crowd_dict.lookup_overlay_skill_override)
 from win_floating_hud import WindowsFloatingHUD
 
 _RUN_SETTLED_CALLBACK = None

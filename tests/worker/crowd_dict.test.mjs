@@ -2085,6 +2085,211 @@ try {
     assert.deepEqual(dCandFiltered.candidates[0].app_versions, ["0.37.0"]);
   }
 
+  // 11. skill_overrides 热更桶 + skill_choice 叛逆率雷达（D1 聚合 + 去重 + /api/dict/skill-radar）
+  {
+    mod.resetDictRateLimits();
+    const db = createMockD1();
+    const env = {
+      STATS_DB: db,
+      APP_KEY: "app-secret-123",
+      STATS_KEY: "admin-secret-999",
+      STATS_SALT: "salt-skill-radar",
+    };
+
+    // 11.1 PUT /api/dict/overlay 含 skill_overrides -> GET 透传且 set_ingest 完整保留
+    const rPutSk = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Stats-Key": "admin-secret-999",
+        },
+        body: JSON.stringify({
+          schema: 1,
+          dict_version: "2027-01-02.10",
+          ingest_enabled: true,
+          min_client_version: "0.37.0",
+          store_items: { blizzard: {}, ch5: {} },
+          blizzard_gashapon: {},
+          skill_overrides: {
+            "210028": {
+              card_style: "速度",
+              disable_mismatch: true,
+              action_attr_weights: { 防守: 70, 运控: 30 },
+              notes: "实机热修",
+            },
+          },
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rPutSk.status, 200);
+
+    const rGetSk = await worker.fetch(new Request("https://worker.test/api/dict/overlay.json"), env, {});
+    assert.equal(rGetSk.status, 200);
+    const dGetSk = await rGetSk.json();
+    assert.equal(dGetSk.skill_overrides["210028"].disable_mismatch, true);
+    assert.deepEqual(dGetSk.skill_overrides["210028"].action_attr_weights, { 防守: 70, 运控: 30 });
+
+    // 非法 skill_overrides 键必须拒收 400
+    const rBadSk = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Stats-Key": "admin-secret-999",
+        },
+        body: JSON.stringify({
+          schema: 1,
+          dict_version: "2027-01-02.11",
+          store_items: { blizzard: {}, ch5: {} },
+          blizzard_gashapon: {},
+          skill_overrides: { "210028": { unknown_hack_key: 1 } },
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rBadSk.status, 400);
+
+    // set_ingest 必须保留 skill_overrides 不被清空
+    const rToggle = await worker.fetch(
+      new Request("https://worker.test/api/dict/overlay", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Stats-Key": "admin-secret-999",
+        },
+        body: JSON.stringify({
+          action: "set_ingest",
+          ingest_enabled: true,
+          dict_version: "2027-01-02.12",
+        }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(rToggle.status, 200);
+    const rGetAfterToggle = await worker.fetch(new Request("https://worker.test/api/dict/overlay.json"), env, {});
+    const dAfterToggle = await rGetAfterToggle.json();
+    assert.equal(dAfterToggle.skill_overrides["210028"].disable_mismatch, true);
+
+    // 11.2 三台独立设备上报 skill_choice（其中 2 台逆选 mismatch 卡 210028，1 台顺从选 best 210418）
+    const sendSkillObs = async (devHash, ip, pickedId, pickedRank, pickedStyle, isOverride) => {
+      return worker.fetch(
+        new Request("https://worker.test/api/dict/observe", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-App-Key": "app-secret-123",
+            "CF-Connecting-IP": ip,
+          },
+          body: JSON.stringify({
+            schema: 1,
+            app_version: "0.37.0",
+            dict_version: "2027-01-02.12",
+            device_hash: devHash,
+            items: [
+              {
+                obs_key: `skill:combat:1046_${pickedId}`,
+                obs_kind: "skill_choice",
+                chapter_family: "blizzard",
+                clean_grade: "gold",
+                conflict_local: isOverride ? 1 : 0,
+                payload: {
+                  main_char_id: 1046,
+                  round: 18,
+                  skill_mode: "combat",
+                  picked_skill_id: pickedId,
+                  picked_rank: pickedRank,
+                  picked_style_key: pickedStyle,
+                  top1_skill_id: 210418,
+                  top1_style_key: "best",
+                  cand_skill_ids: [210418, 210028, 210288],
+                  cand_mismatch_ids: [210028],
+                  is_override: isOverride,
+                },
+              },
+            ],
+          }),
+        }),
+        env,
+        {}
+      );
+    };
+
+    assert.equal((await sendSkillObs("1111222233334444", "198.51.100.81", 210028, 3, "mismatch", true)).status, 200);
+    // 同一设备当日重复提交必须被 dict_observations UNIQUE 去重，绝不重复累加 skill_choice_stats
+    const rDup = await sendSkillObs("1111222233334444", "198.51.100.81", 210028, 3, "mismatch", true);
+    assert.equal((await rDup.json()).deduplicated, 1);
+    assert.equal((await sendSkillObs("2222333344445555", "198.51.100.82", 210028, 3, "mismatch", true)).status, 200);
+    assert.equal((await sendSkillObs("3333444455556666", "198.51.100.83", 210418, 1, "best", false)).status, 200);
+
+    // 未鉴权必须返回 403
+    const rNoAuth = await worker.fetch(new Request("https://worker.test/api/dict/skill-radar"), env, {});
+    assert.equal(rNoAuth.status, 403);
+
+    // 管理员查询异常告警榜：210028 (mismatch) 曝光 3 / 被选 2 / 逆选 2 -> pick_rate=0.6667 -> anomaly_level="high"
+    const rRadar = await worker.fetch(
+      new Request("https://worker.test/api/dict/skill-radar?days=14&mode=combat&min_shown=3&only_anomalies=1", {
+        method: "GET",
+        headers: { "X-Stats-Key": "admin-secret-999" },
+      }),
+      env,
+      {}
+    );
+    assert.equal(rRadar.status, 200);
+    const dRadar = await rRadar.json();
+    assert.equal(dRadar.ok, true);
+    assert.equal(dRadar.anomaly_count, 1);
+    assert.equal(dRadar.items.length, 1);
+    assert.equal(dRadar.items[0].char_id, 1046);
+    assert.equal(dRadar.items[0].skill_id, 210028);
+    assert.equal(dRadar.items[0].style_key, "mismatch");
+    assert.equal(dRadar.items[0].shown_cnt, 3);
+    assert.equal(dRadar.items[0].picked_cnt, 2);
+    assert.equal(dRadar.items[0].override_picked_cnt, 2);
+    assert.equal(dRadar.items[0].anomaly_level, "high");
+  }
+
+  // ==========================================================================
+  // 13. 跨位数整数键 canonical JSON 与 Python sort_keys=True 字节级 SHA-256 一致性回归
+  // ==========================================================================
+  {
+    const sample = {
+      schema: 1,
+      dict_version: "2027-01-03.2",
+      ingest_enabled: true,
+      min_client_version: "0.32.0",
+      published_at: "2027-01-03T00:00:00Z",
+      notes: "int-key-lex-order-test",
+      sig: "",
+      store_items: { blizzard: {}, ch5: {} },
+      blizzard_gashapon: {},
+      gasha_specs: { blizzard: {}, ch5: {} },
+      event_choices: {
+        "81074": { name: "闪堂电许愿事件", branches: { "2": { ps: 40 } } },
+        "9104103": { name: "岚山心愿#9104103", branches: { "3": { ps: 20 } } },
+        "31003014": { name: "事件#31003014", branches: { "2": { max_props: { "102": 70 } } } },
+        "31003028": { name: "神谕之牌·一", branches: { "2": { max_props: { "103": 70 } } } },
+      },
+      wish_tasks: {},
+      wish_guides: {},
+      skill_overrides: {},
+      verified_overrides: {},
+    };
+    const canonical = mod.canonicalOverlayJson(sample);
+    // 严格字典序："31003014" < "31003028" < "81074" < "9104103"（禁止 V8 按数值把 81074 排到 31003014 前面）
+    const i31003014 = canonical.indexOf('"31003014"');
+    const i31003028 = canonical.indexOf('"31003028"');
+    const i81074 = canonical.indexOf('"81074"');
+    const i9104103 = canonical.indexOf('"9104103"');
+    assert.ok(i31003014 > 0 && i31003014 < i31003028 && i31003028 < i81074 && i81074 < i9104103);
+    const jsSha = await mod.computeOverlaySha256(sample);
+    assert.match(jsSha, /^[0-9a-f]{64}$/);
+  }
+
   console.log("WORKER_CROWD_DICT_V1_OK");
 } finally {
   Date.now = origDateNow;

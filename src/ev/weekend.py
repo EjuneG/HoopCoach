@@ -266,8 +266,7 @@ def format_weekend_summary_and_badges(
             return f"免费道具#{bid}"
 
         _cash_unlock_wk = [b for b in _rec_free_buys_wk if b.get("is_cash_unlock")]
-        _pure_free_wk = [b for b in _rec_free_buys_wk if not b.get("is_discounted_zero") and not b.get("is_cash_unlock")]
-        _disc_zero_wk = [b for b in _rec_free_buys_wk if b.get("is_discounted_zero")]
+        _pure_free_wk = [b for b in _rec_free_buys_wk if not b.get("is_cash_unlock")]
         if _cash_unlock_wk and not _pure_free_wk:
             _cash_names_wk = " / ".join(_resolve_rec_free_name(x) for x in _cash_unlock_wk)
             hud_free_tip = f"🎁 0金凑钱：{_cash_names_wk}"
@@ -279,8 +278,7 @@ def format_weekend_summary_and_badges(
                 else f"🎁 0金：{_free_names_wk}"
             )
         else:
-            _disc_names_wk = " / ".join(_resolve_rec_free_name(x) for x in _disc_zero_wk)
-            hud_free_tip = f"🏷️ 折0金：{_disc_names_wk}"
+            hud_free_tip = ""
     else:
         hud_free_tip = ""
     hud_shop_tip = ""

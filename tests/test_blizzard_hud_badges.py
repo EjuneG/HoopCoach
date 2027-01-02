@@ -1648,6 +1648,7 @@ class TestBlizzardHudBadges(unittest.TestCase):
             store_item_catalog=cat,
             extract_weekday_shop_items_fn=lambda st, sc, strategy=None: [
                 {"id": 31019, "kind": "stat", "name": "投射秘籍", "count": 1, "price": 30},
+                {"id": 31015, "kind": "stat", "name": "偶然饮料", "count": 1, "price": 0},
             ],
         )
         chk_m = [sp for sp in specs_m if sp.get("row_group") == "store_checklist"]

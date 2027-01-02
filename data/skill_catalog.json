@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2027-01-01T04:56:47+08:00",
+  "updated_at": "2027-01-02T23:10:32+08:00",
   "notes": "《篮球少女：飞跃巅峰》全量技能真值库（同步自 hoopgirls.live/data/skills.json 并关联 characters.json）。包含普通技/动作蓝卡/高级金技/红色进化彩技/角色固有与专属被动，附带上下位覆盖链、职责位置偏好与双维进攻触发域。",
   "skills": {
     "200101": {
@@ -1662,7 +1662,8 @@
       "preferred_roles": [
         "防守者"
       ],
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "速度"
     },
     "210029": {
       "skill_id": 210029,
@@ -1670,7 +1671,7 @@
       "rarity": "蓝",
       "quality": 1,
       "role_tag": "通用",
-      "desc": "获得动作卡【大力抢断】",
+      "desc": "获得动作卡【大力抢断】[力]，动作威力：防守*70%+弹跳*30%",
       "source": "hoopgirls.live:skills.json",
       "is_action_card": true,
       "rank": 25,
@@ -1683,7 +1684,17 @@
       "preferred_roles": [
         "防守者"
       ],
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "力量",
+      "preferred_attrs": [
+        "防守",
+        "弹跳"
+      ],
+      "action_attr_weights": {
+        "防守": 70,
+        "弹跳": 30
+      },
+      "short_desc": "获得[力]大力抢断动作(防守70%+弹跳30%)"
     },
     "210030": {
       "skill_id": 210030,
@@ -1704,7 +1715,16 @@
       "preferred_roles": [
         "防守者"
       ],
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "技巧",
+      "preferred_attrs": [
+        "防守",
+        "投射"
+      ],
+      "action_attr_weights": {
+        "防守": 70,
+        "投射": 30
+      }
     },
     "210036": {
       "skill_id": 210036,
@@ -1905,7 +1925,8 @@
       "preferred_roles": [
         "防守者"
       ],
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "速度"
     },
     "210047": {
       "skill_id": 210047,
@@ -1927,7 +1948,8 @@
       "preferred_roles": [
         "防守者"
       ],
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "力量"
     },
     "210048": {
       "skill_id": 210048,
@@ -1949,7 +1971,8 @@
       "preferred_roles": [
         "防守者"
       ],
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "技巧"
     },
     "210049": {
       "skill_id": 210049,
@@ -6138,7 +6161,8 @@
       "preferred_roles": [
         "防守者"
       ],
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "速度"
     },
     "210282": {
       "skill_id": 210282,
@@ -6160,7 +6184,8 @@
       "preferred_roles": [
         "防守者"
       ],
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "速度"
     },
     "210283": {
       "skill_id": 210283,
@@ -8278,7 +8303,8 @@
         "防守": 80,
         "弹跳": 40
       },
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "速度"
     },
     "210391": {
       "skill_id": 210391,
@@ -8531,7 +8557,8 @@
         "防守": 70,
         "运控": 30
       },
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "速度"
     },
     "210401": {
       "skill_id": 210401,
@@ -8695,7 +8722,8 @@
         "防守": 80,
         "运控": 40
       },
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "速度"
     },
     "210406": {
       "skill_id": 210406,
@@ -9470,7 +9498,8 @@
         "防守": 90,
         "弹跳": 50
       },
-      "skill_trigger_domain": "defense_action"
+      "skill_trigger_domain": "defense_action",
+      "card_style": "速度"
     },
     "210464": {
       "skill_id": 210464,
@@ -9484,14 +9513,14 @@
       "pt_cost": 10,
       "level": 1,
       "source": "verified_live_capture:equip_13004",
-      "preferred_roles": [
-        "防守者"
-      ],
-      "preferred_style": "速度",
       "skill_group": 210464,
       "replaced_by_skill_ids": [
         210465
-      ]
+      ],
+      "preferred_roles": [
+        "防守者"
+      ],
+      "preferred_style": "速度"
     },
     "210465": {
       "skill_id": 210465,
@@ -9509,10 +9538,10 @@
         210464
       ],
       "net_score_delta_on_upgrade": 25,
+      "source": "verified_live_capture:equip_13004",
       "preferred_roles": [
         "防守者"
       ],
-      "source": "verified_live_capture:equip_13004",
       "preferred_style": "速度"
     },
     "210531": {

@@ -353,6 +353,8 @@ def extract_complete_edu_model_token(buf: str, last_line: str) -> Optional[str]:
 
 _RE_CHOOSE_ROLE_START = re.compile(r"\brequest_call\s*:\s*client\.cs_choose_role\b")
 _RE_ENTER_GAME_START = re.compile(r"\bdispatch\s*:\s*client\.sc_enter_game\b")
+_RE_CHOOSE_ROLE_START_B = re.compile(rb"\brequest_call\s*:\s*client\.cs_choose_role\b")
+_RE_ENTER_GAME_START_B = re.compile(rb"\bdispatch\s*:\s*client\.sc_enter_game\b")
 _RE_COMMIT_EVENT_START = re.compile(r"\[SDK_JF\]\s*CommitEvent\b")
 _RE_NEW_PACKET_HEADER = re.compile(r"(?:\brequest_call\s*:|\bdispatch\s*:|\[EDU_MODEL\])")
 _RE_BRACKET_TAG_START = re.compile(r"^(?:\[\d{2,4}[-/]\d{2}|\[[A-Za-z0-9_]+\])")
@@ -770,7 +772,9 @@ def extract_last_role_identity_before_offset(
 ) -> dict[str, str]:
     """
     反向块扫描 `[0, end_offset)` 中最后一次出现的权威登录身份 `(role_id, role_name)`。
-    用于冷启动快速回放跳过前段大日志时，仍能命中中途切号后的真实当前账号。
+    仅认真实协议头 `request_call: client.cs_choose_role` / `dispatch: client.sc_enter_game`，
+    自动跳过 `[INFO][LOGIN]cs_choose_role`、`dispatch: client.cs_choose_role`、Lua 调用栈等非锚点同名行；
+    命中后向后补扫至 `end_offset` 以同步补齐同账号的 `[SDK_JF] CommitEvent` 昵称。
     """
     if not path or end_offset <= 0:
         return extract_role_identity_from_log_file(path, max_lines=12000)
@@ -785,44 +789,68 @@ def extract_last_role_identity_before_offset(
                 return {"role_id": "", "role_name": ""}
 
             cursor = limit
-            anchor_start = -1
+            tried_offsets: set[int] = set()
             while cursor > 0:
                 win_start = max(0, cursor - step)
                 read_end = min(limit, cursor + overlap) if cursor < limit else limit
                 fb.seek(win_start)
                 buf = fb.read(read_end - win_start)
-                pos_enter = buf.rfind(b"sc_enter_game")
-                pos_choose = buf.rfind(b"cs_choose_role")
-                best = max(pos_enter, pos_choose)
-                if best != -1:
-                    line_nl = buf.rfind(b"\n", 0, best)
-                    anchor_start = win_start + (line_nl + 1 if line_nl != -1 else 0)
-                    break
+
+                candidates: list[int] = []
+                for pat in (_RE_ENTER_GAME_START_B, _RE_CHOOSE_ROLE_START_B):
+                    for m in pat.finditer(buf):
+                        line_nl = buf.rfind(b"\n", 0, m.start())
+                        abs_start = win_start + (line_nl + 1 if line_nl != -1 else 0)
+                        if abs_start < limit and abs_start not in tried_offsets:
+                            candidates.append(abs_start)
+
+                if candidates:
+                    # 从最新锚点向前逐个试探，防止末尾残缺/空包阻塞前序有效登录锚点
+                    for anchor_start in sorted(set(candidates), reverse=True):
+                        tried_offsets.add(anchor_start)
+                        probe = RoleIdentityTracker()
+                        fb.seek(anchor_start)
+                        pos = anchor_start
+                        probe_lines = 0
+                        # 第一段：先在锚点附近最多 200 行内验证能否解出权威 role_id
+                        while pos < limit and probe_lines < 200:
+                            raw_line = fb.readline()
+                            if not raw_line:
+                                break
+                            pos += len(raw_line)
+                            probe_lines += 1
+                            if (
+                                probe._pending_kind is None
+                                and b"cs_choose_role" not in raw_line
+                                and b"sc_enter_game" not in raw_line
+                                and b"CommitEvent" not in raw_line
+                            ):
+                                continue
+                            probe.feed_line(raw_line.decode("utf-8", errors="ignore"))
+                            if probe.role_id and probe._pending_kind is None:
+                                break
+                        if not probe.role_id:
+                            continue
+
+                        # 第二段：已命中最后一次有效登录，继续顺扫至 limit 吸收该账号的 CommitEvent 昵称
+                        while pos < limit:
+                            raw_line = fb.readline()
+                            if not raw_line:
+                                break
+                            pos += len(raw_line)
+                            if (
+                                probe._pending_kind is None
+                                and b"cs_choose_role" not in raw_line
+                                and b"sc_enter_game" not in raw_line
+                                and b"CommitEvent" not in raw_line
+                            ):
+                                continue
+                            probe.feed_line(raw_line.decode("utf-8", errors="ignore"))
+                        return {"role_id": probe.role_id, "role_name": probe.role_name}
+
                 if win_start == 0:
                     break
                 cursor = win_start
-
-            if anchor_start < 0:
-                return extract_role_identity_from_log_file(path, max_lines=12000)
-
-            tracker = RoleIdentityTracker()
-            fb.seek(anchor_start)
-            pos = anchor_start
-            while pos < limit:
-                raw_line = fb.readline()
-                if not raw_line:
-                    break
-                pos += len(raw_line)
-                if (
-                    tracker._pending_kind is None
-                    and b"cs_choose_role" not in raw_line
-                    and b"sc_enter_game" not in raw_line
-                    and b"CommitEvent" not in raw_line
-                ):
-                    continue
-                tracker.feed_line(raw_line.decode("utf-8", errors="ignore"))
-            if tracker.role_id:
-                return {"role_id": tracker.role_id, "role_name": tracker.role_name}
     except OSError:
         return {"role_id": "", "role_name": ""}
-    return extract_role_identity_from_log_file(path, max_lines=12000)
+    return {"role_id": "", "role_name": ""}

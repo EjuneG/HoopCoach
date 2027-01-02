@@ -33,6 +33,7 @@ from .primitives import (
     has_next_week_note_egg_window,
     has_pending_blizzard_shop_ppa_growth,
     is_note_egg_exhausted,
+    is_shop_refresh_eve,
     is_store_item_buyable,
 )
 from .strategy import calc_store_lineup_mult, fast_strategy_archetype, get_passive_sat_allowance
@@ -298,14 +299,12 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                 if is_shira_sp
                 else (meta["name"] if meta else f"免费道具#{iid}")
             )
-            is_disc_zero_wk = bool(price == 0 and is_store_item_arashiyama_restockable(it, state))
             free_items.append({
                 "id": iid,
                 "name": name,
                 "num": rec_free_qty,
                 "price": 0,
                 "is_shirakami": is_shira_free,
-                "is_discounted_zero": is_disc_zero_wk,
             })
             continue
 
@@ -395,6 +394,21 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                     "deferred_ppa_stamina": defer_ppa_stam_w1,
                     "is_restockable": is_store_item_arashiyama_restockable(it, state),
                 })
+                # 377 买单末日 / 刷店前夜且 0 金正属性酸奶（如 1141/1142/31053）：即使满体也能白拿免费属性，纳入投资候选防漏单
+                if price == 0 and stat_ev > 0.0 and (_free_spree_sat_last or is_shop_refresh_eve(state)):
+                    is_st_rst_p = is_store_item_arashiyama_restockable(it, state)
+                    for _ in range(max(1, min(int(num), 3))):
+                        inv_candidates.append({
+                            "id": iid,
+                            "cat": "special",
+                            "name": meta["name"],
+                            "num": 1,
+                            "price": 0,
+                            "unit_ev": stat_ev,
+                            "w_gain": 0,
+                            "tag": "折0金免费属性",
+                            "is_restockable": is_st_rst_p,
+                        })
             elif meta["cat"] == "bond" and next_week_trains > 0:
                 b_info = calc_shop_bond_item_ev(iid, price, state, strategy=strategy)
                 b_ev = b_info["ev"]
@@ -498,6 +512,29 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                     wait_lbl = f"⏳周日R21买覆温泉{min(3, days - 1)}训"
                 else:
                     wait_lbl = f"⏳周二买覆{min(4, days)}训"
+                # 龙宫寺 377 买单末日（明天涨回原价）且 0 金 Buff 在窗口内仍有覆盖训练时纳入 inv_candidates 统一竞争
+                if (
+                    price == 0
+                    and (377 in _as_shop)
+                    and (int(_sr_shop.get(377, 1) or 1) <= 1)
+                    and (not sid_wk or sid_wk not in _as_shop)
+                ):
+                    cov_377 = count_training_days_in_window(
+                        exp_r_shop, days, has_sat_train=has_doumeki_in_lineup(state), state=state
+                    )
+                    if cov_377 > 0:
+                        b377_ev = round(max(8.0, cov_377 * 14.0), 1)
+                        inv_candidates.append({
+                            "id": iid,
+                            "cat": "buff",
+                            "name": meta["name"],
+                            "num": 1,
+                            "price": 0,
+                            "unit_ev": b377_ev,
+                            "w_gain": 0,
+                            "tag": f"买单末日覆{cov_377}训",
+                            "is_restockable": is_store_item_arashiyama_restockable(it, state),
+                        })
                 value_items.append({
                     "id": iid,
                     "cat": "buff",
@@ -597,7 +634,12 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                         and (exp_r_shop in (6, 7))
                         and has_pending_blizzard_shop_ppa_growth(state)
                     )
-                    if (next_week_trains > 0 or (is_bliz_shop and not is_final_single_weekend)) and unit_ev >= 4.0 and allow_weekend_stat_buy and not is_bliz_w1_defer_ppa_stat:
+                    is_bliz_defer_zero_stat = bool(price == 0 and is_blizzard_deferred_free_gift(it, state))
+                    stat_eligible_inv = (
+                        (unit_ev >= 4.0 and allow_weekend_stat_buy)
+                        or (price == 0 and unit_ev > 0.0 and not is_bliz_defer_zero_stat)
+                    )
+                    if (next_week_trains > 0 or (is_bliz_shop and not is_final_single_weekend)) and stat_eligible_inv and not is_bliz_w1_defer_ppa_stat:
                         split_cnt = min(int(num), 3)
                         is_st_rst = is_store_item_arashiyama_restockable(it, state)
                         for _ in range(max(1, split_cnt)):
@@ -682,7 +724,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
 
     def plan_final_shop_stats(avail_gold: int, init_props: dict = None) -> dict:
         """毕业前最后周末(R48, 仅周六1动)：在给定剩余金币预算 avail_gold 下，动态递推属性上限与1200折半求商店加属性道具的最优购买组合"""
-        if not is_final_single_weekend or avail_gold <= 0 or not stat_shop_items:
+        if not is_final_single_weekend or avail_gold < 0 or not stat_shop_items:
             return {"str": "", "cost": 0, "ev": 0.0, "items": []}
         start_props = dict(init_props if init_props is not None else props)
         best_combo = (0.0, 0, -1.0, [], [])  # (ev, -cost, tie_sum, picked_list, items_list)
@@ -851,13 +893,13 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
         spec_idx = [i for i, x in enumerate(cands) if x["cat"] in ("special", "gold_arb", "buff")]
         stat_idx = [i for i, x in enumerate(cands) if x["cat"] == "stat"]
 
-        # 1) bond 子表（含 w_gain，按 cost 保留最大 ev；同 ev 保留更大 w_gain；支持同款多件递推）
+        # 1) bond 子表（含 w_gain，按 cost 保留最大 ev；同 ev 保留更大 w_gain；支持同款多件递推与 0 金非空选）
         base_tram = dict(state.get("supactor_trammel") or state.get("supactor_card_trammel") or {})
-        bond_tbl: dict[int, tuple[float, int, list[tuple[int, str]]]] = {0: (0.0, 0, [])}
+        bond_tbl: dict[int, tuple[float, int, list[tuple[int, str]]]] = {}
 
         def _enum_bond(pos: int, cur_tram: dict, acc_ev: float, cost: int, w_g: int, picked: list):
             if pos >= len(bond_idx):
-                if cost > 0:
+                if picked:
                     prev = bond_tbl.get(cost)
                     if prev is None or (acc_ev, w_g) > (prev[0], prev[1]):
                         bond_tbl[cost] = (acc_ev, w_g, list(picked))
@@ -896,13 +938,13 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
         if bond_idx:
             _enum_bond(0, base_tram, 0.0, 0, 0, [])
 
-        # 2) facility 子表（与原 _dfs_inv 100% 同口径：从 base_fac_lvs 起点递推 cur_lv_override；支持同款多本递推）
+        # 2) facility 子表（与原 _dfs_inv 100% 同口径：从 base_fac_lvs 起点递推 cur_lv_override；支持同款多本递推与 0 金非空选）
         base_fac_lvs = dict(resolve_effective_focus_levels(state))
-        fac_tbl: dict[int, tuple[float, list[tuple[int, str]]]] = {0: (0.0, [])}
+        fac_tbl: dict[int, tuple[float, list[tuple[int, str]]]] = {}
 
         def _enum_fac(pos: int, cur_lvs: dict, acc_ev: float, cost: int, picked: list):
             if pos >= len(fac_idx):
-                if cost > 0:
+                if picked:
                     prev = fac_tbl.get(cost)
                     if prev is None or acc_ev > prev[0]:
                         fac_tbl[cost] = (acc_ev, list(picked))
@@ -942,7 +984,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
         if fac_idx:
             _enum_fac(0, base_fac_lvs, 0.0, 0, [])
 
-        # 3) stat + special 子表（同 ID 拆件分组；单维可独立维先卷积，多维耦合做精确枚举 + 全模式缓存）
+        # 3) stat + special 子表（同 ID 拆件分组；空选与 0 金非空选独立保留防同键覆盖）
         cand_tie_w = [
             float(c.get("unit_ev", 0.0) or 0.0) * float(c.get("tie_score", 0.0) or 0.0)
             for c in cands
@@ -961,7 +1003,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                 return _pk_tie_score(pk_new) > _pk_tie_score(prev[1])
             return False
 
-        stat_tbl: dict[int, tuple[float, list[tuple[int, str]]]] = {0: (0.0, [])}
+        stat_tbl: dict[int, tuple[float, list[tuple[int, str]]]] = {}
         base_props = dict(props)
         if stat_idx:
             groups_by_id: dict[int, list[int]] = {}
@@ -977,17 +1019,17 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                 (get_store_item_meta(iid_g, state) or {}).get("mode", "single") != "single" for iid_g in group_order
             )
             if not has_multi_dim:
-                # 全单维：按 stat_id 严格独立分解 + 1D 价格卷积（绝对 O(sum(dim_states) + D * C)）
+                # 全单维：按 stat_id 严格独立分解 + 1D 价格卷积（允许 0 金非空选，空选单独显式保留）
                 by_dim: dict[int, list[list[int]]] = {}
                 for iid_g in group_order:
                     st_dim = int((get_store_item_meta(iid_g, state) or {}).get("stat", 0) or 0)
                     by_dim.setdefault(st_dim, []).append(groups_by_id[iid_g])
                 for dim_groups in by_dim.values():
-                    dim_tbl: dict[int, tuple[float, list[tuple[int, str]]]] = {0: (0.0, [])}
+                    dim_tbl: dict[int, tuple[float, list[tuple[int, str]]]] = {}
 
                     def _enum_dim(g_pos: int, cur_p: dict, acc_ev: float, cost: int, picked: list):
                         if g_pos >= len(dim_groups):
-                            if cost > 0:
+                            if picked:
                                 prev = dim_tbl.get(cost)
                                 if _is_better_ev_pk(acc_ev, picked, prev):
                                     dim_tbl[cost] = (acc_ev, list(picked))
@@ -1013,12 +1055,11 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                             picked.pop()
 
                     _enum_dim(0, base_props, 0.0, 0, [])
-                    if len(dim_tbl) > 1:
+                    if dim_tbl:
                         nxt_tbl = dict(stat_tbl)
-                        for c1, (e1, pk1) in stat_tbl.items():
+                        base_stat_items = [(0, (0.0, []))] + list(stat_tbl.items())
+                        for c1, (e1, pk1) in base_stat_items:
                             for c2, (e2, pk2) in dim_tbl.items():
-                                if c2 == 0:
-                                    continue
                                 nc = c1 + c2
                                 ne = e1 + e2
                                 pk_c = pk1 + pk2
@@ -1032,7 +1073,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
 
                 def _enum_stat_all(g_pos: int, cur_p: dict, acc_ev: float, cost: int, picked: list):
                     if g_pos >= len(all_groups):
-                        if cost > 0:
+                        if picked:
                             prev = stat_tbl.get(cost)
                             if _is_better_ev_pk(acc_ev, picked, prev):
                                 stat_tbl[cost] = (acc_ev, list(picked))
@@ -1059,14 +1100,14 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
 
                 _enum_stat_all(0, base_props, 0.0, 0, [])
 
-        # 融入 special（白神 2★ 30 金特供等，互相独立 0/1 卷积）
+        # 融入 special/gold_arb/buff（互相独立 0/1 卷积，显式包含空选基态）
         for ci in spec_idx:
             it_sp = cands[ci]
             sp_c = int(it_sp["price"])
             sp_e = float(it_sp["unit_ev"])
             sp_t = str(it_sp.get("tag") or "白神特供")
             nxt_tbl = dict(stat_tbl)
-            for c1, (e1, pk1) in stat_tbl.items():
+            for c1, (e1, pk1) in [(0, (0.0, []))] + list(stat_tbl.items()):
                 nc = c1 + sp_c
                 ne = e1 + sp_e
                 pk_sp = pk1 + [(ci, sp_t)]
@@ -1075,32 +1116,36 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                     nxt_tbl[nc] = (ne, pk_sp)
             stat_tbl = nxt_tbl
 
-        # 4) 合并 fac_tbl × stat_tbl -> non_bond_tbl（并预先做单调 Pareto 压缩加速下一层卷积）
+        # 4) 合并 fac_tbl × stat_tbl -> non_bond_tbl（显式保留空选与 0 金非空选）
+        fac_entries = [(0, (0.0, []))] + list(fac_tbl.items())
+        stat_entries = [(0, (0.0, []))] + list(stat_tbl.items())
         non_bond_raw: dict[int, tuple[float, list[tuple[int, str]]]] = {}
-        for cf, (ef, pkf) in fac_tbl.items():
-            for cs, (es, pks) in stat_tbl.items():
+        for cf, (ef, pkf) in fac_entries:
+            for cs, (es, pks) in stat_entries:
+                pk_nb = pkf + pks
+                if not pk_nb:
+                    continue
                 nc = cf + cs
                 ne = ef + es
-                pk_nb = pkf + pks
                 prev = non_bond_raw.get(nc)
                 if _is_better_ev_pk(ne, pk_nb, prev):
                     non_bond_raw[nc] = (ne, pk_nb)
-        non_bond_pareto: list[tuple[int, float, list[tuple[int, str]]]] = []
-        best_nb_ev = -1.0
+        non_bond_pareto: list[tuple[int, float, list[tuple[int, str]]]] = [(0, 0.0, [])]
+        best_nb_ev = 0.0
         for c_k in sorted(non_bond_raw.keys()):
             e_k, pk_k = non_bond_raw[c_k]
-            if c_k == 0 or e_k > best_nb_ev + 1e-9:
+            if e_k > best_nb_ev + 1e-9:
                 non_bond_pareto.append((c_k, e_k, pk_k))
-                if e_k > best_nb_ev:
-                    best_nb_ev = e_k
+                best_nb_ev = e_k
 
         # 5) 合并 bond_tbl × non_bond_pareto -> 全局严格 Pareto 前沿（按 cost 升序仅保留严格递增 ev）
         # 带日向巡(1047)时按购买件数 mod 3 分桶保留前沿，防止“名义多花少量金币但恰好凑满 3 件触发返 30 金”的组合被误剪；
         # 未带日向巡时保持原单桶路径 0.000 零漂移。
+        bond_entries = [(0, (0.0, 0, []))] + list(bond_tbl.items())
         has_hinata_inv = get_hinata_rebate_cap(state) > 0
         if has_hinata_inv:
             bucket_by_mod: dict[int, dict[int, tuple[float, int, list[tuple[int, str]]]]] = {0: {}, 1: {}, 2: {}}
-            for cb, (eb, wb, pkb) in bond_tbl.items():
+            for cb, (eb, wb, pkb) in bond_entries:
                 for cnb, enb, pknb in non_bond_pareto:
                     pk_all = pkb + pknb
                     if not pk_all:
@@ -1131,7 +1176,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
             _pareto_inv_frontier = frontier
         else:
             total_by_cost: dict[int, tuple[float, int, list[tuple[int, str]]]] = {}
-            for cb, (eb, wb, pkb) in bond_tbl.items():
+            for cb, (eb, wb, pkb) in bond_entries:
                 for cnb, enb, pknb in non_bond_pareto:
                     pk_all = pkb + pknb
                     if not pk_all:
@@ -1174,7 +1219,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
         - 彻底消除旧版死常数 0.36 与非线性 keep_gold_ev 打架（650 金任务期自动零买入不亏分、W3 守 120 底仓、W6 溢出期自动买赚分道具）；
         - 基于精确子表分解与全局 Pareto 前沿查表，100% 严格等价于暴力穷举（0 误剪）且热路径 O(|Pareto|)。
         """
-        if is_final_single_weekend or avail_gold <= 0 or not inv_candidates:
+        if is_final_single_weekend or avail_gold < 0 or not inv_candidates:
             return {"str": "", "cost": 0, "ev": 0.0, "net_ev": 0.0, "w_gain": 0, "items": []}
 
         use_nb_inv = bool(note_egg_bought is True and not _note_egg_exhausted_base)
@@ -1220,7 +1265,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
             arashi_bonus_inv = 0.0
             if arashi_prof_wk["active"] and arashi_prof_wk["rem_total"] > 0 and picked_list:
                 rem_bud_inv = max(0, int(avail_gold) - int(spent_g)) + int(eff_hinata_inv)
-                if rem_bud_inv > 0:
+                if rem_bud_inv > 0 or any(int(cands_ref_inv[p_idx]["price"]) == 0 for p_idx, _ in picked_list):
                     pk_entries_inv = [
                         {
                             "id": int(cands_ref_inv[p_idx]["id"]),
@@ -1832,6 +1877,7 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
         "free_items": free_items,
         "stamina_items": stamina_items,
         "value_items": value_items,
+        "inv_candidates": inv_candidates,
         "allow_weekend_stat_buy": allow_weekend_stat_buy,
         "rem_trains_now": rem_trains_now,
         "plan_final_shop_stats": plan_final_shop_stats,

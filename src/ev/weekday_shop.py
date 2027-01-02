@@ -25,6 +25,7 @@ from .primitives import (
     count_training_days_in_window,
     get_blizzard_onsen_r25_ps_req,
     get_chapter_cfg_id,
+    get_crit_ready_equipment_count,
     get_store_item_meta,
     get_store_potion_effective_ps,
     get_weekday_supply_vps_scale,
@@ -1003,7 +1004,7 @@ def eval_weekday_zero_fail_advice(
             continue
         iid = int(it.get("id", 0) or 0)
         price = int(it.get("price", 0) or 0)
-        if price <= 0 or price > gold:
+        if price < 0 or price > gold:
             continue
         meta = get_store_item_meta(iid, state)
         if not meta or meta.get("cat") != "buff" or meta.get("subcat") != "zero_fail":
@@ -1568,12 +1569,16 @@ def plan_weekday_paid_shop_items(
     zf_active_rem_b = int((state.get("state_rounds") or {}).get(205, 0) or 0) if (205 in active_states) else 0
     zf_planned_days_b = int((zf_adv or {}).get("days", 0) or 0)
     zf_shield_cov_b = max(zf_active_rem_b, zf_planned_days_b)
-    if not is_match_day_round(state, exp_r):
+    is_match_day_b = is_match_day_round(state, exp_r)
+    is_377_last_day_b = (377 in active_states) and (int((state.get("state_rounds") or {}).get(377, 1) or 1) <= 1)
+    if (not is_match_day_b) or is_377_last_day_b:
         for it in store_items:
             iid, price = it["id"], it["price"]
             meta = get_store_item_meta(iid, state)
             rem_gold_b = max(0, gold - spent_planned)
             if not meta or meta.get("cat") != "buff" or rem_gold_b < price:
+                continue
+            if is_match_day_b and price > 0:
                 continue
             sid = meta.get("state_id")
             if sid and sid in active_states:
@@ -1581,6 +1586,25 @@ def plan_weekday_paid_shop_items(
             subcat = meta.get("subcat", "")
             days = meta.get("days", 3)
             cov_trains = count_training_days_in_window(exp_r, days, has_sat_train=has_sat, state=state)
+            if is_match_day_b:
+                # 比赛日仅在 377 买单末日抢领次日会涨回原价且后续窗口内有训练的 0 金持续 Buff（排除 zero_fail）
+                if subcat == "zero_fail" or cov_trains <= 0:
+                    continue
+                if subcat == "equip_boost_ps":
+                    crit_r_m, tracked_m = get_crit_ready_equipment_count(state)
+                    if tracked_m > 0 and crit_r_m == 0:
+                        continue
+                out.append({
+                    "id": int(iid),
+                    "kind": "buff",
+                    "name": clean_store_item_display_name(str(meta.get("name") or f"道具#{iid}")),
+                    "count": 1,
+                    "price": 0,
+                    "note": "买单末日",
+                    "is_gamble": False,
+                    "breaks_reserve": False,
+                })
+                continue
             rem_spendable_b = max(0, gold - gold_reserve - max(pot_reserve, pot_spent_before_buff) - buff_spent)
             rem_non_pot_b = max(0, non_pot_spendable - spent_planned)
             st_buff_eval = dict(state, gold=rem_gold_b) if spent_planned > 0 else state
@@ -1774,7 +1798,7 @@ def plan_weekday_paid_shop_items(
         stock_bb = max(1, min(int(best_it.get("num", 1) or 1), 3))
         buy_cnt_bb = 1
         sim_gold_bb = max(0, int(gold) - spent_planned - p_bb)
-        if stock_bb > 1 and p_bb > 0 and sim_gold_bb >= p_bb:
+        if stock_bb > 1 and p_bb >= 0 and sim_gold_bb >= p_bb:
             gb_bb, gu_bb, pu_bb = get_shop_bond_gain_branches(int(best_it["id"]), state, include_shelf_restock=True)
             gain_bb = int(round((1.0 - pu_bb) * gb_bb + pu_bb * gu_bb))
             base_tram_bb = dict(state.get("supactor_trammel") or state.get("supactor_card_trammel") or {})
@@ -1829,7 +1853,7 @@ def plan_weekday_paid_shop_items(
         stock_ff = max(1, min(int(best_fit.get("num", 1) or 1), 3))
         buy_cnt_ff = 1
         sim_gold_ff = max(0, int(gold) - spent_planned - p_ff)
-        if stock_ff > 1 and p_ff > 0 and sim_gold_ff >= p_ff:
+        if stock_ff > 1 and p_ff >= 0 and sim_gold_ff >= p_ff:
             t_idx_ff = int(meta_f.get("train_idx", 1) or 1)
             lv_gain_ff = int(meta_f.get("lv_gain") or (2 if (int(best_fit["id"]) % 100 == 20) else 1))
             eff_lvs_ff = resolve_effective_focus_levels(state)
@@ -1919,7 +1943,7 @@ def plan_weekday_paid_shop_items(
                     sim_gold_st = max(0, sim_gold_st - p_st) + imm_sp1
                     sim_buy_cnt_st += 1
                     blz_step_idx += 1
-                    while buy_cnt < stock_st and p_st > 0 and sim_gold_st >= p_st:
+                    while buy_cnt < stock_st and p_st >= 0 and sim_gold_st >= p_st:
                         imm_spn, eff_spn = calc_hinata_buy3_rebate(state, cur_buy_cnt=sim_buy_cnt_st, step_buys=1)
                         g_opp_next = calc_keep_gold_ev(
                             sim_gold_st, state, strategy=strategy, _precomp=_kg_precomp_plan
@@ -1944,12 +1968,12 @@ def plan_weekday_paid_shop_items(
                     sim_buy_cnt_st += 1
                     blz_step_idx += 1
                     eff_min_net = float(c_st.get("eff_min_net", st_adv_b.get("min_net_ev", 6.0)) or 0.0)
-                    while buy_cnt < stock_st and p_st > 0 and p_st <= rem_stat_bud and p_st <= sim_gold_st:
+                    while buy_cnt < stock_st and p_st >= 0 and (p_st == 0 or p_st <= rem_stat_bud) and p_st <= sim_gold_st:
                         s_next = calc_shop_stat_item_ev(iid_st, state, strategy=strategy, cur_props=sim_props_st, cnt=1)
                         g_ev_next = float(s_next.get("ev", 0.0) or 0.0)
                         if g_ev_next <= 0.0:
                             break
-                        if (g_ev_next / float(p_st)) < 0.65:
+                        if p_st > 0 and (g_ev_next / float(p_st)) < 0.65:
                             break
                         if is_blz_st:
                             g_ev_next += calc_blizzard_buy5_marginal_ev(
@@ -2099,9 +2123,9 @@ def plan_weekday_paid_shop_items(
                     has_stat = any(cands_st[ci].get("cat") != "special" for ci, _, _ in cur_picks)
                     has_spec = any(cands_st[ci].get("cat") == "special" for ci, _, _ in cur_picks)
                     # 龙宫寺 650 档 R30 清仓：含白神 2★ 付费特供在内，全组合净支出严守 <= rem_stat_bud（余额铁律 >= 650）
-                    if is_ryuguji_eve_st and (gross_cost - imm_h) > rem_stat_bud:
+                    if is_ryuguji_eve_st and gross_cost > 0 and (gross_cost - imm_h) > rem_stat_bud:
                         return
-                    if has_stat and (stat_gross_cost - imm_h) > rem_stat_bud:
+                    if has_stat and stat_gross_cost > 0 and (stat_gross_cost - imm_h) > rem_stat_bud:
                         return
                     if gross_cost > sim_gold_st and not _cashflow_feasible_st(cur_picks):
                         return
@@ -2127,7 +2151,7 @@ def plan_weekday_paid_shop_items(
                             )
                         else:
                             rem_bud_ar = max(0, int(sim_gold_st - gross_cost) + reb_cash_ar)
-                        if rem_bud_ar > 0:
+                        if rem_bud_ar > 0 or any(int(cands_st[ci]["price"]) == 0 for ci, _, _ in cur_picks):
                             pk_entries_st = [
                                 {
                                     "id": int(cands_st[ci]["id"]),
@@ -2183,9 +2207,9 @@ def plan_weekday_paid_shop_items(
                 )
                 if gross_cost - max_imm_upper > sim_gold_st:
                     return
-                if is_ryuguji_eve_st and (gross_cost - max_imm_upper) > rem_stat_bud:
+                if is_ryuguji_eve_st and gross_cost > 0 and (gross_cost - max_imm_upper) > rem_stat_bud:
                     return
-                if stat_gross_cost - max_imm_upper > rem_stat_bud:
+                if stat_gross_cost > 0 and (stat_gross_cost - max_imm_upper) > rem_stat_bud:
                     return
 
                 # 分支 0：不买当前候选
@@ -2205,7 +2229,7 @@ def plan_weekday_paid_shop_items(
                     new_stat_gross = stat_gross_cost + (0 if is_spec_cur else p_cur * q_try)
                     if new_gross - max_imm_upper > sim_gold_st:
                         break
-                    if (not is_spec_cur) and (new_stat_gross - max_imm_upper > rem_stat_bud):
+                    if (not is_spec_cur) and p_cur > 0 and (new_stat_gross - max_imm_upper > rem_stat_bud):
                         break
                     if is_spec_cur:
                         u_ev_k = 95.0
@@ -3286,17 +3310,15 @@ def extract_weekday_shop_items(
         else:
             mf = get_store_item_meta(iid_f, state)
             nm_f = clean_store_item_display_name(str((mf or {}).get("name") or "")) or f"道具#{iid_f}"
-        is_disc_zero_f = bool(price_f == 0 and is_store_item_arashiyama_restockable(it_f, state))
         out.append({
             "id": iid_f,
-            "kind": "free" if is_disc_zero_f else ("free_urgent" if is_pre_rf else "free"),
+            "kind": "free_urgent" if is_pre_rf else "free",
             "name": nm_f,
             "count": rec_qty_f,
             "price": 0,
-            "note": "折0金" if is_disc_zero_f else ("刷店前" if is_pre_rf else ""),
+            "note": "刷店前" if is_pre_rf else "",
             "is_gamble": False,
             "breaks_reserve": False,
-            "is_discounted_zero": is_disc_zero_f,
         })
 
     best_train = next((x for x in (scored_cmds or []) if x.get("idx", 0) != 0), None)
@@ -3359,28 +3381,16 @@ def extract_weekday_shop_badge(
 
     free_u = [
         f"{x['name']}×{x['count']}" if int(x.get("count", 1) or 1) > 1 else x["name"]
-        for x in items if x["kind"] == "free_urgent" and not x.get("is_discounted_zero")
+        for x in items if x["kind"] == "free_urgent"
     ]
     free_n = [
         f"{x['name']}×{x['count']}" if int(x.get("count", 1) or 1) > 1 else x["name"]
-        for x in items if x["kind"] == "free" and not x.get("is_discounted_zero")
-    ]
-    disc_zero_prio_n = [
-        f"{x['name']}×{x['count']}" if int(x.get("count", 1) or 1) > 1 else x["name"]
-        for x in items
-        if x["kind"] in ("free", "free_urgent") and x.get("is_discounted_zero") and x.get("arashiyama_restock_prio")
-    ]
-    disc_zero_n = [
-        f"{x['name']}×{x['count']}" if int(x.get("count", 1) or 1) > 1 else x["name"]
-        for x in items
-        if x["kind"] in ("free", "free_urgent") and x.get("is_discounted_zero") and not x.get("arashiyama_restock_prio")
+        for x in items if x["kind"] == "free"
     ]
     if free_u:
         alerts.append(f"🎁 0金·速领 {' / '.join(free_u)}")
     elif free_n:
         alerts.append(f"🎁 0金 {' / '.join(free_n)}")
-    if disc_zero_prio_n:
-        alerts.append(f"🏷️ 折0金 {' / '.join(disc_zero_prio_n)}")
 
     pot_grp = [x for x in items if x["kind"] in ("passive_pot", "gamble_pot", "potion", "restock_pot")]
     if pot_grp:
@@ -3413,10 +3423,7 @@ def extract_weekday_shop_badge(
             cnt = max(1, int(x.get("count", 1) or 1))
             cnt_s = f"×{cnt}" if cnt > 1 else ""
             p_val = int(x["price"]) * cnt
-            p_txt = "原30折0" if (k == "special" and p_val == 0) else f"{p_val}金"
+            p_txt = "原30折0" if (k == "special" and p_val == 0) else ("折0金" if p_val == 0 else f"{p_val}金")
             alerts.append(f"🛍️ {x['name']}{cnt_s}({p_txt})")
-
-    if disc_zero_n:
-        alerts.append(f"🏷️ 折0金 {' / '.join(disc_zero_n)}")
 
     return " · ".join(alerts)

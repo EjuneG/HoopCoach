@@ -22,6 +22,7 @@ from .primitives import (
     has_next_week_note_egg_window,
     has_nogami_in_lineup,
     has_pending_blizzard_shop_ppa_growth,
+    is_ch6_r48_store_persists_r49,
     is_note_egg_cfg_id,
     is_note_egg_exhausted,
     is_shop_refresh_eve,
@@ -264,6 +265,9 @@ def _build_weekend_dp_ctx(
     allow_regular_sun_mg = (arch_key_dp == "minigame") and (next_week_trains > 0)
 
     plan_steps: list[str] = []
+    _as_dp = state.get("active_states") or set()
+    _sr_dp = state.get("state_rounds") or {}
+    _is_377_last_day_dp = (377 in _as_dp) and (int(_sr_dp.get(377, 1) or 1) <= 1)
     is_normal_saturday_dp = (
         wk_day == 1
         and not is_final_single_weekend
@@ -272,7 +276,15 @@ def _build_weekend_dp_ctx(
         and not is_special_event_gasha
         and not is_shop_refresh_eve(state)
     )
-    if free_items and not is_normal_saturday_dp:
+    final_store_persists_r49_dp = bool(
+        is_final_single_weekend
+        and is_bliz_dp
+        and is_ch6_r48_store_persists_r49(state, exp_r_dp)
+    )
+    is_store_persists_weekend_dp = bool(
+        is_normal_saturday_dp or (final_store_persists_r49_dp and not _is_377_last_day_dp)
+    )
+    if free_items and not is_store_persists_weekend_dp:
         f_names = "、".join(x["name"] for x in free_items)
         plan_steps.append(f"🎁 先领商店 0 金【{f_names}】")
 
@@ -3741,23 +3753,48 @@ def _eval_sat_pre_shop_and_refresh(
                 "id": x["id"],
                 "count": x["num"],
                 "cat": "free",
-                "is_discounted_zero": bool(x.get("is_discounted_zero")),
-                "reason": f"{'折0金' if x.get('is_discounted_zero') else '0金免费领取'}({x['name']})",
+                "reason": f"0金免费领取({x['name']})",
             })
             if not _is_sat_refresh_eve:
                 sat_free_step_names.append(x["name"])
+        _sat_seen_ids = {int(b.get("id", 0) or 0) for b in recommended_shop_buys}
         for v_sp in (shop_ctx.get("value_items") or []):
             if v_sp.get("cat") == "special" and (
                 (_is_sat_free_spree_last and int(v_sp.get("price", 0) or 0) == 0)
                 or (_is_sat_refresh_eve and gold >= int(v_sp.get("price", 0) or 0))
             ):
-                recommended_shop_buys.append({
-                    "id": v_sp["id"],
-                    "count": 1,
-                    "cat": "special",
-                    "is_discounted_zero": int(v_sp.get("price", 0) or 0) == 0,
-                    "reason": f"{'买单末日0金' if _is_sat_free_spree_last else v_sp.get('tag', '白神2★特供')}({v_sp['name']})",
-                })
+                _sp_id = int(v_sp["id"])
+                if _sp_id not in _sat_seen_ids:
+                    _sat_seen_ids.add(_sp_id)
+                    recommended_shop_buys.append({
+                        "id": _sp_id,
+                        "count": 1,
+                        "cat": "special",
+                        "price": int(v_sp.get("price", 0) or 0),
+                        "reason": f"{'买单末日0金' if _is_sat_free_spree_last else v_sp.get('tag', '白神2★特供')}({v_sp['name']})",
+                    })
+        # 方案 B：周六 377 买单末日（次日周日价格反弹回原价）抢领全部已通过主求解器估值（unit_ev > 0）的 0 金投资项
+        if _is_sat_free_spree_last:
+            _zero_inv_counts: dict[int, dict] = {}
+            for inv_it in (shop_ctx.get("inv_candidates") or []):
+                if int(inv_it.get("price", 0) or 0) != 0 or float(inv_it.get("unit_ev", 0.0) or 0.0) <= 0.0:
+                    continue
+                inv_id = int(inv_it.get("id", 0) or 0)
+                if inv_id <= 0 or inv_id in _sat_seen_ids:
+                    continue
+                if inv_id not in _zero_inv_counts:
+                    _zero_inv_counts[inv_id] = {
+                        "id": inv_id,
+                        "count": max(1, int(inv_it.get("num", 1) or 1)),
+                        "cat": str(inv_it.get("cat") or "stat"),
+                        "price": 0,
+                        "reason": f"买单末日0金({inv_it.get('name', '')})",
+                    }
+                else:
+                    _zero_inv_counts[inv_id]["count"] += max(1, int(inv_it.get("num", 1) or 1))
+            for z_ent in _zero_inv_counts.values():
+                _sat_seen_ids.add(z_ent["id"])
+                recommended_shop_buys.append(z_ent)
     else:
         if _is_sat_train_act:
             for x in free_items:
@@ -3767,8 +3804,7 @@ def _eval_sat_pre_shop_and_refresh(
                         "id": x["id"],
                         "count": x["num"],
                         "cat": "free",
-                        "is_discounted_zero": bool(x.get("is_discounted_zero")),
-                        "reason": f"{'折0金' if x.get('is_discounted_zero') else '0金免费领取'}({x['name']})",
+                        "reason": f"0金免费领取({x['name']})",
                     })
                     sat_free_step_names.append(x["name"])
 
@@ -3860,7 +3896,6 @@ def _eval_sat_pre_shop_and_refresh(
                     "id": ug_it["id"],
                     "count": int(ug_it.get("count", 1) or 1),
                     "cat": "free",
-                    "is_discounted_zero": False,
                     "is_cash_unlock": True,
                     "reason": f"周六凑钱({ug_it['name']})",
                 })
@@ -5652,6 +5687,26 @@ def _apply_r48_arashiyama_probe_first(
     if not probe_buys or not has_restock_probe:
         return
 
+    probe_cash_need = max(0, spent_probe - max(0, gold - best_alt_price))
+    if probe_cash_need > 0:
+        unlock_gifts = pick_blizzard_cash_unlock_gifts(
+            state,
+            probe_cash_need,
+            allow_ppa_mixed=True,
+            require_full_cover=True,
+        )
+        if not unlock_gifts:
+            return
+        probe_buys = [
+            {
+                "id": int(g["id"]),
+                "count": max(1, int(g.get("count", 1) or 1)),
+                "cat": "free",
+                "reason": f"凑钱急买({g.get('name', '')})",
+            }
+            for g in unlock_gifts
+        ] + probe_buys
+
     top_sun["shop_buys"] = probe_buys
     work_short = dp.wh_short if is_heavy else dp.wl_short
     top_sun["compact"] = f"🛒先探{'+'.join(probe_names)}(测补货) + {work_short}"
@@ -5666,11 +5721,7 @@ def _solve_final_step_weekend(dp: _WeekendDpCtx) -> dict:
     final_store_persists_r49 = bool(
         dp.is_final_single_weekend
         and dp.is_bliz_dp
-        and int(state.get("chapter_cfg_id", 7) or 7) == 6
-        and (
-            bool(state.get("store_feature_open", True))
-            or bool(state.get("store_items"))
-        )
+        and is_ch6_r48_store_persists_r49(state)
     )
     as_sun = state.get("active_states") or set()
     sr_sun = state.get("state_rounds") or {}
@@ -5764,16 +5815,22 @@ def _solve_final_step_weekend(dp: _WeekendDpCtx) -> dict:
     best_ev = top_sun["total_ev"]
     best_compact = top_sun["compact"]
     top_gamble_work_meta = dict(top_sun["gamble_work_meta"]) if top_sun.get("gamble_work_meta") else None
-    recommended_shop_buys = [
-        {
-            "id": x["id"],
-            "count": x["num"],
-            "cat": "free",
-            "is_discounted_zero": bool(x.get("is_discounted_zero")),
-            "reason": f"{'折0金' if x.get('is_discounted_zero') else '0金免费领取'}({x['name']})",
-        }
-        for x in free_items
-    ] + list(top_sun.get("shop_buys") or [])
+    is_377_last_day_sun = (377 in as_sun) and (int(sr_sun.get(377, 1) or 1) <= 1)
+    top_buys_list = list(top_sun.get("shop_buys") or [])
+    if final_store_persists_r49 and not is_377_last_day_sun:
+        # ch6 R48 Store 38 跨日延续至 R49 决赛前终店：若本步不买付费货（留决赛前买），严禁强塞 free_items；
+        # 即使本步先探补货或买急件，也不无条件混入延迟赠礼/折0金占槽货。
+        recommended_shop_buys = top_buys_list
+    else:
+        recommended_shop_buys = [
+            {
+                "id": x["id"],
+                "count": x["num"],
+                "cat": "free",
+                "reason": f"0金免费领取({x['name']})",
+            }
+            for x in free_items
+        ] + top_buys_list
     return {
         "headline": headline,
         "alt_compact": alt_compact,

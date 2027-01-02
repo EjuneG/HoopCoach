@@ -1002,14 +1002,68 @@ def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
 # 未知货架项收集与防错位唯一绑定
 # =====================================================================
 
+# 已知白神(1045) 实锤原名映射（与 crowd_dict.KNOWN_SHIRAKAMI_STORE_IDS 对齐，零跨模块私有导入）
+_SHIRAKAMI_ITEM_NAME_RANGES: tuple[tuple[int, int, str], ...] = (
+    (30001, 30007, "白神的训练手册"),
+    (30015, 30021, "白神的馈赠"),
+    (30029, 30035, "白神的笔记"),
+    (30043, 30049, "白神特制饮料"),
+    (30063, 30063, "超·白神特制饮料"),
+)
+_ALL_KNOWN_SHIRAKAMI_ITEM_NAMES: tuple[str, ...] = tuple(
+    nm for _, _, nm in _SHIRAKAMI_ITEM_NAME_RANGES
+)
+
+
 def _norm_name_for_compare(name: str) -> str:
     s = clean_store_item_display_name(str(name or ""))
     s = _normalize_store_line(s)
     return _RE_CLEAN_TITLE_CMP.sub("", s).lower()
 
 
+def _title_tier_signature(norm_title: str) -> tuple[bool, int]:
+    """提取规范化标题的阶梯签名：(是否以「超」开头, 末尾「+」数量)。"""
+    if not norm_title:
+        return (False, 0)
+    is_super = norm_title.startswith("超")
+    stripped = norm_title.rstrip("+")
+    return (is_super, len(norm_title) - len(stripped))
+
+
 def _is_known_shirakami_id(iid: int) -> bool:
     return int(iid) in getattr(crowd_dict, "KNOWN_SHIRAKAMI_STORE_IDS", frozenset())
+
+
+def _is_unknown_shirakami_2star_id(iid: int) -> bool:
+    """判定是否为 2★ 白神超强力未知项（30001..30099 且不在已实锤白神池内，游戏原价固定 30 金 > 0）。"""
+    iid_i = int(iid)
+    return (30001 <= iid_i <= 30099) and not _is_known_shirakami_id(iid_i)
+
+
+def _resolve_known_shirakami_name(iid: int) -> str:
+    iid_i = int(iid)
+    for lo, hi, nm in _SHIRAKAMI_ITEM_NAME_RANGES:
+        if lo <= iid_i <= hi:
+            return nm
+    return ""
+
+
+def _state_has_shirakami(state: Optional[dict[str, Any]]) -> bool:
+    if not isinstance(state, dict):
+        return False
+    for key in ("main_char_id", "char_id"):
+        try:
+            if int(state.get(key) or 0) == 1045:
+                return True
+        except Exception:
+            pass
+    for cid in (state.get("teammate_char_ids") or ()):
+        try:
+            if int(cid or 0) == 1045:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def collect_unknown_buyable_store_items(
@@ -1020,12 +1074,15 @@ def collect_unknown_buyable_store_items(
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """
     拆分当前货架的「待学未知可买项」与「已知商品规范化名集合」：
-    - 已知项包含：静态表 / overlay / 本机已学 `blizzard_store_learned_map`；
+    - 已知项包含：静态表 / overlay / 本机已学 `blizzard_store_learned_map` / 白神已知特供原名；
+    - 阵容含 1045 白神或货架含任意 `30001..30099` 商品时，一并注入全部 5 个已知白神原名，
+      防止刚买空离架的右侧详情残影误绑给同价 2★ 未知品；
     - 未知项严格排除已收录项、白神特供 `KNOWN_SHIRAKAMI_STORE_IDS` 及已售罄/冰封项。
     """
     meta_fn = known_meta_fn or get_store_item_meta
     unknowns: list[dict[str, Any]] = []
     known_names: set[str] = set()
+    has_shirakami_item = False
 
     for it in store_items or []:
         if not isinstance(it, dict):
@@ -1036,6 +1093,8 @@ def collect_unknown_buyable_store_items(
             continue
         if iid <= 0:
             continue
+        if 30001 <= iid <= 30099:
+            has_shirakami_item = True
         meta = None
         try:
             meta = meta_fn(iid, state)
@@ -1047,10 +1106,19 @@ def collect_unknown_buyable_store_items(
                 known_names.add(nm)
             continue
         if _is_known_shirakami_id(iid):
+            snm = _norm_name_for_compare(_resolve_known_shirakami_name(iid))
+            if snm:
+                known_names.add(snm)
             continue
         if not is_store_item_buyable(it):
             continue
         unknowns.append(it)
+
+    if has_shirakami_item or _state_has_shirakami(state):
+        for snm_raw in _ALL_KNOWN_SHIRAKAMI_ITEM_NAMES:
+            snm = _norm_name_for_compare(snm_raw)
+            if snm:
+                known_names.add(snm)
 
     return unknowns, known_names
 
@@ -1059,11 +1127,16 @@ def _title_collides_with_known(title: str, known_names: set[str]) -> bool:
     t_norm = _norm_name_for_compare(title)
     if not t_norm:
         return True
-    if t_norm in known_names:
-        return True
-    for kn in known_names:
+    t_tier = _title_tier_signature(t_norm)
+    for kn_raw in known_names:
+        kn = _norm_name_for_compare(kn_raw)
         if not kn:
             continue
+        # 仅当阶梯签名（「超」前缀与末尾「+」个数）完全一致时才允许判定碰撞，防误杀高阶变体
+        if _title_tier_signature(kn) != t_tier:
+            continue
+        if t_norm == kn:
+            return True
         if abs(len(t_norm) - len(kn)) <= 1:
             min_sim = 0.75 if min(len(t_norm), len(kn)) >= 4 else 0.85
             try:
@@ -1088,7 +1161,7 @@ def match_store_detail_to_unknown_item(
     将右侧详情面板严格唯一绑定到某个未知 `item_id`（宁漏勿错）：
     1. 标题撞任何已知商品名 -> `selected_known_item`；
     2. 实付单价必须有效且与左侧选中格实付价一致；
-    3. 按 `(price, num, orig_price)` 联合筛选未知候选项；
+    3. 按 `(price, num, orig_price)` 联合筛选未知候选项（含 2★ 白神原价固定 > 0 防 0★ 免费品误绑双保险）；
     4. 仅当候选项严格等于 1 个时允许绑定，多候选同价同库存坚决返回 `ambiguous_unknown_match`。
     """
     if _title_collides_with_known(title, known_names):
@@ -1112,12 +1185,18 @@ def match_store_detail_to_unknown_item(
             return {"ok": False, "reason": "stock_mismatch", "item": None, "candidate_ids": []}
         matched = by_stock
 
-    # 若日志带原价且左侧选中格也读出划线原价，再加一层一致性校验
+    # 若左侧选中格读出划线原价，核验日志原价一致性与 2★ 白神原价 > 0 双保险
     if slot_orig_price is not None and slot_orig_price >= 0:
-        with_orig = [
-            it for it in matched
-            if it.get("orig_price") is None or int(it.get("orig_price")) == slot_orig_price
-        ]
+        with_orig = []
+        for it in matched:
+            iid_i = int(it.get("id", 0) or 0)
+            it_orig = it.get("orig_price")
+            if it_orig is None and _is_unknown_shirakami_2star_id(iid_i):
+                if slot_orig_price == 0:
+                    continue
+            elif it_orig is not None and int(it_orig) != slot_orig_price:
+                continue
+            with_orig.append(it)
         if not with_orig:
             return {"ok": False, "reason": "orig_price_mismatch", "item": None, "candidate_ids": []}
         matched = with_orig

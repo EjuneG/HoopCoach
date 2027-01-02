@@ -50,6 +50,7 @@ from .primitives import (
     get_weekday_supply_vps_scale,
     has_doumeki_in_lineup,
     has_pending_blizzard_shop_ppa_growth,
+    is_ch6_r48_store_persists_r49,
     is_final_clearance_round,
     is_fixed_shop_refresh_weekday,
     is_match_day_round,
@@ -235,9 +236,10 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
       5) 目录未收录且非白神专属的任意 0 金新品（如新活动福袋/补给，避免误判为立即必领而错失餐车/事件加成）；
       * 豁免：老剧本 1151/1152 老板的赠礼、纯回体药（另有活期血库规则）、Buff、器材/设施书。
     - 延后窗（非龙宫寺买单末日）：
-      * 常规周一～周五（非 R09/R44、非决赛日）、W1 周末 R06/R07（W1 商店跨周末不刷新，R08 暴风雪送建材后 R09 才刷店），
-        以及 W2～W6 周六（商店跨周六➔周日不刷新，无论餐车是否满级均延至周日与常规货架一趟清完；若周六行动缺现金由周末 DP 动态按需解封送钱礼）返回 True；
-      * W1 R09 / W2～W6 周日 / W7 R44 / 末周单日周末(R48/R43) / 决赛日 / 买单末日 返回 False，立刻恢复正常领取/速领提示；
+      * 常规周一～周五（非 R09/R44、非决赛日）、W1 周末 R06/R07（W1 商店跨周末不刷新，R08 暴风雪送建材后 R09 才刷店）、
+        W2～W6 周六（商店跨周六➔周日不刷新），以及雪原大师 ch6 R48 末周周六（Store 38 跨日延续至 R49 决赛前终店）
+        均返回 True（缺现金由周末 DP 动态按需解封真免费送钱礼）；
+      * W1 R09 / W2～W6 周日 / W7 R44 / 终局不可再延后的清仓窗(ch7 R43 / ch6 R49 决赛前 / ch5 R48) / 买单末日 返回 False，立刻恢复正常领取/速领提示；
       * 常规平日下仅吃餐车 PPA 的属性组在餐车满级时可提前解封，事件送钱礼（30015..30021 / 31056 / 31057）与未收录 0 金新品始终延至刷店前最后窗口。
     """
     st = state if isinstance(state, dict) else {}
@@ -271,6 +273,8 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
     exp_r = infer_exp_round(st)
     round_type = int(st.get("round_type", 1) or 1)
     cid = int(st.get("chapter_cfg_id", 7) or 7)
+    if is_ch6_r48_store_persists_r49(st, exp_r):
+        return True
     if is_fixed_shop_refresh_weekday(exp_r) or is_final_clearance_round(st, exp_r) or is_ryuguji_650_pre_refresh_eve(st, exp_r):
         return False
     # W2~W6 周日 (exp_r=14/21/28/35/42 或 weekend_day==2) 为刷店前最后窗口立刻放开；
@@ -346,13 +350,14 @@ def is_store_item_arashiyama_restockable(item: Optional[dict], state: Optional[d
         return not is_shira_free
     meta = STORE_ITEM_CATALOG.get(iid)
     if meta is not None:
-        if meta.get("cat") == "free":
+        if meta.get("cat") == "free" or meta.get("is_free_gift") or iid in (1151, 1152):
             return False
         if meta.get("orig_price") is not None:
             return int(meta["orig_price"]) > 0
         if meta.get("price") is not None:
             return int(meta["price"]) > 0
-        return price > 0
+        # 老剧本目录中除 cat=="free" 外均为原价 > 0 的常规付费商品（如 377 龙宫寺买单折至 0 金）
+        return True
     return price > 0
 
 
@@ -2313,19 +2318,16 @@ def find_best_stamina_potion(
 
 def is_recommended_free_store_item(it: dict, state: Optional[dict] = None) -> bool:
     """
-    判断商店货架上的 0 金商品（含白神 0★ 免费特供、1151/1152/31056/31057 老板的赠礼、31222 买5赠礼、龙宫寺集团买单 state_id=377 全场 0 金、名雪减至 0 金常驻货架）
-    当前回合是否值得无条件作为「0金免费领」推荐：
-    - 1151/1152/31056/31057/31222 与白神 0★ 非回体强力商品：纯正向福利，恒为 True（雪原吃 PPA 项另由 is_blizzard_deferred_free_gift 延后）；
-    - 1201/1202/31073/31074 苦味饮料（stat_delta < 0）：即便 0 金仍会倒扣 -10/-15 随机属性，绝不作为无条件白嫖推荐，
-      转由常规补体药链路（stamina_items / find_best_stamina_potion）按 ΔV_ps + stat_ev > 0 严格裁决；
-    - 无负属性补体药（精力饮料/怪味饮料/白神特制饮料/酸奶）：
-      * 决赛日/无剩余训练时，纯回体药无收益跳过，酸奶仅在属性未全满时推荐；
-      * 纯回体药（stat_delta == 0）统一走 _calc_free_pure_stamina_qty：非刷店前夜且非买单末日（含比赛日/常规平日/W1周末/W2~W6周六）
-        一律不催无条件领，留作免费活期体力血库由常规补体药链路在低体救训/保被动线时按需支取；刷店前夜/买单末日缺体 >= 8 放行；
-      * 正属性酸奶（stat_delta > 0）多日买单且非次日刷店时防大额溢出，买单末日/刷店前夕即使满体也可领免费属性；
-    - 持续 Buff：无剩余训练、已激活同类 state_id、窗口内覆盖 0 次训练、或带 +10% 耗体副作用的器材指导教程在无暴击器材时，均不推荐；
-    - 器材熟练度/设施书：无剩余训练（ch5/ch6 R48 非百目鬼 / R49；ch7 R43）时不推荐；
-    - 单项属性秘籍：目标单维已触及 prop_max 时（实得 +0）不推荐。
+    方案 B 唯一物理边界（`orig_price == 0` 一刀切）：
+    仅判定「原价为 0 且不占岚山补货槽」的真免费赠礼/现金源/0★白神特供是否值得作为真免费领推荐：
+    - 现金源（1151/1152/31056/31057 老板的赠礼、30015..30021 白神的馈赠、31208 年货福袋）与
+      不占槽补给礼（31222..31231 买满补给箱、30001..30007 白神训练手册、30029..30035 白神笔记）：恒为 True
+      （雪原延后窗由 is_blizzard_deferred_free_gift 统一门控）；
+    - 白神 0★ 纯回体特制饮料（30043..30049）：无剩余训练返 False，其余按 calc_free_pure_stamina_qty > 0 门控；
+    - 凡 `orig_price > 0`（`is_store_item_arashiyama_restockable(it, state) == True`：名雪折 0 金、白神 2★ 折 0 金、
+      龙宫寺 state_id=377 买单全部常规/特供商品）一律返回 False，彻底踢出 free_items 旁路，
+      交由主 EV / 岚山求解器按真实 cat 与 price=0 统一参与估值、现金流与 6 槽竞争；
+    - 未知目录且 `orig_price == 0` 的 0 金新品：非雪原延后窗时保守返回 True。
     """
     if not is_store_item_buyable(it):
         return False
@@ -2335,93 +2337,35 @@ def is_recommended_free_store_item(it: dict, state: Optional[dict] = None) -> bo
     is_bliz = is_blizzard_chapter(st)
     meta = get_store_item_meta(iid, st)
     is_shira_sp, is_shira_free = is_shirakami_special_store_item(iid, price, st)
+
     if is_shira_sp and not is_shira_free:
-        if price == 0 and iid in SHIRAKAMI_SUPER_DRINK_PS:
-            # 2★ 超·白神特制饮料 (30063) 被名雪/买单减至 0 金：按纯回体稳药走统一防溢体/刷店前夜限购门控，绝不无条件催领
-            ps_v = SHIRAKAMI_SUPER_DRINK_PS[iid]
-            meta = {"name": "超·白神特制饮料", "cat": "stamina", "ps": ps_v, "max_ps": ps_v, "orig_price": 30, "stat_delta": 0}
+        # 2★ 白神原价 30 金（含 30057/30059/30063）：归位主求解器 / 体力血库
+        return False
+    if is_shira_free and iid in SHIRAKAMI_SPECIAL_DRINK_PS:
+        exp_r = int(st.get("exp_round", 0) or 0)
+        has_sat_train = has_doumeki_in_lineup(st)
+        if is_bliz and int(st.get("chapter_cfg_id", 7) or 7) == 7:
+            no_more_trains = (exp_r >= 43) or (exp_r >= 41 and not has_sat_train)
         else:
-            # 2★ 非回体白神超强力商品原价 30 金（被名雪/买单减至 0 金），会触发岚山补货占槽且应走 2★ 专卖/统筹通道，
-            # 严禁混入 0★ 免费必领通道无限刷屏「白神0金强力商品必领」
+            no_more_trains = (exp_r >= 49) or (exp_r == 48 and not has_sat_train)
+        if no_more_trains:
             return False
-    elif is_shira_free and iid in SHIRAKAMI_SPECIAL_DRINK_PS:
         ps_v = SHIRAKAMI_SPECIAL_DRINK_PS[iid]
-        meta = {"name": "白神特制饮料", "cat": "stamina", "ps": ps_v, "max_ps": ps_v, "stat_delta": 0}
-    elif is_shira_free or (meta and (meta.get("cat") == "free" or meta.get("is_free_gift"))) or (
+        pot_meta = {"name": "白神特制饮料", "cat": "stamina", "ps": ps_v, "max_ps": ps_v, "orig_price": 0, "stat_delta": 0}
+        return calc_free_pure_stamina_qty(it, pot_meta, st) > 0
+    if is_shira_free or (meta and (meta.get("cat") == "free" or meta.get("is_free_gift"))) or (
         (not is_bliz) and iid in (1151, 1152)
     ):
         return True
     if price != 0:
         return False
+    # 核心一刀切：凡 orig_price > 0（占岚山补货槽）一律退出真免费旁路，回流主 EV/岚山求解器
+    if is_store_item_arashiyama_restockable(it, st):
+        return False
     if not meta:
         if is_bliz and is_blizzard_deferred_free_gift(it, st):
             return False
         return True
-
-    cat = str(meta.get("cat") or "")
-    exp_r = int(st.get("exp_round", 0) or 0)
-    has_sat_train = has_doumeki_in_lineup(st)
-    if is_bliz and int(st.get("chapter_cfg_id", 7) or 7) == 7:
-        no_more_trains = (exp_r >= 43) or (exp_r >= 41 and not has_sat_train)
-    else:
-        no_more_trains = (exp_r >= 49) or (exp_r == 48 and not has_sat_train)
-    active_states = st.get("active_states") or set()
-    state_rounds = st.get("state_rounds") or {}
-    free_spree_active = 377 in active_states
-    free_spree_days_left = int(state_rounds.get(377, 1) or 1)
-    shop_refreshes_next = is_shop_refresh_eve(st)
-
-    if cat == "stamina":
-        stat_delta = float(meta.get("stat_delta", 0) or 0)
-        if stat_delta < 0.0:
-            return False
-        ps = int(st.get("ps", 130) or 0)
-        ps_cap = get_ps_max(st)
-        eff_ps, eff_max = get_store_potion_effective_ps(meta, st)
-        gain_p = int(eff_max or eff_ps or meta.get("max_ps") or meta.get("ps") or 30)
-        if stat_delta > 0.0:
-            stat_ev = estimate_potion_stat_ev(meta, st)
-            if no_more_trains:
-                return stat_ev > 0.0
-            if free_spree_active and free_spree_days_left > 1 and not shop_refreshes_next and (ps + gain_p > ps_cap + 10):
-                return False
-            return stat_ev > 0.0 or ps < ps_cap
-        if no_more_trains:
-            return False
-        return calc_free_pure_stamina_qty(it, meta, st) > 0
-
-    if cat == "buff":
-        if no_more_trains:
-            return False
-        if is_match_day_round(st, exp_r) and not shop_refreshes_next:
-            # 比赛日当天无训练且商店次日不刷新，0 金持续 Buff 留到次日训练前免费领不空转（仅 0 金买单最后 1 天例外）
-            if not free_spree_active or free_spree_days_left > 1:
-                return False
-        sid_b = meta.get("state_id")
-        if sid_b and sid_b in active_states:
-            return False
-        days = int(meta.get("days", 3) or 3)
-        if exp_r > 0 and count_training_days_in_window(exp_r, days, has_sat_train=has_sat_train, state=st) <= 0:
-            return False
-        if meta.get("subcat") == "equip_boost_ps":
-            crit_ready_cnt, tracked_cnt = get_crit_ready_equipment_count(st)
-            if tracked_cnt > 0 and crit_ready_cnt == 0:
-                return False
-        return True
-
-    if cat in ("bond", "facility"):
-        return not no_more_trains
-
-    if cat == "stat":
-        if meta.get("mode") == "single":
-            st_id = int(meta.get("stat", 0) or 0)
-            props = st.get("props") or {}
-            prop_max = st.get("prop_max") or {}
-            if st_id and st_id in props and st_id in prop_max:
-                if int(props.get(st_id, 0) or 0) >= int(prop_max.get(st_id, 9999) or 9999):
-                    return False
-        return True
-
     return True
 
 

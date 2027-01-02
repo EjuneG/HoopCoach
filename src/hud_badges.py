@@ -1911,7 +1911,13 @@ def _build_stacked_shop_specs(
             unit_p = max(0, int(x.get("price", 0) or 0))
             tot_p = unit_p * cnt
             nm = clean_store_item_display_name(str(x.get("name") or "").strip()) or str(x.get("name") or "").strip()
-            is_disc_zero = bool(x.get("is_discounted_zero"))
+            is_disc_zero = bool(
+                unit_p == 0
+                and (
+                    bool(x.get("is_discounted_zero"))
+                    or (k not in ("free", "free_urgent", "passive_pot", "gamble_pot", "potion", "restock_pot", "special"))
+                )
+            )
             if k in ("free", "free_urgent") and not is_disc_zero:
                 if k == "free_urgent":
                     free_urgent = True
@@ -2358,7 +2364,10 @@ def _build_weekend_stacked_side_specs(
                     eff_p = int(unit_p) if unit_p is not None else (0 if cat == "free" else 1)
                     nm = _resolve_store_item_label(iid, eff_p, eff_cat, state)
                 p_sfx = f"({unit_p * cnt}金)" if (unit_p is not None and unit_p > 0) else ""
-                is_disc_zero = bool(b.get("is_discounted_zero"))
+                is_disc_zero = bool(
+                    (unit_p == 0 and cat not in ("free", "stamina", "special"))
+                    or bool(b.get("is_discounted_zero"))
+                )
                 if cat == "free" and not is_disc_zero:
                     free_items.append(f"{nm or '免费赠礼'}{cnt_s}")
                 elif cat == "stamina":
@@ -4019,7 +4028,7 @@ def _prepare_weekend_context(ctx: dict, mode: str) -> tuple[Optional[dict], list
 
 def _extract_weekend_single_action_tail(raw_bc: str) -> tuple[str, str]:
     """
-    拆分周末单步路线 `raw_bc` 中的前置商店段与核心行动段（兼容多段 ` + ` 商店组合与尾置 ` + 下周一...`）。
+    拆分周末单步路线 `raw_bc` 中的前置商店段与核心行动段（兼容多段 ` + ` 商店组合与尾置 ` + 下周一...` / ` + 决赛前...`）。
     返回 `(shop_head, action_tail)`；若不具备前置商店段则返回 `("", raw_bc)`。
     """
     if not raw_bc or "➔" in raw_bc or " + " not in raw_bc:
@@ -4031,18 +4040,31 @@ def _extract_weekend_single_action_tail(raw_bc: str) -> tuple[str, str]:
         "抽扭蛋", "扭蛋", "街机", "打工", "散心", "划船", "野餐", "休息", "加训", "盲盒", "看池",
         "小屋", "鹿道", "大休", "食堂", "商业街", "步道", "温泉", "外出", "公园",
     )
+    deferred_prefixes = ("下周一", "决赛前")
+    shop_head_markers = ("🛒", "🛍️", "🎁", "⚡", "先买", "先领", "先探", "先赌")
+
+    def _seg_has_act_marker(seg: str) -> bool:
+        # 剔除「盲盒三明治」等商品名词根，避免把延后购物段误判为核心行动段
+        cleaned = seg.replace("盲盒三明治", "")
+        return any(m in cleaned for m in act_markers)
+
+    # 若首段本身已是核心行动（不含前置商店前缀且命中行动词），则整条路线为「行动 + 延后购物尾」，无前置商店段
+    if not any(segs[0].startswith(p) or (p in ("🛒", "🛍️", "🎁") and p in segs[0]) for p in shop_head_markers):
+        if _seg_has_act_marker(segs[0]):
+            return "", raw_bc
+
     act_idx = -1
     for i in range(1, len(segs)):
-        if any(m in segs[i] for m in act_markers) and not segs[i].startswith("下周一"):
+        if _seg_has_act_marker(segs[i]) and not segs[i].startswith(deferred_prefixes):
             act_idx = i
             break
     if act_idx < 1:
         if any(
             k in segs[0]
-            for k in ("🛒", "买", "领", "先赌", "秘籍", "饮料", "饮", "手册", "设施", "酸奶", "庇佑", "护符", "牛奶", "补给", "三明治", "教科书")
+            for k in ("🛒", "买", "领", "先赌", "先探", "秘籍", "饮料", "饮", "手册", "设施", "酸奶", "庇佑", "护符", "牛奶", "补给", "三明治", "教科书")
         ):
             act_idx = len(segs) - 1
-            if act_idx >= 1 and segs[act_idx].startswith("下周一"):
+            while act_idx >= 1 and segs[act_idx].startswith(deferred_prefixes):
                 act_idx -= 1
     if act_idx < 1:
         return "", raw_bc
@@ -5065,9 +5087,11 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
         return False
     exp_r = int(state.get("exp_round", 0) or 0)
     cid = int(state.get("chapter_cfg_id", 7) or 7)
+    if cid == 6 and exp_r == 48 and (state.get("store_feature_open") is not False or bool(state.get("store_items"))):
+        return True
     if exp_r in (9, 44):
         return False
-    if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 48):
+    if (cid == 7 and exp_r >= 43) or (cid == 6 and exp_r >= 49):
         return False
     if 14 <= exp_r <= 42 and (exp_r - 1) % 7 == 6:
         return False
@@ -5638,9 +5662,8 @@ def _order_store_checklist_items(
         is_disc_zero = bool(price_i == 0 and (in_restock or it.get("is_discounted_zero")))
         is_pot_k = k in potion_kinds
         if has_engine_arashi_prio:
-            # 引擎已按岚山补货槽 + 预算可执行顺序精确排过：
-            # 真免费不占槽(0/1) → 引擎高优吃槽货(2, 保原序，含无付费大件时升格的折0金属性货) → 赌/保体药(3/4) →
-            # 付费可补货非药水(5) → 折0金可补货属性货(6, 排付费大件后但优先于普通药水) → 备药/普通药水(7/8, 折0金药水与付费药水同桶不反超) → 不可补货杂项(9)
+            # 方案 B 单源契约：引擎已由 order_items_for_arashiyama_restock 按岚山槽位净 EV 与预算可行性精确排序，
+            # 真免费/大乐透置顶，其余属性货（含付费与折0金）统一严格信任引擎 orig_idx 顺位不拆桶，仅保普通药水排在非药水可补货项之后
             if k in ("free_urgent", "free") and not is_disc_zero:
                 return (0 if k == "free_urgent" else 1, 0, orig_idx)
             if k == "gold_arb":
@@ -5651,15 +5674,13 @@ def _order_store_checklist_items(
                 return (3, 0, orig_idx)
             if k == "passive_pot":
                 return (4, 0, orig_idx)
-            if (not is_pot_k) and price_i > 0 and in_restock:
+            if (not is_pot_k) and (in_restock or is_disc_zero):
                 return (5, 0, orig_idx)
-            if is_disc_zero and (not is_pot_k):
-                return (6, 0, orig_idx)
             if k == "backup_pot":
-                return (7, 0, orig_idx)
+                return (6, 0, orig_idx)
             if k in ("potion", "restock_pot"):
-                return (8, 0, orig_idx)
-            return (9, 0 if in_restock else 1, orig_idx)
+                return (7, 0, orig_idx)
+            return (8, 0, orig_idx)
 
         if has_inline_finish_prio:
             # 6/6 补货槽刚满时的零损原地收尾：真免费/大乐透/赌体药之后，优先让手头刚补出的商品收尾，不被折0金小件或普通药水插队
@@ -5753,15 +5774,19 @@ def _build_store_checklist_specs(
         except (TypeError, ValueError):
             iid_i = 0
         in_restock = (iid_i in restockable_set) if iid_i > 0 else False
+        eff_cat_disp = _get_effective_store_catalog(catalog, state) if catalog is not None else {}
+        orig_p_disp = int((eff_cat_disp.get(iid_i) or {}).get("orig_price", 0) or 0) if iid_i > 0 else 0
         is_disc_zero = bool(
             price == 0
             and (
-                (can_restock_now and (in_restock or it.get("is_discounted_zero")))
-                or (kind == "free_urgent" and it.get("is_discounted_zero"))
+                in_restock
+                or orig_p_disp > 0
+                or bool(it.get("is_discounted_zero"))
+                or (kind in ("stat", "other", "bond", "facility", "buff"))
             )
         )
 
-        if kind in ("free_urgent", "free") and is_disc_zero:
+        if kind in ("free_urgent", "free", "stat", "other", "bond", "facility", "buff") and is_disc_zero:
             left = f"{step_badge}折0金"
             right = f"{nm}{cnt_s}"
             style = "best" if is_first else "shop"

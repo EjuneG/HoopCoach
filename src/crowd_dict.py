@@ -129,7 +129,7 @@ _SALT_HEX_RE = re.compile(r"^[0-9a-f]{1,32}$")
 _APP_VERSION_RE = re.compile(r"^v?([0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,3}(?:[-+][A-Za-z0-9._-]{1,24})?)$")
 _SEMVER_CORE_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
 _POS_INT_STR_RE = re.compile(r"^[1-9][0-9]{0,8}$")
-_OBS_KEY_RE = re.compile(r"^(?:store|gasha|event|state|equip|wish|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}(?:_[0-9]{1,4})?$")
+_OBS_KEY_RE = re.compile(r"^(?:store|gasha|event|state|equip|wish|skill|unknown):[a-z0-9_]{1,16}:[0-9]{1,12}(?:_[0-9]{1,12})?$")
 _SIG_STR_RE = re.compile(r"^[A-Za-z0-9+/=._:-]{0,256}$")
 _POLLUTED_GASHA_HASH_PLACEHOLDER_RE = re.compile(r"#\s*[3彐][0oO]|[3彐][0oO][0-9彐oO]{3}")
 _POLLUTED_GASHA_CODE_ONLY_RE = re.compile(r"^[#\s0-9彐oO+\-._]+$")
@@ -225,6 +225,7 @@ OBSERVE_KINDS = frozenset({
     "gasha_card",
     "event_branch_diff",
     "wish_task_obs",
+    "skill_choice",
 })
 CHAPTER_FAMILIES = frozenset({"blizzard", "ch5", "other"})
 CLEAN_GRADES = frozenset({"gold", "silver", "info_only"})
@@ -324,6 +325,16 @@ OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "reward_prop_deltas",
     "reward_prop_max_deltas",
     "reward_states_added",
+    "skill_mode",
+    "picked_skill_id",
+    "picked_rank",
+    "picked_style_key",
+    "top1_skill_id",
+    "top1_style_key",
+    "cand_skill_ids",
+    "cand_mismatch_ids",
+    "cand_warn_ids",
+    "is_override",
 })
 
 # 字段级强类型白名单（与 Worker POST /api/dict/observe 100% 对齐）
@@ -334,7 +345,14 @@ _OBSERVE_PAYLOAD_STAT_DICT_KEYS = frozenset({
     "reward_prop_deltas",
     "reward_prop_max_deltas",
 })
-_OBSERVE_PAYLOAD_INT_LIST_KEYS = frozenset({"states_added", "trans_id_list", "reward_states_added"})
+_OBSERVE_PAYLOAD_INT_LIST_KEYS = frozenset({
+    "states_added",
+    "trans_id_list",
+    "reward_states_added",
+    "cand_skill_ids",
+    "cand_mismatch_ids",
+    "cand_warn_ids",
+})
 _OBSERVE_PAYLOAD_STATS_LIST_KEYS = frozenset({"stats"})
 _OBSERVE_PAYLOAD_BOOL_KEYS = frozenset({
     "price_clean",
@@ -350,6 +368,7 @@ _OBSERVE_PAYLOAD_BOOL_KEYS = frozenset({
     "drain_all_ps",
     "no_drain_ps",
     "atomic_clean",
+    "is_override",
 })
 _OBSERVE_PAYLOAD_INT_KEYS = frozenset({
     "item_id",
@@ -408,6 +427,9 @@ _OBSERVE_PAYLOAD_INT_KEYS = frozenset({
     "inferred_stat_id",
     "reward_ps_delta",
     "reward_gold_delta",
+    "picked_skill_id",
+    "picked_rank",
+    "top1_skill_id",
 })
 _OBSERVE_PAYLOAD_SCALAR_NUM_KEYS = frozenset({"confidence", "local_expected"})
 _OBSERVE_PAYLOAD_STR_KEYS = frozenset({
@@ -424,7 +446,12 @@ _OBSERVE_PAYLOAD_STR_KEYS = frozenset({
     "reason",
     "obs_phase",
     "inferred_kind",
+    "skill_mode",
+    "picked_style_key",
+    "top1_style_key",
 })
+SKILL_CHOICE_MODES = frozenset({"score", "combat"})
+SKILL_CHOICE_STYLE_KEYS = frozenset({"best", "second", "mismatch", "warn", "dup", "unknown"})
 _STAT_DELTA_ALLOWED_KEYS = frozenset({"101", "102", "103", "104", "105", "106"})
 _ENTITY_KINDS = frozenset({"event", "state", "equip"})
 WISH_TASK_KINDS = frozenset({
@@ -646,9 +673,42 @@ VERIFIED_OVERRIDE_BUCKETS = frozenset({
     "event_choices",
     "wish_tasks",
 })
+SKILL_OVERLAY_ALLOWED_KEYS = frozenset({
+    "name",
+    "rarity",
+    "quality",
+    "role_tag",
+    "desc",
+    "short_desc",
+    "is_action_card",
+    "card_style",
+    "preferred_style",
+    "preferred_roles",
+    "required_positions",
+    "bonus_positions",
+    "preferred_attrs",
+    "action_attr_weights",
+    "skill_trigger_domain",
+    "stance_zone",
+    "shot_actions",
+    "rank",
+    "pt_cost",
+    "disable_mismatch",
+    "notes",
+})
+SKILL_OVERLAY_RARITIES = frozenset({"彩", "金", "蓝", "银", "白"})
+SKILL_OVERLAY_ROLE_TAGS = frozenset({"通用", "得分手", "组织者", "防守者", "篮板手"})
+SKILL_OVERLAY_DUTY_ROLES = frozenset({"得分手", "组织者", "防守者", "篮板手"})
+SKILL_OVERLAY_STYLES = frozenset({"", "速度", "力量", "技巧"})
+SKILL_OVERLAY_POSITIONS = frozenset({"PG", "SG", "SF", "PF", "C"})
+SKILL_OVERLAY_ATTRS = frozenset({"投射", "弹跳", "防守", "体能", "运控", "意识"})
+SKILL_OVERLAY_DOMAINS = frozenset({"", "stance_zone", "shot_action", "defense_action", "defense_counter"})
+SKILL_OVERLAY_STANCE_ZONES = frozenset({"", "near", "mid", "far"})
+SKILL_OVERLAY_SHOT_ACTIONS = frozenset({"dunk", "layup", "mid_shot", "three", "drive"})
 MAX_EVENT_CHOICES_ENTRIES = 500
 MAX_WISH_TASKS_ENTRIES = 300
 MAX_WISH_GUIDES_ENTRIES = 200
+MAX_SKILL_OVERRIDES_ENTRIES = 300
 MAX_VERIFIED_OVERRIDES_PER_BUCKET = 100
 
 GASHA_TIER_COLORS = frozenset({"", "white", "blue", "purple", "gold", "rainbow"})
@@ -1031,6 +1091,7 @@ def build_empty_overlay(
         "event_choices": {},
         "wish_tasks": {},
         "wish_guides": {},
+        "skill_overrides": {},
         "verified_overrides": {},
     }
     obj["sha256"] = compute_overlay_sha256(obj)
@@ -1444,6 +1505,106 @@ def _validate_single_wish_guide_entry(raw_id: Any, raw_entry: Any) -> Optional[t
     return id_str, clean
 
 
+def _validate_single_skill_override_entry(raw_id: Any, raw_entry: Any) -> Optional[tuple[str, dict[str, Any]]]:
+    """逐条校验云端 Data Pack `skill_overrides` 技能热更补丁/热补新卡条目（与 Worker 100% 对齐）。"""
+    id_str = str(raw_id or "").strip()
+    if not _POS_INT_STR_RE.match(id_str):
+        return None
+    if not isinstance(raw_entry, dict) or not raw_entry:
+        return None
+    if not set(raw_entry.keys()).issubset(SKILL_OVERLAY_ALLOWED_KEYS):
+        return None
+
+    clean: dict[str, Any] = {}
+    if "name" in raw_entry and raw_entry["name"] is not None:
+        nv = raw_entry["name"]
+        if not isinstance(nv, str) or not nv.strip() or len(nv.strip()) > 24 or not _is_privacy_clean_str(nv):
+            return None
+        clean["name"] = nv.strip()
+    if "rarity" in raw_entry and raw_entry["rarity"] is not None:
+        rv = raw_entry["rarity"]
+        if not isinstance(rv, str) or rv not in SKILL_OVERLAY_RARITIES:
+            return None
+        clean["rarity"] = rv
+    if "quality" in raw_entry and raw_entry["quality"] is not None:
+        qv = raw_entry["quality"]
+        if not _is_strict_int(qv) or not (1 <= qv <= 4):
+            return None
+        clean["quality"] = int(qv)
+    if "role_tag" in raw_entry and raw_entry["role_tag"] is not None:
+        rt = raw_entry["role_tag"]
+        if not isinstance(rt, str) or rt not in SKILL_OVERLAY_ROLE_TAGS:
+            return None
+        clean["role_tag"] = rt
+    for sk, max_len in (("desc", 240), ("short_desc", 120), ("notes", 120)):
+        if sk in raw_entry and raw_entry[sk] is not None:
+            sv = raw_entry[sk]
+            if not isinstance(sv, str) or len(sv.strip()) > max_len or not _is_privacy_clean_str(sv):
+                return None
+            clean[sk] = sv.strip()
+    for bk in ("is_action_card", "disable_mismatch"):
+        if bk in raw_entry and raw_entry[bk] is not None:
+            if not isinstance(raw_entry[bk], bool):
+                return None
+            clean[bk] = bool(raw_entry[bk])
+    for st_k in ("card_style", "preferred_style"):
+        if st_k in raw_entry and raw_entry[st_k] is not None:
+            sv = raw_entry[st_k]
+            if not isinstance(sv, str) or sv not in SKILL_OVERLAY_STYLES:
+                return None
+            clean[st_k] = sv
+    for lk, allowed_set, max_n in (
+        ("preferred_roles", SKILL_OVERLAY_DUTY_ROLES, 4),
+        ("required_positions", SKILL_OVERLAY_POSITIONS, 5),
+        ("bonus_positions", SKILL_OVERLAY_POSITIONS, 5),
+        ("preferred_attrs", SKILL_OVERLAY_ATTRS, 6),
+        ("shot_actions", SKILL_OVERLAY_SHOT_ACTIONS, 5),
+    ):
+        if lk in raw_entry and raw_entry[lk] is not None:
+            lv = raw_entry[lk]
+            if not isinstance(lv, list) or len(lv) > max_n:
+                return None
+            dedup_l: list[str] = []
+            for elem in lv:
+                if not isinstance(elem, str) or elem not in allowed_set:
+                    return None
+                if elem not in dedup_l:
+                    dedup_l.append(elem)
+            clean[lk] = dedup_l
+    if "action_attr_weights" in raw_entry and raw_entry["action_attr_weights"] is not None:
+        aw = raw_entry["action_attr_weights"]
+        if not isinstance(aw, dict) or not (1 <= len(aw) <= 6):
+            return None
+        clean_aw: dict[str, int] = {}
+        for ak, av in aw.items():
+            if not isinstance(ak, str) or ak not in SKILL_OVERLAY_ATTRS:
+                return None
+            if not _is_strict_int(av) or not (1 <= av <= 200):
+                return None
+            clean_aw[ak] = int(av)
+        clean["action_attr_weights"] = clean_aw
+    if "skill_trigger_domain" in raw_entry and raw_entry["skill_trigger_domain"] is not None:
+        dv = raw_entry["skill_trigger_domain"]
+        if not isinstance(dv, str) or dv not in SKILL_OVERLAY_DOMAINS:
+            return None
+        clean["skill_trigger_domain"] = dv
+    if "stance_zone" in raw_entry and raw_entry["stance_zone"] is not None:
+        zv = raw_entry["stance_zone"]
+        if not isinstance(zv, str) or zv not in SKILL_OVERLAY_STANCE_ZONES:
+            return None
+        clean["stance_zone"] = zv
+    for ik in ("rank", "pt_cost"):
+        if ik in raw_entry and raw_entry[ik] is not None:
+            iv = raw_entry[ik]
+            if not _is_strict_int(iv) or not (0 <= iv <= 200):
+                return None
+            clean[ik] = int(iv)
+
+    if not clean:
+        return None
+    return id_str, clean
+
+
 def _validate_verified_overrides(raw_overrides: Any) -> tuple[dict[str, Any], int]:
     """
     逐条校验管理员勘误热修通道 `verified_overrides`：
@@ -1728,6 +1889,23 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
                     id_s, entry_clean = res
                     clean_wish_guides[id_s] = entry_clean
 
+        clean_skill_overrides: dict[str, dict] = {}
+        raw_skill_overrides = raw.get("skill_overrides")
+        if raw_skill_overrides is not None:
+            if not isinstance(raw_skill_overrides, dict):
+                skipped += 1
+            else:
+                for raw_id, raw_entry in raw_skill_overrides.items():
+                    if len(clean_skill_overrides) >= MAX_SKILL_OVERRIDES_ENTRIES:
+                        skipped += 1
+                        continue
+                    res = _validate_single_skill_override_entry(raw_id, raw_entry)
+                    if res is None:
+                        skipped += 1
+                        continue
+                    id_s, entry_clean = res
+                    clean_skill_overrides[id_s] = entry_clean
+
         clean_verified_overrides, ov_skipped = _validate_verified_overrides(raw.get("verified_overrides"))
         skipped += ov_skipped
         ov_entry_count = 0
@@ -1753,6 +1931,7 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
             "event_choices": clean_event_choices,
             "wish_tasks": clean_wish_tasks,
             "wish_guides": clean_wish_guides,
+            "skill_overrides": clean_skill_overrides,
             "verified_overrides": clean_verified_overrides,
             "sha256": raw_sha,
         }
@@ -1771,6 +1950,7 @@ def validate_and_sanitize_overlay(raw: Any) -> tuple[Optional[dict], dict]:
             "accepted_event_choices": len(clean_event_choices),
             "accepted_wish_tasks": len(clean_wish_tasks),
             "accepted_wish_guides": len(clean_wish_guides),
+            "accepted_skill_overrides": len(clean_skill_overrides),
             "accepted_verified_overrides": ov_entry_count,
             "skipped_items": skipped,
         })
@@ -1890,6 +2070,7 @@ def get_overlay_status() -> dict:
         event_choices = snap.get("event_choices") or {}
         wish_tasks = snap.get("wish_tasks") or {}
         wish_guides = snap.get("wish_guides") or {}
+        skill_overrides = snap.get("skill_overrides") or {}
         verified_overrides = snap.get("verified_overrides") or {}
         obs = get_observer()
         return {
@@ -1909,6 +2090,7 @@ def get_overlay_status() -> dict:
             "event_choices_count": len(event_choices),
             "wish_tasks_count": len(wish_tasks),
             "wish_guides_count": len(wish_guides),
+            "skill_overrides_count": len(skill_overrides),
             "verified_overrides_buckets": len(verified_overrides),
             "source": _OVERLAY_MEM_SOURCE,
             "last_refresh_ts": _OVERLAY_LAST_REFRESH_TS,
@@ -2539,6 +2721,49 @@ def get_overlay_wish_guides_map() -> dict[int, dict]:
             cp = copy.deepcopy(entry)
             cp["_from_crowd_overlay"] = True
             out[cid] = cp
+        return out
+    except Exception:
+        return {}
+
+
+def lookup_overlay_skill_override(skill_id: int) -> Optional[dict]:
+    """查询云端 Data Pack `skill_overrides` 中指定 `skill_id` 的技能热更补丁/新卡副本。"""
+    try:
+        sid = int(skill_id or 0)
+        if sid <= 0:
+            return None
+        snap = _get_overlay_snapshot_fast()
+        sk_map = snap.get("skill_overrides")
+        if not isinstance(sk_map, dict):
+            return None
+        entry = sk_map.get(str(sid))
+        if not isinstance(entry, dict) or not entry:
+            return None
+        out = copy.deepcopy(entry)
+        out["_from_crowd_overlay"] = True
+        return out
+    except Exception:
+        return None
+
+
+def get_overlay_skill_overrides_map() -> dict[int, dict]:
+    """返回云端 Data Pack `skill_overrides` 全量只读副本 `{int(skill_id): patch}`。"""
+    try:
+        snap = _get_overlay_snapshot_fast()
+        sk_map = snap.get("skill_overrides")
+        if not isinstance(sk_map, dict) or not sk_map:
+            return {}
+        out: dict[int, dict] = {}
+        for k, entry in sk_map.items():
+            try:
+                sid = int(k)
+            except (TypeError, ValueError):
+                continue
+            if sid <= 0 or not isinstance(entry, dict) or not entry:
+                continue
+            cp = copy.deepcopy(entry)
+            cp["_from_crowd_overlay"] = True
+            out[sid] = cp
         return out
     except Exception:
         return {}
@@ -3542,6 +3767,16 @@ def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
             return False, "payload_field_enum_invalid:inferred_kind"
         return True, "ok"
 
+    if key == "skill_mode":
+        if not isinstance(val, str) or val not in SKILL_CHOICE_MODES:
+            return False, "payload_field_enum_invalid:skill_mode"
+        return True, "ok"
+
+    if key in ("picked_style_key", "top1_style_key"):
+        if not isinstance(val, str) or val not in SKILL_CHOICE_STYLE_KEYS:
+            return False, f"payload_field_enum_invalid:{key}"
+        return True, "ok"
+
     if key == "cat":
         if not isinstance(val, str) or val not in STORE_OVERLAY_ALLOWED_CATS:
             return False, "payload_field_enum_invalid:cat"
@@ -3838,6 +4073,8 @@ class CrowdDictObserver:
             return self._handle_event_branch_diff(event, state)
         if ev_type == "wish_task_obs":
             return self._handle_wish_task_obs(event, state)
+        if ev_type == "skill_choice":
+            return self._handle_skill_choice(event, state)
         if ev_type == "unknown_entity":
             return self._handle_unknown_entity(event, state)
         return []
@@ -5139,6 +5376,81 @@ class CrowdDictObserver:
             "chapter_family": fam,
             "clean_grade": "info_only",
             "conflict_local": 0,
+            "payload": payload,
+        }]
+
+    def _handle_skill_choice(self, event: dict, state: Optional[dict]) -> list[dict]:
+        """构建选技「叛逆率雷达」零隐私聚合观测（仅含纯整数 ID、布尔值与封闭枚举，绝不含自由文本）。"""
+        raw_cid = event.get("main_char_id", event.get("char_id"))
+        raw_picked = event.get("picked_skill_id")
+        raw_top1 = event.get("top1_skill_id")
+        raw_rank = event.get("picked_rank")
+        mode = str(event.get("skill_mode") or "").strip().lower()
+        picked_style = str(event.get("picked_style_key") or "").strip().lower()
+        top1_style = str(event.get("top1_style_key") or "").strip().lower()
+
+        if (
+            not _is_strict_int(raw_cid) or raw_cid <= 0
+            or not _is_strict_int(raw_picked) or raw_picked <= 0
+            or not _is_strict_int(raw_top1) or raw_top1 <= 0
+            or not _is_strict_int(raw_rank) or not (1 <= raw_rank <= 6)
+            or mode not in SKILL_CHOICE_MODES
+            or picked_style not in SKILL_CHOICE_STYLE_KEYS
+            or top1_style not in SKILL_CHOICE_STYLE_KEYS
+        ):
+            return []
+
+        raw_cands = event.get("cand_skill_ids")
+        if not isinstance(raw_cands, list) or len(raw_cands) < 2 or len(raw_cands) > 6:
+            return []
+        cand_ids: list[int] = []
+        for x in raw_cands:
+            if not _is_strict_int(x) or x <= 0:
+                return []
+            if int(x) not in cand_ids:
+                cand_ids.append(int(x))
+        if int(raw_picked) not in cand_ids or len(cand_ids) < 2:
+            return []
+
+        def _clean_sub_ids(raw_sub: Any) -> list[int]:
+            if not isinstance(raw_sub, list):
+                return []
+            out_ids: list[int] = []
+            for x in raw_sub:
+                if _is_strict_int(x) and int(x) in cand_ids and int(x) not in out_ids:
+                    out_ids.append(int(x))
+            return out_ids
+
+        mismatch_ids = _clean_sub_ids(event.get("cand_mismatch_ids"))
+        warn_ids = _clean_sub_ids(event.get("cand_warn_ids"))
+        is_override = bool(event.get("is_override")) or (int(raw_rank) > 1) or (picked_style in ("mismatch", "warn"))
+        fam = _resolve_chapter_family(event, state)
+
+        payload: dict[str, Any] = {
+            "main_char_id": int(raw_cid),
+            "skill_mode": mode,
+            "picked_skill_id": int(raw_picked),
+            "picked_rank": int(raw_rank),
+            "picked_style_key": picked_style,
+            "top1_skill_id": int(raw_top1),
+            "top1_style_key": top1_style,
+            "cand_skill_ids": cand_ids,
+            "is_override": is_override,
+        }
+        if mismatch_ids:
+            payload["cand_mismatch_ids"] = mismatch_ids
+        if warn_ids:
+            payload["cand_warn_ids"] = warn_ids
+        round_num = event.get("round", (state or {}).get("round") if isinstance(state, dict) else None)
+        if _is_strict_int(round_num) and round_num > 0:
+            payload["round"] = int(round_num)
+
+        return [{
+            "obs_key": f"skill:{mode}:{int(raw_cid)}_{int(raw_picked)}",
+            "obs_kind": "skill_choice",
+            "chapter_family": fam,
+            "clean_grade": "gold",
+            "conflict_local": 1 if is_override else 0,
             "payload": payload,
         }]
 

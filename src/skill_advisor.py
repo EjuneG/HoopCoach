@@ -102,6 +102,17 @@ _ATTEMPT_COOLDOWN_SEC = 15.0
 _STAGING_SKILL_PROVIDER: Callable[[int], dict[str, Any] | None] | None = None
 _UNKNOWN_SKILL_LEARNER: Callable[..., bool] | None = None
 
+# 云端公共词典 Data Pack 技能热更补丁只读回调（DAG 零环注入：由 HUD/Launcher 注册 crowd_dict.lookup_overlay_skill_override）
+_OVERLAY_SKILL_PROVIDER: Callable[[int], dict[str, Any] | None] | None = None
+
+
+def register_overlay_skill_provider(
+    provider_fn: Callable[[int], dict[str, Any] | None] | None,
+) -> None:
+    """注册/卸载云端公共词典技能补丁只读查询回调（支持免发 EXE 热修单卡三色/权重或热补新技能 ID）。"""
+    global _OVERLAY_SKILL_PROVIDER
+    _OVERLAY_SKILL_PROVIDER = provider_fn
+
 
 def register_staging_skill_provider(
     provider_fn: Callable[[int], dict[str, Any] | None] | None,
@@ -215,14 +226,44 @@ def get_base_skill_entry(skill_id: int) -> dict[str, Any] | None:
 
 
 def get_skill_entry(skill_id: int) -> dict[str, Any] | None:
-    """查询已知技能条目（优先官方静态图鉴；若显式挂载了隔离实验暂存库，再回退查询暂存条目）。"""
-    entry = get_base_skill_entry(skill_id)
+    """查询已知技能条目（静态图鉴 + 云端 Data Pack 技能热更补丁叠加；未收录时再查云端热补新卡与隔离实验暂存库）。"""
+    try:
+        sid = int(skill_id)
+    except (TypeError, ValueError):
+        return None
+    if sid <= 0:
+        return None
+    entry = get_base_skill_entry(sid)
+    overlay_provider = _OVERLAY_SKILL_PROVIDER
+    if callable(overlay_provider):
+        try:
+            ov = overlay_provider(sid)
+            if isinstance(ov, dict) and ov:
+                clean_ov = {k: v for k, v in ov.items() if not str(k).startswith("_")}
+                if entry is not None:
+                    merged = dict(entry)
+                    merged.update(clean_ov)
+                    merged["skill_id"] = sid
+                    return merged
+                if str(clean_ov.get("name") or "").strip():
+                    hot_added: dict[str, Any] = {
+                        "skill_id": sid,
+                        "role_tag": "通用",
+                        "rarity": "白",
+                        "quality": 1,
+                        "source": "crowd_dict_overlay",
+                    }
+                    hot_added.update(clean_ov)
+                    hot_added["skill_id"] = sid
+                    return hot_added
+        except Exception as exc:
+            storage_io.log_throttled_error("skill_advisor.overlay_provider", exc)
     if entry is not None:
         return entry
     provider = _STAGING_SKILL_PROVIDER
     if callable(provider):
         try:
-            staged = provider(int(skill_id))
+            staged = provider(sid)
             if isinstance(staged, dict):
                 return dict(staged)
         except Exception as exc:
@@ -1246,19 +1287,22 @@ def _evaluate_defense_fit(
             if is_combat:
                 return "mismatch", -13.0, "矮个盖帽不符"
             return "neutral", -8.0, "非主防[盖帽]·冲分"
-        if def_weights and max(def_weights.values()) - min(def_weights.values()) >= 0.05:
-            if is_steal_card and float(def_weights.get("速度", 0.33)) < 0.18:
+        # 防守动作卡（含蓝/金跨色换型卡，如【力】大力抢断=防70%+弹30%、【速】快速盯防）严禁按动作名词盲猜三色：
+        # 仅当已实锤真实三色 `card_style` 且既不契合卡色也不契合该动作本职防色时，才判属性不符；
+        # 未实锤 `card_style` 的动作卡优雅降级为 neutral，避免误贴「错配慎选」。
+        card_style = str(entry.get("card_style") or "").strip()
+        if card_style in _CARD_STYLES and def_weights and max(def_weights.values()) - min(def_weights.values()) >= 0.05:
+            card_w = float(def_weights.get(card_style, 0.33))
+            native_style = (
+                "力量"
+                if is_block_card
+                else ("速度" if is_steal_card else ("技巧" if is_guard_card else ""))
+            )
+            native_w = float(def_weights.get(native_style, 0.0)) if native_style else 0.0
+            if card_w < 0.18 and native_w < 0.18:
                 if is_combat:
-                    return "mismatch", -13.0, "属性不符[抢断]"
-                return "neutral", -8.0, "非主防[抢断]·冲分"
-            if is_guard_card and float(def_weights.get("技巧", 0.33)) < 0.18:
-                if is_combat:
-                    return "mismatch", -13.0, "属性不符[盯防]"
-                return "neutral", -8.0, "非主防[盯防]·冲分"
-            if is_block_card and float(def_weights.get("力量", 0.33)) < 0.18:
-                if is_combat:
-                    return "mismatch", -13.0, "属性不符[盖帽]"
-                return "neutral", -8.0, "非主防[盖帽]·冲分"
+                    return "mismatch", -13.0, f"属性不符[{card_style}防卡]"
+                return "neutral", -8.0, f"非主防[{card_style}防卡]·冲分"
         return "neutral", 0.0, ""
 
     # 非防守者拿蓝防卡：延续 12-01 实机护栏
@@ -1429,6 +1473,17 @@ def _score_single_card(
             synergy_bonus += style_delta
         if style_mismatch and offense_fit != "mismatch":
             offense_fit = "mismatch"
+        # 云端 Data Pack 紧急熔断开关：若某卡显式配置 disable_mismatch=True，立即抑制误判错配角标与负向重罚
+        if bool((entry or {}).get("disable_mismatch")) and offense_fit == "mismatch":
+            offense_fit = "neutral"
+            if offense_delta < 0.0:
+                offense_delta = 0.0
+                fit_note = ""
+            if style_mismatch and style_delta < 0.0:
+                synergy_bonus -= style_delta
+                style_delta = 0.0
+                style_note = ""
+                style_mismatch = False
         if style_note:
             if prepend_style_note:
                 parts.insert(0, style_note)

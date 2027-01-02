@@ -778,10 +778,73 @@ class HUDControllerBase:
         if m not in ("", "hidden", "ready"):
             self._last_visible_view_mode = m
 
+    def flush_pending_skill_pick_to_crowd(self, state: Optional[dict]) -> None:
+        """将状态机确认的选技动作与最近一次 HUD 推荐评估对齐，写入脱敏 `skill_choice` 旁路事件。"""
+        if not isinstance(state, dict):
+            return
+        pick = state.pop("_pending_skill_pick", None)
+        if not isinstance(pick, dict):
+            return
+        try:
+            evals = getattr(self, "_last_skill_evals", None) or []
+            if not evals:
+                return
+            cid = int(pick.get("char_id") or 0)
+            picked_sid = int(pick.get("picked_skill_id") or 0)
+            eval_cid = int(getattr(self, "_last_skill_eval_char_id", 0) or 0)
+            if cid <= 0 or picked_sid <= 0 or (eval_cid > 0 and eval_cid != cid):
+                return
+            by_id: dict[int, dict] = {}
+            for item in evals:
+                if not isinstance(item, dict):
+                    continue
+                sid = int(item.get("skill_id") or 0)
+                if sid > 0 and sid not in by_id:
+                    by_id[sid] = item
+            if picked_sid not in by_id or len(by_id) < 2:
+                return
+            picked_item = by_id[picked_sid]
+            top1_item = next(
+                (x for x in evals if isinstance(x, dict) and int(x.get("rank") or 0) == 1),
+                evals[0],
+            )
+            top1_sid = int(top1_item.get("skill_id") or 0)
+            if top1_sid <= 0:
+                return
+            picked_rank = int(picked_item.get("rank") or 0)
+            picked_style = str(picked_item.get("style_key") or "second").strip().lower()
+            top1_style = str(top1_item.get("style_key") or "best").strip().lower()
+            mode = str(picked_item.get("skill_mode") or "").strip().lower()
+            if mode not in ("score", "combat"):
+                cfg = self.hud_config if isinstance(getattr(self, "hud_config", None), dict) else {}
+                mode = "combat" if str(cfg.get("skill_mode", "score")).strip().lower() == "combat" else "score"
+            cand_ids = list(by_id.keys())[:6]
+            mismatch_ids = [sid for sid, x in by_id.items() if str(x.get("style_key") or "") == "mismatch"]
+            warn_ids = [sid for sid, x in by_id.items() if str(x.get("style_key") or "") == "warn"]
+            is_override = (picked_rank > 1) or (picked_style in ("mismatch", "warn"))
+            crowd_dict.append_crowd_event(state, {
+                "type": "skill_choice",
+                "main_char_id": cid,
+                "round": int(pick.get("round") or state.get("round") or 0),
+                "skill_mode": mode,
+                "picked_skill_id": picked_sid,
+                "picked_rank": max(1, min(6, picked_rank or 1)),
+                "picked_style_key": picked_style,
+                "top1_skill_id": top1_sid,
+                "top1_style_key": top1_style,
+                "cand_skill_ids": cand_ids,
+                "cand_mismatch_ids": mismatch_ids,
+                "cand_warn_ids": warn_ids,
+                "is_override": is_override,
+            })
+        except Exception:
+            pass
+
     def _consume_crowd_events(self, state: Optional[dict]) -> None:
         """在统一状态刷新入口静默消费 `_crowd_events` 并按需异步上报（异常全隔离，关闭时零入队零网络）。"""
         if not isinstance(state, dict):
             return
+        self.flush_pending_skill_pick_to_crowd(state)
         raw_buf = state.get("_crowd_events")
         if not isinstance(raw_buf, list) or not raw_buf:
             return
@@ -1157,6 +1220,7 @@ class HUDControllerBase:
         """渲染育成选技能三选一界面。"""
         self._last_state = state
         self._last_skill_evals = list(skill_evals or [])
+        self._last_skill_eval_char_id = int(state.get("main_char_id") or 0)
         self._on_header_avatar_char(hud_badges.extract_active_char_id(state))
         role_fn = self._resolve_cb(self._get_char_role_tags_fn, "get_char_role_tags_fn")
         roles: list[str] = []

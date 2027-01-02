@@ -2536,7 +2536,7 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         self.assertGreater(by_idx[3]["score"], by_idx[0]["score"] + 25.0)
 
     def test_weekday_shop_tip_zero_fail_free_and_no_negative_nag(self) -> None:
-        """0金免费神之庇佑正常提示领取，常规付费0%失败率场景亦不再刷反向『勿买』说教提示。"""
+        """方案 B：orig_price > 0 的 0 金神之庇佑归位主求解器，0% 失败率不乱催白烧，高失败率精准推荐；付费 0% 失败率不再刷反向『勿买』提示。"""
         st = _make_state(exp_round=33, round_no=26, ps=55, gold=692)
         st["teammate_char_ids"] = [1030, 1007, 1013, 1046]
         st["store_items"] = [{"id": 1131, "price": 0, "num": 1}]
@@ -2546,8 +2546,22 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         ]
         sc = ev_engine.score_training_turn(st, cmds, self.strategy)
         tip_free = ev_engine.format_weekday_shop_tip(st, scored_cmds=sc, strategy=self.strategy)
-        self.assertIn("0金免费道具", tip_free)
+        self.assertNotIn("0金免费道具", tip_free)
         self.assertNotIn("勿买", tip_free)
+
+        # 低体高失败率时，主求解器 eval_weekday_zero_fail_advice 精准放行 0 金神之庇佑
+        st_risk = lc.clone_state_snapshot(st)
+        st_risk["ps"] = 18
+        cmds_risk = [
+            _make_cmd(3, {103: 55, 101: 25}, ps=-25, fail_rate=55, mate_ids=[1046, 1007], mate_count=2, is_manager=True),
+            _make_cmd(6, {106: 17, 104: 7}, ps=4, fail_rate=0),
+        ]
+        sc_risk = ev_engine.score_training_turn(st_risk, cmds_risk, self.strategy)
+        items_risk = lc.extract_weekday_shop_items(st_risk, scored_cmds=sc_risk, strategy=self.strategy)
+        self.assertTrue(
+            any(int(x.get("id", 0)) == 1131 and int(x.get("price", -1)) == 0 for x in items_risk),
+            f"低体高危训练下主求解器应放行0金神之庇佑: {items_risk}",
+        )
 
         # 付费 70 金（无论低体还是高体）均不再输出反向『勿买』提示
         st_sat_risk = lc.clone_state_snapshot(st)
@@ -2629,9 +2643,16 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
             f"高体 120/130 不得因 0 金误买扣属性苦味饮料: {wk_sun_hi['recommended_shop_buys']}",
         )
 
-        # 4) 0 金酸奶(正属性)：多日买单(剩3天)满体暂缓留体，买单末日(剩1天)满体正常推荐领免费属性
+        # 4) 0 金酸奶(正属性, orig_price > 0 方案 B 归位主求解器)：多日买单满体暂缓留体，买单末日满体由周末主求解器正常推荐领免费属性
         self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 1141, "num": 1, "price": 0}, st_wd_full))
-        self.assertTrue(ev_engine.is_recommended_free_store_item({"id": 1141, "num": 1, "price": 0}, st_sat))
+        self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 1141, "num": 1, "price": 0}, st_sat))
+        st_sat_yogurt = lc.clone_state_snapshot(st_sat)
+        st_sat_yogurt["store_items"] = [{"id": 1141, "num": 1, "price": 0}]
+        wk_sat_y = lc.evaluate_weekend_and_shop(st_sat_yogurt, self.strategy)
+        self.assertTrue(
+            any(int(x.get("id", 0)) == 1141 for x in wk_sat_y["recommended_shop_buys"]),
+            f"买单末日满体周末主求解器应放行0金正属性酸奶: {wk_sat_y['recommended_shop_buys']}",
+        )
 
         # 5) 0 金空转/已激活/无暴击副作用 Buff：均不误推
         st_sat_buff = lc.clone_state_snapshot(st_sat)
@@ -2924,13 +2945,20 @@ class TestFridayAndZeroFailShieldVpsFixes(unittest.TestCase):
         self.assertNotIn("同心护符", trough_st)
         self.assertEqual(trough_st, "商店｜暂无必买")
 
-        # 2) 0 金同心护符在比赛日（非买单末日）暂缓至周二，买单最后 1 天则放行抢领
+        # 2) 0 金同心护符（orig_price > 0，方案 B 归位主求解器）在比赛日（非买单末日）暂缓至周二，买单最后 1 天由主求解器放行抢领
         st_r15_free = lc.clone_state_snapshot(st_r15)
+        st_r15_free["store_items"] = [{"id": 21010, "num": 1, "price": 0}]
         st_r15_free["active_states"] = {377}
         st_r15_free["state_rounds"] = {377: 2}
         self.assertFalse(ev_engine.is_recommended_free_store_item({"id": 21010, "num": 1, "price": 0}, st_r15_free))
+        items_r15_d2 = lc.extract_weekday_shop_items(st_r15_free, scored_cmds=stale_scored, strategy=self.strategy)
+        self.assertFalse(any(int(x.get("id", 0)) == 21010 for x in items_r15_d2), f"买单剩2天比赛日应暂缓同心护符: {items_r15_d2}")
         st_r15_free["state_rounds"] = {377: 1}
-        self.assertTrue(ev_engine.is_recommended_free_store_item({"id": 21010, "num": 1, "price": 0}, st_r15_free))
+        items_r15_d1 = lc.extract_weekday_shop_items(st_r15_free, scored_cmds=stale_scored, strategy=self.strategy)
+        self.assertTrue(
+            any(int(x.get("id", 0)) == 21010 and x.get("kind") == "buff" and int(x.get("price", -1)) == 0 for x in items_r15_d1),
+            f"买单最后1天比赛日主求解器应放行0金同心护符: {items_r15_d1}",
+        )
 
         # 3) 次日 R16 周二训练日：正常推同心护符，带百目鬼覆 5 训
         st_r16 = lc.clone_state_snapshot(st_r15)

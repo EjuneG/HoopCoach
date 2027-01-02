@@ -1342,6 +1342,7 @@ class DashboardEngine:
             _file_mtime(_get_equip_pool_file()),
             _file_mtime(_get_roster_pool_file()),
         )
+        active_info = profile_store.get_active_profile_info(base_dir=_base_override())
         with self._sync_meta_lock:
             last_ev = dict(self._last_sync_event) if isinstance(self._last_sync_event, dict) else None
             return {
@@ -1349,7 +1350,8 @@ class DashboardEngine:
                 "battles_rev": int(self._battles_rev),
                 "pools_rev": int(self._pools_rev),
                 "profile_rev": int(self.last_profile_revision),
-                "profile_id": profile_store.get_active_profile_id(base_dir=_base_override()),
+                "profile_id": str(active_info.get("profile_id") or profile_store.DEFAULT_PROFILE_ID),
+                "role_id": str(active_info.get("role_id") or ""),
                 "runs_mtime": round(_file_mtime(_get_detailed_runs_file()), 3),
                 "battles_mtime": round(_file_mtime(battles_idx), 3),
                 "pools_mtime": round(pools_mtime, 3),
@@ -5528,8 +5530,9 @@ class LiveMonitor:
             pass
 
     def _handle_mirror_events(self, events: list[dict]) -> None:
-        if not events or not self.auto_sync_enabled or self._stop_event.is_set():
+        if not events or self._stop_event.is_set():
             return
+        profile_switched = False
         edu_hit = False
         battle_mode = ""
         battle_hit = False
@@ -5537,13 +5540,23 @@ class LiveMonitor:
             if not isinstance(ev, dict):
                 continue
             ek = ev.get("kind")
-            if ek == "edu_settled":
+            if ek == "profile_switched":
+                profile_switched = True
+            elif ek == "edu_settled":
                 edu_hit = True
             elif ek == "battle_settled":
                 battle_hit = True
                 m = str(ev.get("mode") or "")
                 if m == "holy_mountain" or not battle_mode:
                     battle_mode = m
+        if profile_switched:
+            try:
+                if not self.engine.check_profile_revision(rebuild_snapshot=True):
+                    self.engine.invalidate_profile_caches(rebuild_snapshot=True)
+            except Exception:
+                pass
+        if not self.auto_sync_enabled:
+            return
         if edu_hit:
             self._schedule_auto_sync("edu")
         if battle_hit:

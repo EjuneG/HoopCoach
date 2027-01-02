@@ -86,3 +86,20 @@ CREATE TABLE IF NOT EXISTS dict_overlays (
 );
 
 CREATE INDEX IF NOT EXISTS idx_dict_overlays_active ON dict_overlays (is_active, published_at);
+
+-- HoopCoach 选技「叛逆率雷达」纯聚合统计（Cloudflare D1）
+-- 原则：零 PII、零设备标识，仅按 (日, 客户端版本, 角色, 技能, 模式, HUD徽章样式) 累计曝光/被选/逆选次数，60 天自动清理。
+CREATE TABLE IF NOT EXISTS skill_choice_stats (
+  day TEXT NOT NULL,
+  app_version TEXT NOT NULL,
+  char_id INTEGER NOT NULL,
+  skill_id INTEGER NOT NULL,
+  skill_mode TEXT NOT NULL,
+  style_key TEXT NOT NULL,
+  shown_cnt INTEGER NOT NULL DEFAULT 0,
+  picked_cnt INTEGER NOT NULL DEFAULT 0,
+  override_picked_cnt INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, app_version, char_id, skill_id, skill_mode, style_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_choice_stats_day ON skill_choice_stats (day, skill_mode);

@@ -610,6 +610,33 @@ class TestBattleAnalyzerPerProfileArchiving(unittest.TestCase):
             self.assertEqual(ov_sec["battles"][0]["my_eid"], "20002")
             self.assertEqual(ov_sec["battles"][0]["total_point"], 96000)
 
+    def test_extract_last_role_identity_ignores_login_ack_and_lua_stack_after_switch(self) -> None:
+        """反向登录扫描严禁被 [INFO][LOGIN]cs_choose_role / dispatch cs_choose_role / Lua 栈回退顶回旧号。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = os.path.join(tmp, "01_02___19_08_24___log.txt")
+            with open(lp, "w", encoding="utf-8") as f:
+                f.write(
+                    "request_call:    client.cs_choose_role    { uid = 111111 }\n"
+                    "dispatch:    client.sc_enter_game    { eid = 111111, uid = 111111 }\n"
+                    '[SDK_JF] CommitEvent {"roleId":"111111","roleName":"Rag7"}\n'
+                )
+                f.write("idle noise line for padding beyond 12000 lines\n" * 13000)
+                f.write(
+                    "request_call:    client.cs_choose_role    { uid = 222222 }\n"
+                    "dispatch:    client.sc_enter_game    { eid = 222222, uid = 222222 }\n"
+                    "[INFO][LOGIN]cs_choose_role:    true    0\n"
+                    "dispatch:    client.cs_choose_role    { code = 0, ok = true }\n"
+                    "stack traceback:\n"
+                    "\t...LogicLua\\network\\client.lua:53: in function 'network.sc_proto_conf.client.sc_enter_game'\n"
+                    '[SDK_JF] CommitEvent {"roleId":"222222","roleName":"Ragnv1n"}\n'
+                )
+                end_off = f.tell()
+                f.write("request_call:    education.cs_start_education    { chapter_id = 6 }\n")
+
+            ident = elp.extract_last_role_identity_before_offset(lp, end_off)
+            self.assertEqual(ident["role_id"], "222222")
+            self.assertEqual(ident["role_name"], "Ragnv1n")
+
 
 if __name__ == "__main__":
     unittest.main()

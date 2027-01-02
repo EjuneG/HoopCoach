@@ -993,6 +993,67 @@ class TestEngineeringGuards(unittest.TestCase):
             f"发现未登记于 packaging/release_manifest.json (public_src_files 或 private_forbidden_paths) 的 src/ 文件: {unregistered}",
         )
 
+    def test_cloud_datapack_and_worker_doc_zero_drift(self):
+        """防云端 Data Pack / Worker 总账文档腐烂守卫：校验全部 overlay 业务桶、obs_kind 与 D1 表均已收录。"""
+        doc_path = os.path.join(ROOT_DIR, "docs", "cloud-datapack-and-worker.md")
+        if not os.path.isfile(doc_path):
+            self.skipTest("当前环境不含主仓开发文档 docs/cloud-datapack-and-worker.md")
+
+        import re
+        import crowd_dict
+
+        with open(doc_path, "r", encoding="utf-8") as f:
+            doc_text = f.read()
+
+        # 1. Data Pack overlay.json 全部顶层业务桶（剔除通用元字段）
+        meta_keys = {
+            "schema",
+            "dict_version",
+            "ingest_enabled",
+            "min_client_version",
+            "published_at",
+            "notes",
+            "sig",
+            "sha256",
+        }
+        empty_overlay = crowd_dict.build_empty_overlay()
+        business_buckets = sorted(k for k in empty_overlay.keys() if k not in meta_keys)
+        missing_buckets = [b for b in business_buckets if f"`{b}`" not in doc_text]
+        self.assertEqual(
+            missing_buckets,
+            [],
+            f"docs/cloud-datapack-and-worker.md 漏记以下 overlay 业务桶: {missing_buckets}",
+        )
+
+        # 2. POST /api/dict/observe 全部 obs_kind 枚举
+        missing_kinds = sorted(k for k in crowd_dict.OBSERVE_KINDS if f"`{k}`" not in doc_text)
+        self.assertEqual(
+            missing_kinds,
+            [],
+            f"docs/cloud-datapack-and-worker.md 漏记以下 obs_kind 枚举: {missing_kinds}",
+        )
+
+        # 3. Worker D1 schema.sql 全部数据表（存在 schema.sql 时同步防漂移）
+        schema_path = os.path.join(ROOT_DIR, "packaging", "worker", "schema.sql")
+        if os.path.isfile(schema_path):
+            with open(schema_path, "r", encoding="utf-8") as f:
+                schema_sql = f.read()
+            tables = sorted(
+                set(
+                    re.findall(
+                        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_]+)",
+                        schema_sql,
+                        flags=re.IGNORECASE,
+                    )
+                )
+            )
+            missing_tables = [t for t in tables if f"`{t}`" not in doc_text]
+            self.assertEqual(
+                missing_tables,
+                [],
+                f"docs/cloud-datapack-and-worker.md 漏记以下 D1 表: {missing_tables}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

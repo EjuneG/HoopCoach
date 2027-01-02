@@ -636,13 +636,29 @@ def is_fixed_shop_refresh_weekday(exp_r: int) -> bool:
 
 
 def is_final_clearance_round(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
-    """判定当前是否为终局清仓回合（雪原 ch7 >=43 / ch6 >=48，老剧本 ch5 >=48）。"""
+    """判定当前是否已进入无后续训练的终局清仓阶段（雪原 ch7 >=43 / ch6 >=48，老剧本 ch5 >=48）。
+    注意：ch6 R48 虽属终局阶段（不再为下周留金），但其 Store 38 跨日延续至 R49 决赛前终店；
+    商店是否跨日延续须结合 `is_ch6_r48_store_persists_r49()` 判断，严禁把 R48 误当立即刷店清仓窗。
+    """
     st = state if isinstance(state, dict) else {}
     er = infer_exp_round(st) if exp_r is None else int(exp_r)
     if is_blizzard_chapter(st):
         cid = get_chapter_cfg_id(st)
         return (cid == 7 and er >= 43) or (cid == 6 and er >= 48)
     return er >= 48
+
+
+def is_ch6_r48_store_persists_r49(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
+    """判定当前是否为雪原大师 ch6 R48 末周周六且商店跨日延续至 R49 决赛前终店（当天行动后不刷新/不关闭）。"""
+    st = state if isinstance(state, dict) else {}
+    if not is_blizzard_chapter(st) or get_chapter_cfg_id(st) != 6:
+        return False
+    er = infer_exp_round(st) if exp_r is None else int(exp_r)
+    if er != 48:
+        return False
+    if st.get("store_feature_open") is False and not st.get("store_items"):
+        return False
+    return True
 
 
 def is_ryuguji_650_gold_task(gold_task: Optional[dict]) -> bool:

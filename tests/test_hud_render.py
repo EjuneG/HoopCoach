@@ -2051,6 +2051,24 @@ class TestShopChecklistAndZeroNoiseHUD(unittest.TestCase):
         )
         self.assertEqual(store_tr_r48_defer, "商店｜留决赛前买")
 
+        # 回归：决赛前尾段含「盲盒三明治」时，严禁误命中「盲盒」行动词把「重打工 + 决赛前...」拆反为「先逛店 → 决赛前...」
+        raw_r48_blindbox = (
+            "🔨重打工(-25体+180+50金) + 决赛前🛒特调专属饮料+(随机推+78·实均+39)"
+            "+盲盒三明治(随机+68·实均+34·加成+73%)+岚山补货"
+        )
+        self.assertEqual(hud_badges._extract_weekend_single_action_tail(raw_r48_blindbox), ("", raw_r48_blindbox))
+        st_ch6_r48 = dict(st_w1_sun, chapter_cfg_id=6, exp_round=48, round_type=2, weekend_day=1)
+        simp_r48_bb = hud_badges.simplify_weekend_route_for_display(
+            raw_r48_blindbox,
+            rec_buys=[],
+            catalog=lc.STORE_ITEM_CATALOG,
+            state=st_ch6_r48,
+            wk={"day_tag": "第7周(末周)·周六(仅1动·无周日)", "wk_day": 1},
+            strip_emoji=True,
+        )
+        self.assertIn("重打工", simp_r48_bb.split(" + ")[0], f"不得拆反成先逛店: {simp_r48_bb}")
+        self.assertNotIn("先逛店", simp_r48_bb)
+
         # 回归：当步前置确实包含带 '(+20体)' 的药水时，兜底正则不得在 '+' 处截断留半截左括号
         wk_cur_pot = dict(
             wk_w1_sun,
