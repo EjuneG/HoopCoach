@@ -312,6 +312,7 @@ OBSERVE_PAYLOAD_ALLOWED_KEYS = frozenset({
     "atomic_clean",
     "main_char_id",
     "event_id",
+    "event_name",
     "branch_idx",
     "task_cfg_id",
     "obs_phase",
@@ -443,6 +444,7 @@ _OBSERVE_PAYLOAD_STR_KEYS = frozenset({
     "title",
     "card_title",
     "card_desc",
+    "event_name",
     "reason",
     "obs_phase",
     "inferred_kind",
@@ -472,9 +474,10 @@ _PRIVACY_STRING_DENY_PATTERNS = (
     re.compile(r"(?:/home/|/Users/)"),
     re.compile(r"authorization\s*:", re.IGNORECASE),
     re.compile(r"\bBearer\s+\S{6,}", re.IGNORECASE),
-    re.compile(r"\bob_\d+"),
+    re.compile(r"\bob_\d+", re.IGNORECASE),
     re.compile(r"\bwx_[A-Za-z0-9_-]+", re.IGNORECASE),
     re.compile(r"\b(?:gh[pousr]_|github_pat_)\S+"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
     re.compile(r"(?:https?://|www\.)", re.IGNORECASE),
     re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
@@ -488,6 +491,9 @@ _CARD_TEXT_CHAT_DENY_PATTERNS = (
     re.compile(r"^\s*(?!(?:效果|条件|说明|强化|增强|超增强)\s*[:：])\S{1,16}\s*[:：]"),
 )
 _CARD_TITLE_CHAT_COLON_RE = re.compile(r"[:：]")
+_EVENT_NAME_ALLOWED_CHARS_RE = re.compile(
+    r"^[\u4e00-\u9fffA-Za-z0-9 \-_·・,，、.。!！?？~～+＋()（）「」『』《》【】]+$"
+)
 _CARD_DESC_ALLOWED_CHARS_RE = re.compile(
     r"^[\u4e00-\u9fffA-Za-z0-9\s+\-%~～·.,，。()（）\[\]【】/:：、]+$"
 )
@@ -573,6 +579,7 @@ STORE_OVERLAY_ALLOWED_KEYS = frozenset({
     "orig_price",
     "ps",
     "max_ps",
+    "ps_cap_delta",
     "gain",
     "gain_min",
     "gain_max",
@@ -1129,6 +1136,7 @@ def _validate_single_store_overlay_entry(raw_id: Any, raw_entry: Any) -> Optiona
     int_bounds = {
         "ps": (-200, 300),
         "max_ps": (-50, 200),
+        "ps_cap_delta": (-50, 50),
         "gain": (0, 1000),
         "gain_min": (0, 1000),
         "gain_max": (0, 1000),
@@ -2406,6 +2414,8 @@ def get_overlay_store_items_map(chapter_family: str) -> dict[int, dict]:
             static_cat = cc.BLIZZARD_STORE_ITEM_CATALOG
         elif fam == "ch5":
             static_cat = cc.STORE_ITEM_CATALOG
+        elif fam == "other":
+            static_cat = {}
         else:
             return {}
 
@@ -3687,6 +3697,25 @@ def is_safe_card_title(val: Any) -> bool:
     return True
 
 
+def is_safe_event_name(val: Any) -> bool:
+    """校验游戏 `_LoadStory` 静态事件标题：<=24 字、无首尾空白/换行、严格受控字符集 + 隐私与聊天特征过滤（与 Worker 字节级一致）。"""
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if not s or s != val or len(s) > 24:
+        return False
+    if not _is_privacy_clean_str(s):
+        return False
+    if _CARD_TITLE_CHAT_COLON_RE.search(s):
+        return False
+    for pat in _CARD_TEXT_CHAT_DENY_PATTERNS:
+        if pat.search(s):
+            return False
+    if not _EVENT_NAME_ALLOWED_CHARS_RE.match(s):
+        return False
+    return True
+
+
 def is_safe_card_desc(val: Any) -> bool:
     """
     校验卡面效果短文本（四重防误截之文本层闸门，与 Worker 字节级一致）：
@@ -3811,6 +3840,11 @@ def _validate_observe_payload_field(key: str, val: Any) -> tuple[bool, str]:
     if key == "card_title":
         if not is_safe_card_title(val):
             return False, "payload_unsafe_card_title"
+        return True, "ok"
+
+    if key == "event_name":
+        if not is_safe_event_name(val):
+            return False, "payload_unsafe_event_name"
         return True, "ok"
 
     if key == "card_desc":
@@ -4242,7 +4276,17 @@ class CrowdDictObserver:
         prop_max_deltas = _extract_prop_max_deltas(event)
         ps_delta, ps_before, ps_after, ps_cap, clean_ps = _extract_ps_and_clean(event, state)
         max_ps_delta = event.get("max_ps_delta")
-        max_ps_delta_i = int(max_ps_delta) if (_is_strict_int(max_ps_delta) and max_ps_delta != 0) else None
+        max_ps_delta_i: Optional[int] = None
+        if _is_strict_int(max_ps_delta) and max_ps_delta != 0 and -100 <= int(max_ps_delta) <= 100:
+            max_ps_delta_i = int(max_ps_delta)
+        elif (
+            event.get("ps_max_confirmed") is True
+            and _is_strict_int(event.get("ps_cap_before"))
+            and _is_strict_int(event.get("ps_cap_after"))
+        ):
+            diff_cap = int(event["ps_cap_after"]) - int(event["ps_cap_before"])
+            if diff_cap != 0 and -100 <= diff_cap <= 100:
+                max_ps_delta_i = diff_cap
         states_added = _extract_int_list(event.get("states_added"))
         gold_delta = event.get("gold_delta")
         gold_delta_i = int(gold_delta) if _is_strict_int(gold_delta) else None
@@ -4447,7 +4491,7 @@ class CrowdDictObserver:
             clean_grade = "gold" if bucket_unambiguous else "silver"
         elif is_pure_ps_obs and clean_ps and ps_iv is not None:
             clean_grade = "gold"
-        elif states_added or prop_max_deltas or (gold_delta_i is not None and not has_cashback and price_clean):
+        elif max_ps_delta_i is not None or states_added or prop_max_deltas or (gold_delta_i is not None and not has_cashback and price_clean):
             clean_grade = "silver"
         else:
             clean_grade = "info_only"
@@ -5203,6 +5247,11 @@ class CrowdDictObserver:
         st_added = _extract_int_list(event.get("states_added"))
         if st_added:
             payload["states_added"] = st_added
+        raw_ev_name = event.get("event_name")
+        if isinstance(raw_ev_name, str):
+            cand_name = raw_ev_name.strip()
+            if is_safe_event_name(cand_name):
+                payload["event_name"] = cand_name
 
         return [{
             "obs_key": f"event:{fam}:{int(ev_id)}_{int(br_idx)}",
@@ -5335,6 +5384,7 @@ class CrowdDictObserver:
             ("per_stat", 0, 500),
             ("ps", -200, 300),
             ("max_ps", -50, 200),
+            ("ps_cap_delta", -50, 50),
             ("gold_gain", 0, 2000),
             ("orig_price", 0, 2000),
             ("ppa_bucket", 0, 5),

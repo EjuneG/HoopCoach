@@ -192,6 +192,7 @@ BLIZZARD_STORE_ITEM_FALLBACK: dict[int, dict] = {
     31208: {"name": "年货福袋", "cat": "stat", "orig_price": 0, "is_free_gift": True, "gold_gain": 20, "ppa_bucket": 4},
     31212: {"name": "巧克力夹心薄饼", "cat": "stamina", "orig_price": 130, "ps": 120, "stat_delta": 30, "ppa_bucket": 4},
     31216: {"name": "拉丝昆布汁", "cat": "stat", "orig_price": 50, "ppa_bucket": 4},
+    31218: {"name": "烤甘薯", "cat": "stat", "orig_price": 60, "ps_cap_delta": 10, "rarity": "gold"},
     31220: {"name": "苦荞茶", "cat": "stat", "orig_price": 100, "ps_cap_delta": -10, "ppa_bucket": 4},
     31222: {"name": "买5赠礼(随机+20)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 2},
     31223: {"name": "神秘补给箱(随机+30)", "cat": "stat", "orig_price": 0, "is_free_gift": True, "ppa_bucket": 3},
@@ -292,35 +293,46 @@ def _is_final_match_round(state: Optional[dict]) -> bool:
     return exp_r >= 49
 
 
+def _store_chapter_family(state: Optional[dict]) -> str:
+    """将状态归一化为商店剧本族（`'blizzard'` / `'ch5'` / `'other'`）；无状态兼容 `'ch5'`，严守零反向 import。"""
+    if is_blizzard_chapter(state):
+        return "blizzard"
+    if not isinstance(state, dict):
+        return "ch5"
+    try:
+        ch_id = int(state.get("chapter_cfg_id", 5) or 5)
+    except (TypeError, ValueError):
+        ch_id = 5
+    return "ch5" if ch_id == 5 else "other"
+
+
 def _is_legacy_shira_item_id(iid: int, state: Optional[dict] = None) -> bool:
-    """判定商店 30001..30099 是否属于白神专属商品：老剧本 ch5 放行；雪原仅当阵容实含 1045 白神时放行，不含时严禁误报。"""
+    """判定商店 30001..30099 是否属于白神专属商品：老剧本 ch5 放行；雪原及未来未知章节仅当阵容实含 1045 白神时放行，不含时严禁误报。"""
     iid_i = int(iid or 0)
     if not (30001 <= iid_i <= 30099):
         return False
-    if is_blizzard_chapter(state):
-        if not isinstance(state, dict):
-            return False
-        main_id = int(state.get("main_char_id") or 0)
-        tm_ids = state.get("teammate_char_ids") or []
-        return (main_id == 1045) or any(int(c or 0) == 1045 for c in tm_ids)
-    return True
+    if _store_chapter_family(state) == "ch5":
+        return True
+    if not isinstance(state, dict):
+        return False
+    main_id = int(state.get("main_char_id") or 0)
+    tm_ids = state.get("teammate_char_ids") or []
+    return (main_id == 1045) or any(int(c or 0) == 1045 for c in tm_ids)
 
 
 def _get_effective_store_catalog(catalog: Optional[dict], state: Optional[dict]) -> dict:
     """
     按剧本合并商店道具目录（严守「静态表 > 公共众包 overlay > 本机视觉学习表」优先级，只补未知、绝不覆写已知）：
     - 雪原剧本下合并内联回退表 `BLIZZARD_STORE_ITEM_FALLBACK`（严守 DAG 零反向导入 `coach_catalogs`）及外部显式目录；
-    - 仅当某 `iid` 未命中静态表时，依次补入单向注入的 `crowd_dict` overlay 与 `state["blizzard_store_learned_map"]`。
+    - 仅当某 `iid` 未命中静态表时，依次补入单向注入的 `crowd_dict` overlay（含 `"other"` 未来赛季桶）与同剧本族 `state["blizzard_store_learned_map"]`。
     """
     base = catalog if isinstance(catalog, dict) else {}
-    is_blz = is_blizzard_chapter(state)
-    if is_blz:
+    fam = _store_chapter_family(state)
+    if fam == "blizzard":
         merged = dict(BLIZZARD_STORE_ITEM_FALLBACK)
         merged.update(base)
-        fam = "blizzard"
     else:
         merged = dict(base)
-        fam = "ch5" if (state is None or int((state or {}).get("chapter_cfg_id", 5) or 5) == 5) else ""
 
     if fam:
         ov_fn = get_registered_hud_callback("get_overlay_store_items_fn")
@@ -424,7 +436,7 @@ def resolve_store_item_rarity(
         cand = eff.get(iid_i)
         if isinstance(cand, dict):
             meta = cand
-        elif iid_i in BLIZZARD_STORE_ITEM_FALLBACK:
+        elif (state is None or is_blizzard_chapter(state)) and iid_i in BLIZZARD_STORE_ITEM_FALLBACK:
             meta = BLIZZARD_STORE_ITEM_FALLBACK[iid_i]
 
     if isinstance(meta, dict):
@@ -562,7 +574,7 @@ def resolve_store_item_orig_price(
                 return max(0, int(cat_orig))
             except (TypeError, ValueError):
                 pass
-    if iid in BLIZZARD_DEFAULT_ORIG_PRICES:
+    if (state is None or is_blizzard_chapter(state)) and iid in BLIZZARD_DEFAULT_ORIG_PRICES:
         return BLIZZARD_DEFAULT_ORIG_PRICES[iid]
     if isinstance(state, dict) and _is_legacy_shira_item_id(iid, state):
         ip = int(item.get("price", 0) or 0)
@@ -5437,6 +5449,9 @@ def _fallback_final_match_shop_clearance(
         elif raw_sd is not None and float(raw_sd) > 0.0:
             est_val = float(raw_sd)
         elif meta_i.get("mode") == "dual_observed":
+            continue
+        elif int(meta_i.get("ps_cap_delta", 0) or 0) != 0:
+            # 纯精力上限道具在决赛清仓（无后续训练）时无收益，严禁按 0.4×price 误推购买
             continue
         else:
             est_val = float(iprice) * 0.4

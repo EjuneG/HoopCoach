@@ -43,6 +43,7 @@ from .primitives import (
     get_effective_season_enhance_total_lv,
     get_remaining_trains,
     get_store_item_meta,
+    is_pure_ps_cap_store_item,
     get_store_potion_effective_ps,
     get_weekday_supply_vps_scale,
     has_doumeki_in_lineup,
@@ -2316,7 +2317,14 @@ def eval_weekday_store_stat_buy_advice(
         )
         for it in store_items
     )
-    if arch_key != "store" and not is_blz_refresh_open and not has_zero_gold_stat_item:
+    has_pure_pos_ps_cap_item = any(
+        is_store_item_buyable(it)
+        and (lambda m: bool(m and is_pure_ps_cap_store_item(m) and int(m.get("ps_cap_delta", 0) or 0) > 0))(
+            get_store_item_meta(int(it.get("id", 0) or 0), state)
+        )
+        for it in store_items
+    )
+    if arch_key != "store" and not is_blz_refresh_open and not has_zero_gold_stat_item and not has_pure_pos_ps_cap_item:
         return None
     has_shira_paid_item = (
         arch_key == "store"
@@ -2442,12 +2450,15 @@ def eval_weekday_store_stat_buy_advice(
         else:
             if price < 0:
                 continue
-            if price > 0:
-                if (arch_key != "store" and not is_blz_refresh_open) or (has_gold_task and not is_ryuguji_eve) or price > spendable:
-                    continue
             meta = get_store_item_meta(iid, state)
             if not meta or meta.get("cat") != "stat":
                 continue
+            is_pure_pos_ps_cap = bool(
+                is_pure_ps_cap_store_item(meta) and int(meta.get("ps_cap_delta", 0) or 0) > 0
+            )
+            if price > 0:
+                if (arch_key != "store" and not is_blz_refresh_open and not is_pure_pos_ps_cap) or (has_gold_task and not is_ryuguji_eve) or price > spendable:
+                    continue
             # 方案 B 防重：orig_price == 0 的真免费补给礼/赠礼（如 31222..31231/31208）已由真免费通道统一收口，严禁重复进入主属性求解器
             if price == 0 and (meta.get("is_free_gift") or not is_restockable):
                 continue

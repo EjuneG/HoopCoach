@@ -1114,6 +1114,95 @@ class TestCrowdDictOverlayAndHardLock(unittest.TestCase):
         # 确认原有合法缓存安然无恙
         self.assertEqual(cd.lookup_overlay_store_item(31299, "blizzard")["gain"], 25)  # type: ignore[index]
 
+    def test_store_ps_cap_delta_overlay_ocr_and_diff_grade(self) -> None:
+        """商店 ps_cap_delta 全契约：overlay 白名单与区间校验、store_ocr 透传、纯 max_ps_delta 买后差分升 silver。"""
+        # 1) overlay store_items 放行 ps_cap_delta in [-50, 50]，拒收越界值
+        raw_ov = _sign_overlay({
+            "schema": 1,
+            "dict_version": "2027-01-03.9",
+            "ingest_enabled": True,
+            "min_client_version": "0.37.0",
+            "store_items": {
+                "blizzard": {
+                    "39218": {"name": "烤甘薯+", "cat": "stat", "orig_price": 60, "ps_cap_delta": 10, "uses_store_ppa": False},
+                    "39220": {"name": "新苦荞茶", "cat": "stat", "orig_price": 100, "mode": "random_1", "gain": 100, "ps_cap_delta": -10},
+                    "39299": {"name": "越界上限", "cat": "stat", "orig_price": 60, "ps_cap_delta": 51},
+                },
+                "ch5": {},
+            },
+            "blizzard_gashapon": {},
+        })
+        sanitized, stats = cd.validate_and_sanitize_overlay(raw_ov)
+        self.assertIsNotNone(sanitized)
+        self.assertTrue(stats["ok"])
+        self.assertEqual(sanitized["store_items"]["blizzard"]["39218"]["ps_cap_delta"], 10)  # type: ignore[index]
+        self.assertEqual(sanitized["store_items"]["blizzard"]["39220"]["ps_cap_delta"], -10)  # type: ignore[index]
+        self.assertNotIn("39299", sanitized["store_items"]["blizzard"])  # type: ignore[index]
+
+        # 2) store_ocr 观测构建：合法 ps_cap_delta 透传，越界整条丢弃
+        obs_inst = cd.CrowdDictObserver()
+        obs_ok = obs_inst._handle_store_ocr(
+            {
+                "type": "store_ocr",
+                "item_id": 39218,
+                "chapter_family": "blizzard",
+                "name": "烤甘薯+",
+                "cat": "stamina",
+                "confidence": 0.96,
+                "reason": "max_ps_only",
+                "ps_cap_delta": 10,
+                "orig_price": 60,
+                "uses_store_ppa": False,
+                "round": 7,
+            },
+            {"chapter_cfg_id": 6, "round": 7},
+        )
+        self.assertEqual(len(obs_ok), 1)
+        self.assertEqual(obs_ok[0]["payload"]["ps_cap_delta"], 10)
+
+        obs_bad = obs_inst._handle_store_ocr(
+            {
+                "type": "store_ocr",
+                "item_id": 39218,
+                "chapter_family": "blizzard",
+                "name": "坏甘薯",
+                "cat": "stamina",
+                "confidence": 0.96,
+                "reason": "max_ps_only",
+                "ps_cap_delta": 60,
+                "orig_price": 60,
+            },
+            {"chapter_cfg_id": 6, "round": 7},
+        )
+        self.assertEqual(obs_bad, [])
+
+        # 3) store_buy_diff 纯 max_ps_delta=+10（无属性/回体变化，即便打折 price_clean=False）应判 silver 而非 info_only
+        diff_obs = obs_inst._handle_store_buy_diff(
+            {
+                "type": "store_buy_diff",
+                "item_id": 39218,
+                "atomic_clean": True,
+                "chapter_family": "blizzard",
+                "price_paid": 30,
+                "price_clean": False,
+                "ps_before": 50,
+                "ps_after": 50,
+                "ps_cap": 130,
+                "ps_cap_before": 130,
+                "ps_cap_after": 140,
+                "ps_max_confirmed": True,
+                "max_ps_delta": 10,
+                "props_before": {},
+                "props_after": {},
+                "round": 7,
+            },
+            {"chapter_cfg_id": 6, "round": 7},
+        )
+        self.assertEqual(len(diff_obs), 1)
+        self.assertEqual(diff_obs[0]["obs_kind"], "store_diff")
+        self.assertEqual(diff_obs[0]["clean_grade"], "silver")
+        self.assertEqual(diff_obs[0]["payload"]["max_ps_delta"], 10)
+
 
 class TestCrowdDictFaultIsolationAndRt1Guard(unittest.TestCase):
     def test_fault_isolation_readonly_disk_timeout_and_malformed_state(self) -> None:

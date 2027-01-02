@@ -213,6 +213,7 @@ const OBSERVE_PAYLOAD_ALLOWED_KEYS = new Set([
   "tier_color",
   "card_title",
   "card_desc",
+  "event_name",
   "obs_phase",
   "inferred_kind",
   "skill_mode",
@@ -242,6 +243,7 @@ const CARD_TEXT_CHAT_DENY_PATTERNS = [
   /^\s*(?!(?:效果|条件|说明|强化|增强|超增强)\s*[:：])\S{1,16}\s*[:：]/,
 ];
 const CARD_TITLE_CHAT_COLON_RE = /[:：]/;
+const EVENT_NAME_ALLOWED_CHARS_RE = /^[\u4e00-\u9fffA-Za-z0-9 \-_·・,，、.。!！?？~～+＋()（）「」『』《》【】]+$/;
 const CARD_DESC_ALLOWED_CHARS_RE = /^[\u4e00-\u9fffA-Za-z0-9\s+\-%~～·.,，。()（）\[\]【】/:：、]+$/;
 const CARD_DESC_GAME_ANCHOR_WORDS = [
   "属性",
@@ -310,6 +312,7 @@ const OVERLAY_STORE_ITEM_KEYS = new Set([
   "orig_price",
   "ps",
   "max_ps",
+  "ps_cap_delta",
   "gain",
   "gain_min",
   "gain_max",
@@ -1995,6 +1998,18 @@ function isSafeCardTitle(val) {
   return true;
 }
 
+function isSafeEventName(val) {
+  if (typeof val !== "string") return false;
+  const s = val.trim();
+  if (!s || s !== val || s.length > 24) return false;
+  if (!isCleanDictText(s, 24)) return false;
+  if (CARD_TITLE_CHAT_COLON_RE.test(s)) return false;
+  for (const re of CARD_TEXT_CHAT_DENY_PATTERNS) {
+    if (re.test(s)) return false;
+  }
+  return EVENT_NAME_ALLOWED_CHARS_RE.test(s);
+}
+
 function isSafeCardDesc(val) {
   if (typeof val !== "string") return false;
   const s = val.trim();
@@ -2164,6 +2179,12 @@ function validateObservePayloadField(key, val) {
     }
     return null;
   }
+  if (key === "event_name") {
+    if (!isSafeEventName(val)) {
+      return "payload_unsafe_event_name";
+    }
+    return null;
+  }
   if (key === "card_desc") {
     if (!isSafeCardDesc(val)) {
       return "payload_unsafe_card_desc";
@@ -2298,6 +2319,12 @@ function validateStoreItemEntry(entry) {
       case "max_ps":
         if (typeof v !== "number" || !Number.isInteger(v) || v < -50 || v > 200) {
           return { ok: false, error: "invalid_store_item_max_ps" };
+        }
+        clean[k] = v;
+        break;
+      case "ps_cap_delta":
+        if (typeof v !== "number" || !Number.isInteger(v) || v < -50 || v > 50) {
+          return { ok: false, error: "invalid_store_item_ps_cap_delta" };
         }
         clean[k] = v;
         break;

@@ -37,6 +37,7 @@ import equipment_advisor as ea  # noqa: E402
 import hud_badges as hb  # noqa: E402
 import run_replayer as rr  # noqa: E402
 import skill_advisor as sa  # noqa: E402
+import store_visual_parser as svp  # noqa: E402
 from ev import gacha as ev_gacha  # noqa: E402
 from ev import primitives as ev_prim  # noqa: E402
 from ev import shop_advice as ev_shop  # noqa: E402
@@ -577,6 +578,66 @@ class TestUnknownSeasonSurvival(unittest.TestCase):
 
             self.assertIsNotNone(cd.lookup_overlay_store_item(39901, "other"))
             self.assertIsNotNone(cd.lookup_overlay_gasha_spec(39801, "other"))
+            ov_map_other = cd.get_overlay_store_items_map("other")
+            self.assertIn(39901, ov_map_other)
+            self.assertEqual(ov_map_other[39901]["name"], "新赛季星辉饮")
+
+            # HUD 商店目录合并在 "other" 章节正确读取云端 overlay，且严格隔离 ch5/blizzard 本机学习项串场
+            orig_cb = hb.get_registered_hud_callback("get_overlay_store_items_fn")
+            hb.register_hud_badge_callbacks(get_overlay_store_items_fn=cd.get_overlay_store_items_map)
+            try:
+                st_with_learned = dict(
+                    ch8_st,
+                    blizzard_store_learned_map={
+                        39911: {"name": "雪原串场项", "cat": "stat", "chapter_family": "blizzard"},
+                        39912: {"name": "老章串场项", "cat": "stat", "chapter_family": "ch5"},
+                        39913: {"name": "本季学习项", "cat": "stat", "chapter_family": "other"},
+                    },
+                )
+                eff_cat = hb._get_effective_store_catalog({}, st_with_learned)
+                self.assertIn(39901, eff_cat)
+                self.assertEqual(eff_cat[39901]["name"], "新赛季星辉饮")
+                self.assertIn(39913, eff_cat)
+                self.assertNotIn(39911, eff_cat)
+                self.assertNotIn(39912, eff_cat)
+            finally:
+                hb.register_hud_badge_callbacks(get_overlay_store_items_fn=orig_cb)
+
+            # "other" 章节无 1045 白神时不误判 30001..30099 为白神特供，且不误套雪原 31xxx 静态原价/品质
+            self.assertFalse(hb._is_legacy_shira_item_id(30007, ch8_st))
+            self.assertTrue(hb._is_legacy_shira_item_id(30007, dict(ch8_st, teammate_char_ids=[1045])))
+            self.assertIsNone(hb.resolve_store_item_orig_price({"id": 31001, "price": 50}, {}, ch8_st))
+            self.assertEqual(hb.resolve_store_item_rarity(31001, catalog={}, state=ch8_st), "")
+
+            # store_visual_parser 对 "other" 桶同样遵守 overlay 查重、本机缓存准入与离架残影跨章节隔离
+            self.assertTrue(svp._is_entry_in_static_or_overlay(39901, "other"))
+            self.assertFalse(svp._is_entry_in_static_or_overlay(39902, "other"))
+            st_off_shelf = dict(
+                ch8_st,
+                blizzard_store_learned_map={
+                    39911: {"name": "雪原串场项", "cat": "stat", "chapter_family": "blizzard"},
+                    39913: {"name": "本季已学项", "cat": "stat", "chapter_family": "other"},
+                },
+            )
+            off_names = svp.collect_off_shelf_known_store_names(st_off_shelf)
+            self.assertIn("本季已学项", off_names)
+            self.assertNotIn("雪原串场项", off_names)
+            self.assertNotIn("精力饮料", off_names)
+            self.assertTrue(
+                svp._is_persistable_local_store_entry(
+                    {
+                        "item_id": 39902,
+                        "name": "新赛季未知果冻",
+                        "cat": "stamina",
+                        "mode": "single",
+                        "confidence": 0.95,
+                        "approx": False,
+                        "reason": "exact_match",
+                    },
+                    iid=39902,
+                    fam="other",
+                )
+            )
 
             meta_39901 = ev_prim.get_store_item_meta(39901, ch8_st)
             self.assertIsNotNone(meta_39901)

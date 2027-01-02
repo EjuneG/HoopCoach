@@ -53,7 +53,9 @@ _NON_EDU_NEW_RANK_CTX_RE = re.compile(
 )
 
 # 预编译离线重放高频词法正则（消除每局重复 re.compile 与逐 token re.search 缓存查找）
-_RE_LOAD_STORY = re.compile(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)")
+_RE_LOAD_STORY = re.compile(
+    r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\t\r\n]+?)(?:\s+new_disable_speed_up=|\s{2,}|$)"
+)
 _RE_CMD_IDX = re.compile(r"\bcmd_idx\s*=\s*(\d+)")
 _RE_CODE_VAL = re.compile(r"\bcode\s*=\s*(-?\d+)")
 _RE_TOTAL_BONUS = re.compile(r"\btotal_bonus\s*=\s*(\d+)")
@@ -117,7 +119,7 @@ _RE_TURN_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
     r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
-    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
+    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\r\n]+"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item)\s*\{[^\r\n]*\}"
     r"|dispatch:\s+education\.(?:sc_train_result_end|sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
 )
@@ -125,7 +127,7 @@ _RE_WK_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
     r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
-    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
+    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\r\n]+"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state)\s*\{[^\n]*\}"
     r"|dispatch:\s+education\.(?:sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
 )
@@ -133,7 +135,7 @@ _RE_STORY_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
     r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
-    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
+    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\r\n]+"
     r"|\[SCENARIO\]进入选择节点"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_buy_edu_item|cs_event_branch)\s*\{[^\n]*\}"
     r"|dispatch:\s+education\.(?:sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
@@ -142,7 +144,7 @@ _RE_ALL_ANCHOR = re.compile(
     r"\[EDU_MODEL\] 更新育成数据\s*\{"
     r"|\[EDU_MODEL\] 更新后的通用效果数据[：:]?\s*\{"
     r"|\[EDU_MODEL\]解锁育成货币\s+\d+\s+\d+"
-    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\s\t\r\n]+"
+    r"|\[EDU_MODEL\]_LoadStory:\s+\d+\s+[^\r\n]+"
     r"|\[SCENARIO\]进入选择节点"
     r"|request_call:\s+education\.(?:cs_train|cs_decide|cs_select_edu_activity|cs_buy_edu_item|cs_exit_state|cs_event_branch)\s*\{[^\r\n]*\}"
     r"|dispatch:\s+education\.(?:sc_train_result_end|sc_upgrade_building|sc_refresh_witch_burst)\s*\{"
@@ -900,7 +902,7 @@ def parse_state_and_turns_from_text(text: str, return_final_state: bool = False)
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = _RE_LOAD_STORY.search(tok)
             if sm:
-                apply_load_story_event(state, sm.group(1), sm.group(2))
+                apply_load_story_event(state, sm.group(1), sm.group(2).strip())
             continue
         if tok.startswith("request_call:"):
             if "cs_buy_edu_item" in tok:
@@ -1026,7 +1028,7 @@ def parse_weekend_turns_from_text(text: str):
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = _RE_LOAD_STORY.search(tok)
             if sm:
-                apply_load_story_event(state, sm.group(1), sm.group(2))
+                apply_load_story_event(state, sm.group(1), sm.group(2).strip())
             continue
         if tok.startswith("request_call:"):
             if "cs_train" in tok:
@@ -1146,7 +1148,7 @@ def parse_story_turns_from_text(text: str):
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = _RE_LOAD_STORY.search(tok)
             if sm:
-                apply_load_story_event(state, sm.group(1), sm.group(2))
+                apply_load_story_event(state, sm.group(1), sm.group(2).strip())
             pending_story_snap = None
             continue
         if tok == "[SCENARIO]进入选择节点":
@@ -1230,7 +1232,7 @@ def parse_run_all_from_text(text: str) -> tuple[list, dict, list, list]:
         if tok.startswith("[EDU_MODEL]_LoadStory:"):
             sm = _RE_LOAD_STORY.search(tok)
             if sm:
-                apply_load_story_event(state, sm.group(1), sm.group(2))
+                apply_load_story_event(state, sm.group(1), sm.group(2).strip())
             pending_story_snap = None
             continue
 

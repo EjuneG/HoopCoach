@@ -635,8 +635,13 @@ def build_weekend_shop_optimizer(state: dict, strategy: dict, ctx: dict) -> dict
                         and has_pending_blizzard_shop_ppa_growth(state)
                     )
                     is_bliz_defer_zero_stat = bool(price == 0 and is_blizzard_deferred_free_gift(it, state))
+                    is_pure_pos_ps_cap = bool(
+                        int(meta.get("ps_cap_delta", 0) or 0) > 0
+                        and meta.get("gain") is None
+                        and meta.get("per_stat") is None
+                    )
                     stat_eligible_inv = (
-                        (unit_ev >= 4.0 and allow_weekend_stat_buy)
+                        (unit_ev >= 4.0 and (allow_weekend_stat_buy or is_pure_pos_ps_cap))
                         or (price == 0 and unit_ev > 0.0 and not is_bliz_defer_zero_stat)
                     )
                     if (next_week_trains > 0 or (is_bliz_shop and not is_final_single_weekend)) and stat_eligible_inv and not is_bliz_w1_defer_ppa_stat:

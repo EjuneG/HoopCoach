@@ -4170,52 +4170,6 @@ def open_feedback_dialog(
     btn_suc_more = _make_suc_btn("再写一条", lambda: _show_form_view(reset_content=True))
     btn_suc_more.grid(row=1, column=1, sticky="ew", padx=(6, 0))
 
-    # 感谢卡底部低打扰赞赏轻露出（纯自愿，不挡主操作）
-    tk.Frame(success_view, bg=P["divider"], height=1).pack(fill="x", pady=(14, 10))
-    suc_sponsor_row = tk.Frame(success_view, bg=P["card"])
-    suc_sponsor_row.pack(fill="x", pady=(0, 4))
-
-    def _on_open_sponsor_from_success() -> None:
-        open_sponsor_dialog(
-            dlg,
-            is_dark=is_dark,
-            apply_dark_titlebar_fn=apply_dark_titlebar_fn,
-        )
-
-    btn_suc_sponsor = tk.Button(
-        suc_sponsor_row,
-        text="☕ 请喝杯咖啡",
-        command=_on_open_sponsor_from_success,
-        bg=P["bubble_bg"],
-        fg=P["bubble_meta"],
-        activebackground=P["well_hover"],
-        activeforeground=P["ink"],
-        relief="flat",
-        bd=0,
-        highlightbackground=P["bubble_border"],
-        highlightthickness=1,
-        font=(font_family, 8, "bold"),
-        padx=10,
-        pady=5,
-        cursor="hand2",
-    )
-    btn_suc_sponsor.pack(side="right", padx=(10, 0))
-    btn_suc_sponsor.bind("<Enter>", lambda _e: btn_suc_sponsor.configure(bg=P["well_hover"], fg=P["ink"]))
-    btn_suc_sponsor.bind("<Leave>", lambda _e: btn_suc_sponsor.configure(bg=P["bubble_bg"], fg=P["bubble_meta"]))
-
-    lbl_suc_sponsor = tk.Label(
-        suc_sponsor_row,
-        text="永久免费开源，顺手的话也欢迎请作者喝杯咖啡～",
-        bg=P["card"],
-        fg=P["muted"],
-        font=(font_family, 8),
-        anchor="w",
-        justify="left",
-        wraplength=max(200, init_w - 200),
-    )
-    lbl_suc_sponsor.pack(side="left", fill="x", expand=True)
-    wrap_targets.append((lbl_suc_sponsor, 200))
-
     # 感谢卡底栏完成按钮
     btn_done_close = tk.Button(
         done_bar,
@@ -4740,7 +4694,6 @@ def open_feedback_dialog(
         "fail_bar": fail_bar,
         "mascot_photo": mascot_photo,
         "lbl_maint_notice": lbl_maint_notice,
-        "btn_suc_sponsor": btn_suc_sponsor,
     }
 
     _schedule_sync_scroll(30)

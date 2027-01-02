@@ -6,6 +6,11 @@ launcher — HoopCoach 桌面控制台 UI 主题、2× 超采样圆角绘制、�
 
 from __future__ import annotations
 
+from .dialogs import (
+    open_crowd_audit_dialog,
+    open_crowd_dict_optin_dialog,
+    open_quickstart_legend_dialog,
+)
 from .drawing import (
     ROUNDED_PIL_CACHE,
     ROUNDED_PIL_CACHE_MAX,
@@ -94,6 +99,9 @@ __all__ = [
     "is_christmas_festival_window",
     "lerp_hex",
     "normalize_theme_mode",
+    "open_crowd_audit_dialog",
+    "open_crowd_dict_optin_dialog",
+    "open_quickstart_legend_dialog",
     "parse_hex_rgb",
     "pil_to_tk_photo",
     "render_mascot_sticker_image",

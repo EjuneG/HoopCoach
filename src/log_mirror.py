@@ -587,9 +587,12 @@ class LiveLogMirror:
                         "prop_max": dict(self.state.get("prop_max") or {}),
                     },
                 })
-            sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", line)
+            sm = re.search(
+                r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\t\r\n]+?)(?:\s+new_disable_speed_up=|\s{2,}|$)",
+                line,
+            )
             if sm:
-                apply_load_story_event(self.state, sm.group(1), sm.group(2))
+                apply_load_story_event(self.state, sm.group(1), sm.group(2).strip())
 
         if record_events and "[SCENARIO]触发事件效果:" in line:
             efm = re.search(r"\[SCENARIO\]触发事件效果:\s*(\d+)", line)

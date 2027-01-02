@@ -127,6 +127,50 @@ def _lookup_overlay_store_item_safe(iid_i: int, chapter_family: str) -> Optional
     return None
 
 
+def is_pure_ps_cap_store_item(meta: Optional[dict]) -> bool:
+    """判定是否为「纯精力上限 ±N」商店道具（无即时回体 ps 且无属性增量 gain/per_stat）。"""
+    if not isinstance(meta, dict):
+        return False
+    cap_d = int(meta.get("ps_cap_delta", 0) or 0)
+    if cap_d == 0:
+        return False
+    if int(meta.get("ps", 0) or 0) != 0 or bool(meta.get("is_gamble")):
+        return False
+    if meta.get("gain") is not None or meta.get("per_stat") is not None:
+        return False
+    return str(meta.get("cat") or "") in ("stamina", "stat", "special")
+
+
+def _normalize_dynamic_store_meta(meta: Optional[dict]) -> Optional[dict]:
+    """
+    将云端 overlay 或本机 OCR 学习到的「纯精力上限 ±N」条目归一化为 `cat="stat"` 永久增益，
+    并剥离旧兼容字段 `max_ps`（避免与赌药最大回体量混淆或被即时回体分支当 0 回体药忽略）。
+    """
+    if not isinstance(meta, dict):
+        return meta
+    cat = str(meta.get("cat") or "")
+    has_ps = int(meta.get("ps", 0) or 0) != 0 or bool(meta.get("is_gamble"))
+    has_stat = meta.get("gain") is not None or meta.get("per_stat") is not None
+    raw_cap = meta.get("ps_cap_delta")
+    if raw_cap is None and cat == "stamina" and not has_ps and not has_stat and meta.get("max_ps") is not None:
+        raw_cap = meta.get("max_ps")
+    try:
+        cap_i = int(raw_cap or 0)
+    except (TypeError, ValueError):
+        cap_i = 0
+    if cap_i != 0 and not has_ps and not has_stat and cat in ("stamina", "stat", "special"):
+        if cat == "stat" and meta.get("ps_cap_delta") == cap_i and "max_ps" not in meta:
+            return meta
+        out = dict(meta)
+        out["cat"] = "stat"
+        out["ps_cap_delta"] = cap_i
+        out.pop("max_ps", None)
+        if "uses_store_ppa" not in out:
+            out["uses_store_ppa"] = False
+        return out
+    return meta
+
+
 def get_store_item_meta(iid: int, state: Optional[dict] = None) -> Optional[dict]:
     """
     按剧本隔离读取商店道具目录（硬锁只补未知、绝不覆写静态表）：
@@ -139,8 +183,8 @@ def get_store_item_meta(iid: int, state: Optional[dict] = None) -> Optional[dict
             return meta
         ov = _lookup_overlay_store_item_safe(iid_i, "blizzard")
         if ov is not None:
-            return ov
-        return _lookup_local_learned_store_item(iid_i, state, "blizzard")
+            return _normalize_dynamic_store_meta(ov)
+        return _normalize_dynamic_store_meta(_lookup_local_learned_store_item(iid_i, state, "blizzard"))
     # 热路径快速分支：常规 ch5（或未传 state）直接 O(1) 命中静态表，避免周末 DP 热循环频繁归一化剧本族
     raw_ch = state.get("chapter_cfg_id") if isinstance(state, dict) else None
     is_future_other = raw_ch is not None and raw_ch != 5
@@ -149,16 +193,16 @@ def get_store_item_meta(iid: int, state: Optional[dict] = None) -> Optional[dict
         if fam_o == "other":
             ov = _lookup_overlay_store_item_safe(iid_i, "other")
             if ov is not None:
-                return ov
-            return _lookup_local_learned_store_item(iid_i, state, "other")
+                return _normalize_dynamic_store_meta(ov)
+            return _normalize_dynamic_store_meta(_lookup_local_learned_store_item(iid_i, state, "other"))
     meta = STORE_ITEM_CATALOG.get(iid_i)
     if meta is not None:
         return meta
     fam = _resolve_non_blizzard_chapter_family(state) if is_future_other else "ch5"
     ov = _lookup_overlay_store_item_safe(iid_i, fam)
     if ov is not None:
-        return ov
-    return _lookup_local_learned_store_item(iid_i, state, fam)
+        return _normalize_dynamic_store_meta(ov)
+    return _normalize_dynamic_store_meta(_lookup_local_learned_store_item(iid_i, state, fam))
 
 
 def clean_store_item_display_name(name: str) -> str:
@@ -211,6 +255,8 @@ def get_store_potion_effective_ps(meta: Optional[dict], state: Optional[dict] = 
     if not isinstance(meta, dict):
         return 0, 0
     base_ps = int(meta.get("ps", 0) or 0)
+    if base_ps <= 0 and not meta.get("is_gamble"):
+        return 0, 0
     base_max = int(meta.get("max_ps", base_ps) or base_ps)
     if not isinstance(state, dict) or not is_blizzard_chapter(state):
         return base_ps, base_max

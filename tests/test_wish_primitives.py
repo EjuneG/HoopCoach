@@ -267,6 +267,48 @@ class TestStateMachineWishParsingAndCrowdObs(unittest.TestCase, _OverlaySandboxM
         self.assertEqual(len(eb_obs), 1)
         self.assertEqual(eb_obs[0]["obs_kind"], "event_branch_diff")
         self.assertEqual(eb_obs[0]["clean_grade"], "gold")
+        self.assertEqual(eb_obs[0]["payload"].get("event_name"), "林原树里心愿")
+        san_ok, san_reason = cd._sanitize_and_validate_observe_item(eb_obs[0])
+        self.assertIsNotNone(san_ok, f"合法带 event_name 的观测被误拒: {san_reason}")
+        self.assertEqual(san_ok["payload"].get("event_name"), "林原树里心愿")
+
+        # 含空格的静态 _LoadStory 标题在 LiveLogMirror / run_replayer 中不截断
+        import log_mirror as lm  # noqa: PLC0415
+        import run_replayer as rr  # noqa: PLC0415
+
+        sample_story_line = (
+            "[01-03 01:00:00]:[INFO][EDU_MODEL]_LoadStory:    9103002    冬日 训练室的约定？    new_disable_speed_up=    false\n"
+        )
+        mirror = lm.LiveLogMirror("")
+        mirror._feed_line(sample_story_line, record_events=False)
+        self.assertEqual(mirror.state.get("cur_story"), ("9103002", "冬日 训练室的约定？"))
+        rm = rr._RE_LOAD_STORY.search(sample_story_line)
+        self.assertIsNotNone(rm)
+        self.assertEqual((rm.group(1), rm.group(2).strip()), ("9103002", "冬日 训练室的约定？"))
+
+        # 非法/超长/含冒号/含隐私 event_name 仅静默丢弃 event_name 字段，绝不丢掉纯数字 event_branch_diff
+        for bad_title in (
+            "一二三四五六七八九十一二三四五六七八九十一二三四五",  # >24 字
+            "玩家甲：今天运气不错",  # 聊天冒号
+            "ob_99887766",  # 隐私前缀（小写）
+            "OB_123456",  # 隐私前缀（大写，与 Worker /i 对齐）
+            "sk-12345678",  # API Key 前缀（与 Worker 对齐）
+            "test@example.com",  # 邮箱/提及
+            "13812345678",  # 手机号
+            "哈哈哈哈!!!",  # 连续标点
+        ):
+            self.assertFalse(cd.is_safe_event_name(bad_title), f"脏标题应被拦截: {bad_title!r}")
+            bad_ev = dict(eb, event_name=bad_title)
+            bad_obs = obs._build_observations_from_event(bad_ev, st)
+            self.assertEqual(len(bad_obs), 1)
+            self.assertNotIn("event_name", bad_obs[0]["payload"])
+            self.assertEqual(bad_obs[0]["payload"]["ps_delta"], 20)
+            # 若直接塞进观测项 payload，白名单校验器必须拒收
+            forced_item = copy.deepcopy(bad_obs[0])
+            forced_item["payload"]["event_name"] = bad_title
+            san_bad, bad_reason = cd._sanitize_and_validate_observe_item(forced_item)
+            self.assertIsNone(san_bad)
+            self.assertEqual(bad_reason, "payload_unsafe_event_name")
 
         # 球星卡动态事件 (100000..199999) 跳过不上报
         st["_crowd_events"].clear()

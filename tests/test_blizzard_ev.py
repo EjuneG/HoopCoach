@@ -11709,6 +11709,93 @@ class TestCh6StoreW46OverflowAndSatStacking(unittest.TestCase):
         self.assertEqual(res_final_full["ps_cap_penalty"], 0.0)
         self.assertGreater(res_final_full["ev"], res_w1_train["ev"] + 20.0)
 
+    def test_blizzard_store_31218_roasted_sweet_potato_multi_archetype_ev(self):
+        """回归（2027-01-03 R7 实机）：#31218 烤甘薯与通用纯 ps_cap_delta 商店道具跨流派/跨周次 EV 估分与买卖决策。"""
+        from ev.primitives import calc_gasha_ps_cap_bonus, get_store_item_meta
+        from ev.shop_advice import eval_weekday_store_stat_buy_advice
+        from ev.shop_core import calc_shop_stat_item_ev, find_best_stamina_potion
+
+        st_w1 = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=7,
+            round=7,
+            round_type=2,
+            weekend_day=2,
+            ps=80,
+            ps_max=130,
+            gold=380,
+            main_char_id=1001,
+            teammate_char_ids=[1002, 1003, 1004, 1005],
+            props={k: 500 for k in range(101, 107)},
+            prop_max={k: 2000 for k in range(101, 107)},
+            store_ppa={2: 80, 3: 80, 4: 80, 5: 80},
+            store_items=[
+                {"id": 31218, "num": 1, "price": 30, "orig_price": 60, "frozen": False},
+            ],
+        )
+        meta = get_store_item_meta(31218, st_w1)
+        self.assertEqual(meta["name"], "烤甘薯")
+        self.assertEqual(meta["cat"], "stat")
+        self.assertEqual(meta["ps_cap_delta"], 10)
+        self.assertEqual(meta.get("rarity"), "gold")
+        self.assertFalse(meta.get("uses_store_ppa", False))
+
+        strat_train = ev.load_strategy("training_flow")
+        strat_store = ev.load_strategy("store_flow")
+
+        # 1) W1 EV 严格等于 calc_gasha_ps_cap_bonus(10, W1)=27.0，不吃商店 PPA / 商店流乘区放大
+        res_train = calc_shop_stat_item_ev(31218, st_w1, strat_train)
+        res_store = calc_shop_stat_item_ev(31218, st_w1, strat_store)
+        self.assertEqual(res_train["ev"], calc_gasha_ps_cap_bonus(10, st_w1, 1, 25))
+        self.assertEqual(res_store["ev"], res_train["ev"])
+        self.assertEqual(res_train["tag"], "精力上限+10")
+
+        # 2) W6 与决赛清仓 (rem_trains=0) EV 归零
+        st_w6 = dict(st_w1, exp_round=41, round=29)
+        self.assertEqual(calc_shop_stat_item_ev(31218, st_w6, strat_train)["ev"], 0.0)
+        self.assertEqual(calc_shop_stat_item_ev(31218, st_w1, strat_train, rem_trains_override=0)["ev"], 0.0)
+
+        # 3) 周末求解器：W1 现金偏紧(160金)时，非商店流 (training_flow) 对折后 30 金烤甘薯会买入，
+        #    原价 60 金或 W6 则自然跳过
+        st_w1_tight = dict(st_w1, gold=160)
+        adv_half = ev.evaluate_weekend_and_shop(st_w1_tight, strat_train)
+        self.assertIn("烤甘薯", adv_half["headline"])
+
+        st_w1_full = dict(st_w1_tight, store_items=[{"id": 31218, "num": 1, "price": 60, "orig_price": 60, "frozen": False}])
+        adv_full = ev.evaluate_weekend_and_shop(st_w1_full, strat_train)
+        self.assertNotIn("烤甘薯", adv_full["headline"])
+
+        adv_w6 = ev.evaluate_weekend_and_shop(st_w6, strat_train)
+        self.assertNotIn("烤甘薯", adv_w6["headline"])
+
+        # 4) 平日求解器：非商店流在 W1 折后 30 金 (27/30=0.90 >= 0.65) 可考虑买入，原价 60 金 (0.45 < 0.65) 跳过
+        st_wd_half = dict(st_w1, exp_round=4, round=4, round_type=1)
+        adv_half = eval_weekday_store_stat_buy_advice(st_wd_half, st_wd_half["store_items"], strategy=strat_train)
+        self.assertIsNotNone(adv_half)
+        self.assertTrue(any(int(c["id"]) == 31218 for c in (adv_half or {}).get("candidates") or []))
+
+        wd_full_items = [{"id": 31218, "num": 1, "price": 60, "orig_price": 60, "frozen": False}]
+        st_wd_full = dict(st_wd_half, store_items=wd_full_items)
+        adv_full = eval_weekday_store_stat_buy_advice(st_wd_full, wd_full_items, strategy=strat_train)
+        self.assertFalse(any(int(c["id"]) == 31218 for c in (adv_full or {}).get("candidates") or []))
+
+        # 5) 未来纯 ps_cap_delta 道具经动态学习表/overlay 注入（即便原 cat="stamina" 含旧 max_ps）：
+        #    不误入即时回体药分支，且自动归一化为 cat="stat" 走完同等 EV 算分
+        st_dyn = dict(
+            st_w1,
+            store_items=[{"id": 39218, "num": 1, "price": 30, "orig_price": 60, "frozen": False}],
+            blizzard_store_learned_map={
+                39218: {"name": "烤甘薯+", "cat": "stamina", "orig_price": 60, "ps_cap_delta": 15, "max_ps": 15},
+            },
+        )
+        self.assertIsNone(find_best_stamina_potion(st_dyn["store_items"], 300, 40, 130, 80, state=st_dyn))
+        norm_meta = get_store_item_meta(39218, st_dyn)
+        self.assertEqual(norm_meta["cat"], "stat")
+        self.assertNotIn("max_ps", norm_meta)
+        res_dyn = calc_shop_stat_item_ev(39218, st_dyn, strat_train)
+        self.assertEqual(res_dyn["ev"], calc_gasha_ps_cap_bonus(15, st_dyn, 1, 25))
+        self.assertEqual(res_dyn["tag"], "精力上限+15")
+
     def test_blizzard_multilevel_valley_tunneling_diner_court_and_horizon_cutoff(self):
         """回归（2026-12-31 R31 实机）：通用多级建筑低谷穿透前瞻（覆盖餐车 Lv.7->8->9->10->12 与球场 Lv.7->8->9）：
         1) 商店流 W5(R31) 餐车 Lv.7(19/46) 拿 +17 材必须穿透 0%-PPA Lv.8 看到 Lv.9/Lv.10，单材显著高于孤立 Lv.8 (~7.9 EV)；

@@ -42,6 +42,7 @@
     "src/hud_controller_base.py",
     "src/issue_reporter.py",
     "src/launcher/__init__.py",
+    "src/launcher/dialogs.py",
     "src/launcher/drawing.py",
     "src/launcher/mascot.py",
     "src/launcher/preview_hud.py",

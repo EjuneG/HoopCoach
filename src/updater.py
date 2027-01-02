@@ -1030,9 +1030,6 @@ def launch_apply_and_restart(mode: str = "patch", base_dir: Optional[str] = None
 # Tkinter 更新对话框（亮色校园篮球漫画硬边风 · 与控制台/更新日志统一）
 # ----------------------------------------------------------------------
 
-SPONSOR_PAGE_URL_DEFAULT = "https://ejuneg.github.io/HoopCoach/#support"
-
-
 def open_update_dialog(
     parent,
     check_res: UpdateCheckResult,
@@ -1040,7 +1037,6 @@ def open_update_dialog(
     *,
     theme: Optional[dict] = None,
     grab_modal: bool = True,
-    on_open_sponsor: Optional[Callable[[], None]] = None,
 ):
     """弹出亮色校园篮球风的更新详情与一键更新进度窗口。"""
     if tk is None or ttk is None or messagebox is None:
@@ -1311,47 +1307,6 @@ def open_update_dialog(
         btn_web.bind("<Enter>", lambda _e: btn_web.configure(bg=pal["secondary_btn_hover"]))
         btn_web.bind("<Leave>", lambda _e: btn_web.configure(bg=pal["secondary_btn"]))
 
-    def _on_sponsor_click() -> None:
-        if callable(on_open_sponsor):
-            try:
-                on_open_sponsor()
-                return
-            except Exception:
-                pass
-        try:
-            import webbrowser
-
-            webbrowser.open(SPONSOR_PAGE_URL_DEFAULT)
-        except Exception:
-            pass
-
-    btn_sponsor = tk.Button(
-        btn_row,
-        text="☕ 请喝咖啡",
-        command=_on_sponsor_click,
-        bg=pal["surface"],
-        fg=pal["muted"],
-        activebackground=pal["gold_soft"],
-        activeforeground=pal["gold_fg"],
-        relief="flat",
-        bd=0,
-        highlightbackground=pal["divider"],
-        highlightthickness=1,
-        font=(font_family, 8),
-        padx=9,
-        pady=6,
-        cursor="hand2",
-    )
-    btn_sponsor.pack(side="left", padx=(0, 8))
-    btn_sponsor.bind("<Enter>", lambda _e: btn_sponsor.configure(bg=pal["gold_soft"], fg=pal["gold_fg"]))
-    btn_sponsor.bind("<Leave>", lambda _e: btn_sponsor.configure(bg=pal["surface"], fg=pal["muted"]))
-    win._btn_sponsor = btn_sponsor  # type: ignore[attr-defined]
-    win.bind(
-        "<Destroy>",
-        lambda ev, _w=win: setattr(_w, "_btn_sponsor", None) if getattr(ev, "widget", None) is _w else None,
-        add="+",
-    )
-
     btn_close = tk.Button(
         btn_row,
         text="稍后再说" if check_res.has_update else "知道了",
@@ -1587,7 +1542,6 @@ def open_changelog_dialog(
     is_post_update: bool = True,
     theme: Optional[dict] = None,
     grab_modal: bool = True,
-    on_open_sponsor: Optional[Callable[[], None]] = None,
 ):
     """
     弹出亮色校园篮球风「本版更新内容」窗口：
@@ -1768,47 +1722,6 @@ def open_changelog_dialog(
         btn_web.pack(side="left")
         btn_web.bind("<Enter>", lambda _e: btn_web.configure(bg=pal["secondary_btn_hover"]))
         btn_web.bind("<Leave>", lambda _e: btn_web.configure(bg=pal["secondary_btn"]))
-
-    def _on_changelog_sponsor_click() -> None:
-        if callable(on_open_sponsor):
-            try:
-                on_open_sponsor()
-                return
-            except Exception:
-                pass
-        try:
-            import webbrowser
-
-            webbrowser.open(SPONSOR_PAGE_URL_DEFAULT)
-        except Exception:
-            pass
-
-    btn_sponsor = tk.Button(
-        btn_row,
-        text="☕ 请喝咖啡",
-        command=_on_changelog_sponsor_click,
-        bg=pal["surface"],
-        fg=pal["muted"],
-        activebackground=pal["gold_soft"],
-        activeforeground=pal["gold_fg"],
-        relief="flat",
-        bd=0,
-        highlightbackground=pal["divider"],
-        highlightthickness=1,
-        font=(font_family, 8),
-        padx=10,
-        pady=6,
-        cursor="hand2",
-    )
-    btn_sponsor.pack(side="left", padx=(8 if repo else 0, 0))
-    btn_sponsor.bind("<Enter>", lambda _e: btn_sponsor.configure(bg=pal["gold_soft"], fg=pal["gold_fg"]))
-    btn_sponsor.bind("<Leave>", lambda _e: btn_sponsor.configure(bg=pal["surface"], fg=pal["muted"]))
-    win._btn_sponsor = btn_sponsor  # type: ignore[attr-defined]
-    win.bind(
-        "<Destroy>",
-        lambda ev, _w=win: setattr(_w, "_btn_sponsor", None) if getattr(ev, "widget", None) is _w else None,
-        add="+",
-    )
 
     btn_ok = tk.Button(
         btn_row,

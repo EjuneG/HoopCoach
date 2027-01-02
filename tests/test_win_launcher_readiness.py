@@ -128,6 +128,13 @@ class TestWinLauncherReadiness(unittest.TestCase):
         ):
             self.assertTrue(hasattr(launcher, pub_name), f"launcher 子包缺少公开导出 {pub_name}")
             self.assertIs(getattr(win_launcher, legacy_name), getattr(launcher, pub_name))
+        for dlg_fn in (
+            "open_crowd_dict_optin_dialog",
+            "open_crowd_audit_dialog",
+            "open_quickstart_legend_dialog",
+        ):
+            self.assertTrue(callable(getattr(launcher, dlg_fn, None)), f"launcher 子包缺少弹窗函数 {dlg_fn}")
+            self.assertIs(getattr(win_launcher, dlg_fn), getattr(launcher, dlg_fn))
 
     def test_render_all_five_scenes_empty_user_pool(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hoopcoach_empty_pool_") as tmp_dir:

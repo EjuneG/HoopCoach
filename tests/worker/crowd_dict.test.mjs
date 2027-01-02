@@ -1218,6 +1218,30 @@ try {
           },
         ],
         [
+          "商店条目 ps_cap_delta 超上限 50",
+          {
+            dict_version: "2026-12-28.1",
+            store_items: { blizzard: { "31299": { name: "超纲甘薯", cat: "stat", orig_price: 60, ps_cap_delta: 51 } }, ch5: {} },
+            blizzard_gashapon: {},
+          },
+        ],
+        [
+          "商店条目 ps_cap_delta 低于下限 -50",
+          {
+            dict_version: "2026-12-28.1",
+            store_items: { blizzard: { "31299": { name: "超纲苦茶", cat: "stat", orig_price: 100, ps_cap_delta: -51 } }, ch5: {} },
+            blizzard_gashapon: {},
+          },
+        ],
+        [
+          "商店条目 ps_cap_delta 非整数",
+          {
+            dict_version: "2026-12-28.1",
+            store_items: { blizzard: { "31299": { name: "小数甘薯", cat: "stat", orig_price: 60, ps_cap_delta: 10.5 } }, ch5: {} },
+            blizzard_gashapon: {},
+          },
+        ],
+        [
           "商店条目 mode 拒收 other",
           {
             dict_version: "2026-12-28.1",
@@ -1977,6 +2001,7 @@ try {
             round: 20,
             main_char_id: 1041,
             event_id: 9101234,
+            event_name: "严冬的邀请函？",
             branch_idx: 1,
             ps_delta: 20,
             gold_delta: 50,
@@ -2046,6 +2071,36 @@ try {
       {}
     );
     assert.equal(rBadChat.status, 400);
+
+    // 脏 event_name（超 24 字 / 聊天冒号 / 隐私串）必须被 Worker 严格拒收
+    for (const badEvName of [
+      "一二三四五六七八九十一二三四五六七八九十一二三四五",
+      "玩家甲：今天打球真爽",
+      "ob_987654321",
+      "OB_123456",
+      "sk-12345678",
+      "foo@bar.com",
+    ]) {
+      const badEvBody = structuredClone(obsV2Body);
+      badEvBody.items = [badEvBody.items[1]];
+      badEvBody.items[0].payload.event_name = badEvName;
+      const rBadEv = await worker.fetch(
+        new Request("https://worker.test/api/dict/observe", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-App-Key": "app-secret-123",
+            "CF-Connecting-IP": "198.51.100.79",
+          },
+          body: JSON.stringify(badEvBody),
+        }),
+        env,
+        {}
+      );
+      assert.equal(rBadEv.status, 400, `event_name=${badEvName} should be rejected`);
+      const errBody = await rBadEv.json();
+      assert.equal(errBody.error, "payload_unsafe_event_name");
+    }
 
     // 10.5 GET /api/dict/candidates?min_app_version=0.36.0 过滤旧版样本
     const oldObsBody = {

@@ -4397,7 +4397,9 @@ _STARTUP_FAST_SKIP_PREFIXES = (
 )
 _RE_STARTUP_TRAIN_CMD_IDX = re.compile(r"cmd_idx\s*=\s*(\d+)")
 _RE_STARTUP_BUY_ITEM_ID = re.compile(r"store_item_id\s*=\s*(\d+)")
-_RE_STARTUP_LOAD_STORY = re.compile(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)")
+_RE_STARTUP_LOAD_STORY = re.compile(
+    r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\t\r\n]+?)(?:\s+new_disable_speed_up=|\s{2,}|$)"
+)
 _RE_STARTUP_CHOICE_SKILL_ID = re.compile(r"skill_id\s*=\s*(\d+)")
 _RE_STARTUP_INITACTOR_REC = re.compile(
     r"request_call:\s+education\.cs_edu_initactor_record\s*\{initactor_cfg_id\s*=\s*(\d+)\}"
@@ -4480,7 +4482,7 @@ def hydrate_startup_state(state: dict, logs: list[str], tail_text: str) -> dict:
             if "[EDU_MODEL]_LoadStory:" in line:
                 sm = _RE_STARTUP_LOAD_STORY.search(line)
                 if sm:
-                    apply_load_story_event(state, sm.group(1), sm.group(2))
+                    apply_load_story_event(state, sm.group(1), sm.group(2).strip())
 
             if buf_parts and line.rstrip().endswith("}"):
                 tok = extract_complete_edu_model_token("".join(buf_parts), line)
@@ -6324,9 +6326,9 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
 
                 if "[EDU_MODEL]_LoadStory:" in line:
                     finalize_event_learn()
-                    sm = re.search(r"\[EDU_MODEL\]_LoadStory:\s+(\d+)\s+([^\s\t\r\n]+)", line)
+                    sm = _RE_STARTUP_LOAD_STORY.search(line)
                     if sm:
-                        apply_load_story_event(state, sm.group(1), sm.group(2))
+                        apply_load_story_event(state, sm.group(1), sm.group(2).strip())
 
                 if "request_call:" in line and "education.cs_event_branch" in line:
                     bm = re.search(r"branch_idx\s*=\s*(\d+)", line)

@@ -1192,7 +1192,13 @@ def collect_off_shelf_known_store_names(
     if not isinstance(state, dict):
         return exact_names
     unk_set = set(unknown_ids or ())
-    static_cat = cc.BLIZZARD_STORE_ITEM_CATALOG if is_blizzard_chapter(state) else cc.STORE_ITEM_CATALOG
+    fam = crowd_dict.chapter_family_from_state(state)
+    if fam == "blizzard":
+        static_cat = cc.BLIZZARD_STORE_ITEM_CATALOG
+    elif fam == "ch5":
+        static_cat = cc.STORE_ITEM_CATALOG
+    else:
+        static_cat = {}
     static_name_counts: dict[str, int] = {}
     for s_meta in static_cat.values():
         if isinstance(s_meta, dict):
@@ -1206,6 +1212,9 @@ def collect_off_shelf_known_store_names(
     if isinstance(learned_map, dict):
         for lk, lv in learned_map.items():
             if not isinstance(lv, dict):
+                continue
+            ent_fam = str(lv.get("chapter_family") or "").strip().lower()
+            if ent_fam and ent_fam != fam:
                 continue
             try:
                 liid = int(lv.get("item_id", lk) or 0)
@@ -1575,7 +1584,7 @@ def parse_store_detail_frame(
     if orig_price is not None:
         orig_price = int(orig_price)
 
-    chap_fam = "blizzard" if (isinstance(state, dict) and is_blizzard_chapter(state)) else "ch5"
+    chap_fam = crowd_dict.chapter_family_from_state(state)
     learned_entry: dict[str, Any] = {
         "item_id": target_iid,
         "chapter_family": chap_fam,
@@ -1655,7 +1664,7 @@ def _is_entry_in_static_or_overlay(iid: int, fam: str) -> bool:
         return True
     if fam == "ch5" and iid in cc.STORE_ITEM_CATALOG:
         return True
-    if fam in ("blizzard", "ch5"):
+    if fam in ("blizzard", "ch5", "other"):
         try:
             if crowd_dict.lookup_overlay_store_item(iid, fam) is not None:
                 return True
@@ -1672,7 +1681,7 @@ def _is_persistable_local_store_entry(entry: dict[str, Any], *, iid: int, fam: s
     3. 置信度 >= `MIN_STORE_OCR_CONFIDENCE`（默认 0.85）；
     4. 标题干净非污染且类别在白名单内。
     """
-    if iid <= 0 or _is_known_shirakami_id(iid) or fam not in ("blizzard", "ch5"):
+    if iid <= 0 or _is_known_shirakami_id(iid) or fam not in ("blizzard", "ch5", "other"):
         return False
     if _is_entry_in_static_or_overlay(iid, fam):
         return False
@@ -1859,15 +1868,14 @@ def apply_visual_store_detail_to_state(
         return {"applied": False, "reason": "ignored_item_id", "emitted_crowd": False}
 
     # 硬锁：绝不覆写静态表或公共词典 overlay，且拦截异常小 ID/非商品 ID 串场
-    is_blz = is_blizzard_chapter(state)
-    fam = "blizzard" if is_blz else ("ch5" if int(state.get("chapter_cfg_id", 5) or 5) == 5 else "other")
+    fam = crowd_dict.chapter_family_from_state(state)
     if hasattr(crowd_dict, "is_valid_store_item_id_for_crowd") and not crowd_dict.is_valid_store_item_id_for_crowd(iid, fam):
         return {"applied": False, "reason": "invalid_store_item_id", "emitted_crowd": False}
-    if is_blz and iid in cc.BLIZZARD_STORE_ITEM_CATALOG:
+    if fam == "blizzard" and iid in cc.BLIZZARD_STORE_ITEM_CATALOG:
         return {"applied": False, "reason": "already_in_static", "emitted_crowd": False}
-    if (not is_blz) and iid in cc.STORE_ITEM_CATALOG:
+    if fam == "ch5" and iid in cc.STORE_ITEM_CATALOG:
         return {"applied": False, "reason": "already_in_static", "emitted_crowd": False}
-    if fam in ("blizzard", "ch5"):
+    if fam in ("blizzard", "ch5", "other"):
         try:
             if crowd_dict.lookup_overlay_store_item(iid, fam) is not None:
                 return {"applied": False, "reason": "already_in_overlay", "emitted_crowd": False}
@@ -1906,16 +1914,6 @@ def apply_visual_store_detail_to_state(
     if callable(is_approx_fn) and is_approx_fn(reason_s):
         is_approx = True
 
-    # 负向 ps_cap_delta（如苦荞茶「本局精力上限-10」）目前尚未进入 crowd_dict / Worker store_ocr 白名单；
-    # 严禁丢掉负代价字段上报（防公共词典误当无代价神药），先仅在本机学习表与轻量缓存完整生效。
-    raw_cap_delta = clean_entry.get("ps_cap_delta")
-    has_neg_cap_delta = False
-    if raw_cap_delta is not None:
-        try:
-            has_neg_cap_delta = int(raw_cap_delta) < 0
-        except (TypeError, ValueError):
-            has_neg_cap_delta = True
-
     eff_fg_verified = (
         foreground_verified
         if foreground_verified is not None
@@ -1925,7 +1923,6 @@ def apply_visual_store_detail_to_state(
 
     if (
         not is_approx
-        and not has_neg_cap_delta
         and not fg_blocked
         and conf >= min_conf
         and not _is_polluted_title(clean_entry.get("name", ""), item_id=iid)
@@ -1943,6 +1940,10 @@ def apply_visual_store_detail_to_state(
             "round": int(state.get("round", 0) or 0),
             "is_probabilistic": bool(clean_entry.get("is_probabilistic", False)),
         }
+        is_pure_cap_ev = (
+            clean_entry.get("ps") is None
+            and clean_entry.get("ps_cap_delta") is not None
+        )
         for k in (
             "stat",
             "per_stat",
@@ -1951,11 +1952,14 @@ def apply_visual_store_detail_to_state(
             "gain_max",
             "ps",
             "max_ps",
+            "ps_cap_delta",
             "gold_gain",
             "orig_price",
             "uses_store_ppa",
             "ppa_bucket",
         ):
+            if k == "max_ps" and is_pure_cap_ev:
+                continue
             if clean_entry.get(k) is not None:
                 ev[k] = clean_entry[k]
         crowd_dict.append_crowd_event(state, ev)

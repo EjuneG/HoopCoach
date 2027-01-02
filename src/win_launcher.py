@@ -60,6 +60,11 @@ import dashboard_server
 import equipment_advisor
 import http_scorer_client
 import issue_reporter
+from launcher.dialogs import (
+    open_crowd_audit_dialog,
+    open_crowd_dict_optin_dialog,
+    open_quickstart_legend_dialog,
+)
 from launcher.drawing import (
     ROUNDED_PIL_CACHE,
     ROUNDED_PIL_CACHE_MAX,
@@ -4932,7 +4937,6 @@ class LQSNCoachDesktopApp:
             on_change_show_after_update=self._set_show_changelog_after_update,
             is_post_update=is_post_update,
             theme=self._t(),
-            on_open_sponsor=self._on_open_sponsor,
         )
 
     def _maybe_show_post_update_changelog(self) -> None:
@@ -5161,160 +5165,11 @@ class LQSNCoachDesktopApp:
 
     def _open_crowd_dict_optin_dialog(self):
         """打开单次「共建共享新剧本图鉴」轻确认卡（平等双按钮，无视觉绑架，关闭即永久记住）。"""
-        if tk is None or getattr(self, "root", None) is None:
-            return None
-        existing = getattr(self, "_crowd_optin_win", None)
-        if existing is not None:
-            try:
-                if bool(existing.winfo_exists()):
-                    existing.lift()
-                    return existing
-            except Exception:
-                pass
-
-        T = self._t()
-        dlg = tk.Toplevel(self.root)
-        self._crowd_optin_win = dlg
-        dlg.title("新剧本开荒，一起探路图鉴 — HoopCoach")
-        dlg.configure(bg=T["bg"])
-        dlg.resizable(False, False)
-        apply_win32_window_dark_titlebar(dlg, bool(getattr(self, "_is_dark_theme", False)))
-        try:
-            dlg.transient(self.root)
-        except Exception:
-            pass
-
-        top = tk.Frame(dlg, bg=T["surface"])
-        top.pack(side="top", fill="x")
-        tk.Label(
-            top,
-            text="新剧本开荒，一起探路图鉴",
-            bg=T["surface"],
-            fg=T["ink"],
-            font=self._font(12, bold=True),
-            anchor="w",
-            padx=self._s(18),
-            pady=self._s(12),
-        ).pack(fill="x")
-        tk.Frame(top, bg=T["card_border"], height=2).pack(fill="x")
-
-        # 底部平等双按钮（同等视觉权重，无主次逼迫与颜色绑架）
-        btn_bar = tk.Frame(dlg, bg=T["bg"])
-        btn_bar.pack(side="bottom", fill="x", padx=self._s(18), pady=(self._s(6), self._s(16)))
-        btn_bar.columnconfigure(0, weight=1, uniform="optin_eq")
-        btn_bar.columnconfigure(1, weight=1, uniform="optin_eq")
-
-        btn_decline = _PillButton(
-            btn_bar,
-            text="暂不参与",
-            command=lambda: self._apply_crowd_optin_decision(False),
-            font=self._font(9, bold=True),
-            outer_bg=T["bg"],
-            bg=T["secondary_btn"],
-            hover_bg=T["secondary_btn_hover"],
-            fg=T["ink"],
-            border=T["border_soft"],
-            hover_border=T["blue"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(8),
-            padx=self._s(12),
-            pady=self._s(6),
-            height=self._s(34),
+        return open_crowd_dict_optin_dialog(
+            self,
+            tk_mod=tk,
+            pill_button_cls=_PillButton,
         )
-        btn_decline.grid(row=0, column=0, sticky="ew", padx=(0, self._s(10)))
-
-        btn_enable = _PillButton(
-            btn_bar,
-            text="开启图鉴互助",
-            command=lambda: self._apply_crowd_optin_decision(True),
-            font=self._font(9, bold=True),
-            outer_bg=T["bg"],
-            bg=T["secondary_btn"],
-            hover_bg=T["secondary_btn_hover"],
-            fg=T["ink"],
-            border=T["border_soft"],
-            hover_border=T["blue"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(8),
-            padx=self._s(12),
-            pady=self._s(6),
-            height=self._s(34),
-        )
-        btn_enable.grid(row=0, column=1, sticky="ew")
-
-        # 主体事实卡片（2 条极简事实，零说教）
-        body = tk.Frame(dlg, bg=T["bg"])
-        body.pack(side="top", fill="both", expand=True, padx=self._s(18), pady=(self._s(14), self._s(8)))
-
-        card = tk.Frame(
-            body,
-            bg=T["surface"],
-            highlightbackground=T["border_soft"],
-            highlightthickness=1,
-            padx=self._s(14),
-            pady=self._s(12),
-        )
-        card.pack(fill="both", expand=True)
-
-        wrap_w = self._s(376)
-        facts = (
-            (
-                "1. 一人遇到新道具，全服更快有参考",
-                "跑局遇到不认识的新道具、扭蛋或数值改动时，仅匿名汇总编号与效果变化；绝不上传账号、昵称、阵容、战绩或截图，设置页随时可查发送记录或关闭。",
-            ),
-            (
-                "2. 只问一次无打扰，不开也同享新图鉴",
-                "大家探出的新图鉴经核实后会免费同步给全服。无论开不开，都能照常免费更新公共图鉴；点「暂不参与」不影响军师任何功能，本窗口只问一次、不再打扰。",
-            ),
-        )
-        for idx, (ftitle, fbody) in enumerate(facts):
-            if idx > 0:
-                tk.Frame(card, bg=T["divider"], height=1).pack(fill="x", pady=self._s(10))
-            tk.Label(
-                card,
-                text=ftitle,
-                bg=T["surface"],
-                fg=T["ink"],
-                font=self._font(9, bold=True),
-                anchor="w",
-                justify="left",
-                wraplength=wrap_w,
-            ).pack(fill="x", pady=(0, self._s(4)))
-            tk.Label(
-                card,
-                text=fbody,
-                bg=T["surface"],
-                fg=T["text_secondary"],
-                font=self._font(9),
-                anchor="w",
-                justify="left",
-                wraplength=wrap_w,
-            ).pack(fill="x")
-
-        dlg.protocol("WM_DELETE_WINDOW", lambda: self._apply_crowd_optin_decision(None))
-        dlg.bind("<Escape>", lambda _e: self._apply_crowd_optin_decision(None))
-        dlg._btn_enable = btn_enable
-        dlg._btn_decline = btn_decline
-
-        try:
-            dlg.update_idletasks()
-            avail_w, avail_h = self._get_screen_work_area()
-            req_w = max(self._s(446), dlg.winfo_reqwidth())
-            req_h = max(self._s(290), dlg.winfo_reqheight())
-            init_w = min(req_w, max(420, avail_w - self._s(40)))
-            init_h = min(req_h, max(280, avail_h - self._s(48)))
-            pos_x = max(16, (avail_w - init_w) // 2)
-            pos_y = max(16, (avail_h - init_h) // 2)
-            dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
-            if str(self.root.state()) == "withdrawn":
-                dlg.withdraw()
-            else:
-                dlg.grab_set()
-        except Exception:
-            pass
-        return dlg
 
     def _start_crowd_overlay_refresh_async(self, force: bool = False) -> None:
         if getattr(self, "_closing", False) or getattr(self, "_preview_mode", False):
@@ -5403,134 +5258,14 @@ class LQSNCoachDesktopApp:
 
     def _on_open_crowd_audit_dialog(self):
         """打开「本机最近发送记录」透明审计窗（读取 data/cache/crowd_upload_audit.jsonl 最近 20 条）。"""
-        if tk is None or getattr(self, "root", None) is None:
-            return None
-        existing = getattr(self, "_crowd_audit_win", None)
-        if existing is not None:
-            try:
-                if bool(existing.winfo_exists()):
-                    existing.destroy()
-            except Exception:
-                pass
-
-        T = self._t()
-        dlg = tk.Toplevel(self.root)
-        self._crowd_audit_win = dlg
-        dlg.title("本机最近发送记录 — HoopCoach")
-        dlg.configure(bg=T["bg"])
-        apply_win32_window_dark_titlebar(dlg, bool(getattr(self, "_is_dark_theme", False)))
-        try:
-            dlg.transient(self.root)
-        except Exception:
-            pass
-
-        top = tk.Frame(dlg, bg=T["surface"])
-        top.pack(side="top", fill="x")
-        tk.Label(
-            top,
-            text="本机最近发送记录（最多保留最近 20 条）",
-            bg=T["surface"],
-            fg=T["ink"],
-            font=self._font(11, bold=True),
-            anchor="w",
-            padx=self._s(16),
-            pady=self._s(11),
-        ).pack(fill="x")
-        tk.Frame(top, bg=T["card_border"], height=2).pack(fill="x")
-
-        btn_bar = tk.Frame(dlg, bg=T["bg"])
-        btn_bar.pack(side="bottom", fill="x", padx=self._s(16), pady=(self._s(6), self._s(14)))
-        btn_close = _PillButton(
-            btn_bar,
-            text="关闭",
-            command=dlg.destroy,
-            font=self._font(9, bold=True),
-            outer_bg=T["bg"],
-            bg=T["secondary_btn"],
-            hover_bg=T["secondary_btn_hover"],
-            fg=T["ink"],
-            border=T["border_soft"],
-            hover_border=T["blue"],
-            disabled_bg=T["disabled_bg"],
-            disabled_fg=T["disabled_fg"],
-            radius=self._s(8),
-            padx=self._s(18),
-            pady=self._s(5),
-            height=self._s(31),
+        return open_crowd_audit_dialog(
+            self,
+            tk_mod=tk,
+            ttk_mod=ttk,
+            pill_button_cls=_PillButton,
+            read_audit_log_fn=crowd_dict.read_upload_audit_log,
+            is_windows=pc.IS_WINDOWS,
         )
-        btn_close.pack(side="right")
-
-        body = tk.Frame(dlg, bg=T["bg"])
-        body.pack(side="top", fill="both", expand=True, padx=self._s(16), pady=(self._s(12), self._s(6)))
-
-        entries = crowd_dict.read_upload_audit_log(limit=20)
-        if not entries:
-            empty_card = tk.Frame(
-                body,
-                bg=T["surface"],
-                highlightbackground=T["border_soft"],
-                highlightthickness=1,
-                padx=self._s(16),
-                pady=self._s(24),
-            )
-            empty_card.pack(fill="both", expand=True)
-            tk.Label(
-                empty_card,
-                text="本机尚未发送过任何观测记录",
-                bg=T["surface"],
-                fg=T["text_secondary"],
-                font=self._font(10),
-                anchor="center",
-            ).pack(fill="both", expand=True)
-        else:
-            list_wrap = tk.Frame(
-                body,
-                bg=T["surface"],
-                highlightbackground=T["border_soft"],
-                highlightthickness=1,
-            )
-            list_wrap.pack(fill="both", expand=True)
-            mono_family = "Consolas" if pc.IS_WINDOWS else "DejaVu Sans Mono"
-            txt = tk.Text(
-                list_wrap,
-                wrap="word",
-                bg=T["surface"],
-                fg=T["text_secondary"],
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
-                font=(mono_family, 8),
-                padx=self._s(10),
-                pady=self._s(8),
-            )
-            sb = ttk.Scrollbar(list_wrap, orient="vertical", command=txt.yview)
-            txt.configure(yscrollcommand=sb.set)
-            sb.pack(side="right", fill="y")
-            txt.pack(side="left", fill="both", expand=True)
-            lines = []
-            for idx, item in enumerate(reversed(entries), start=1):
-                ts = str(item.get("ts") or "")
-                key = str(item.get("obs_key") or "")
-                kind = str(item.get("obs_kind") or "")
-                grade = str(item.get("clean_grade") or "")
-                payload_s = json.dumps(item.get("payload") or {}, ensure_ascii=False, separators=(",", ":"))
-                lines.append(f"[{idx:02d}] {ts}  {key}  ({kind}/{grade})\n     {payload_s}")
-            txt.insert("1.0", "\n\n".join(lines))
-            txt.configure(state="disabled")
-
-        dlg.bind("<Escape>", lambda _e: dlg.destroy())
-        try:
-            avail_w, avail_h = self._get_screen_work_area()
-            init_w = min(self._s(520), max(440, avail_w - self._s(40)))
-            init_h = min(self._s(360), max(280, avail_h - self._s(48)))
-            pos_x = max(16, (avail_w - init_w) // 2)
-            pos_y = max(16, (avail_h - init_h) // 2)
-            dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
-            if str(self.root.state()) == "withdrawn":
-                dlg.withdraw()
-        except Exception:
-            pass
-        return dlg
 
     def _on_reset_crowd_install_salt(self) -> None:
         crowd_dict.reset_install_salt(self.hud_cfg, persist=False)
@@ -5642,7 +5377,6 @@ class LQSNCoachDesktopApp:
                 self._latest_update_res,
                 on_restart_required=lambda: self._on_close(force_quit=True),
                 theme=self._t(),
-                on_open_sponsor=self._on_open_sponsor,
             )
             return
         self._start_check_updates(silent=False)
@@ -5736,7 +5470,6 @@ class LQSNCoachDesktopApp:
                     res,
                     on_restart_required=lambda: self._on_close(force_quit=True),
                     theme=self._t(),
-                    on_open_sponsor=self._on_open_sponsor,
                 )
         else:
             self._sync_update_buttons(
@@ -5784,7 +5517,6 @@ class LQSNCoachDesktopApp:
                     res,
                     on_restart_required=lambda: self._on_close(force_quit=True),
                     theme=self._t(),
-                    on_open_sponsor=self._on_open_sponsor,
                 )
 
     def _on_toggle_follow_focus(self) -> None:
@@ -6093,118 +5825,7 @@ class LQSNCoachDesktopApp:
 
     def _on_open_quickstart_legend(self) -> None:
         """打开 1 屏清爽的「上手与角标图例」卡片窗（高 DPI 自适应 + 底栏常驻）。"""
-        if tk is None:
-            return
-        dlg = tk.Toplevel(self.root)
-        dlg.title("上手与角标图例 — HoopCoach")
-        dpi = max(1.0, min(3.0, float(getattr(self, "_dpi_scale", 1.0) or 1.0)))
-        avail_w, avail_h = self._get_screen_work_area()
-        scale_w = 1.0 + (dpi - 1.0) * 0.60
-        scale_h = 1.0 + (dpi - 1.0) * 0.68
-        init_w = min(int(round(520 * scale_w)), max(440, avail_w - 40))
-        init_h = min(int(round(500 * scale_h)), max(420, avail_h - 48))
-        pos_x = max(16, (avail_w - init_w) // 2)
-        pos_y = max(16, (avail_h - init_h) // 2)
-        T = self._t()
-        dlg.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
-        dlg.minsize(min(int(round(460 * scale_w)), init_w), min(int(round(420 * scale_h)), init_h))
-        dlg.configure(bg=T["bg"])
-        apply_win32_window_dark_titlebar(dlg, bool(getattr(self, "_is_dark_theme", False)))
-        dlg.transient(self.root)
-        try:
-            dlg.grab_set()
-        except Exception:
-            pass
-
-        top = tk.Frame(dlg, bg=T["surface"])
-        top.pack(side="top", fill="x")
-        tk.Label(
-            top,
-            text="? 1 分钟上手与角标图例",
-            bg=T["surface"],
-            fg=T["ink"],
-            font=self._font(12, bold=True),
-            anchor="w",
-            padx=16,
-            pady=11,
-        ).pack(fill="x")
-        tk.Frame(top, bg=T["card_border"], height=2).pack(fill="x")
-
-        # 底部确认按钮优先固定，防止高 DPI / 小屏被正文挤出窗外
-        btn_wrap = tk.Frame(dlg, bg=T["bg"])
-        btn_wrap.pack(side="bottom", fill="x", pady=(6, 14))
-        tk.Button(
-            btn_wrap,
-            text="知道了",
-            command=dlg.destroy,
-            bg=T["primary"],
-            fg="#FFFFFF",
-            activebackground=T["primary_hover"],
-            activeforeground="#FFFFFF",
-            relief="flat",
-            highlightbackground=T["card_border"],
-            highlightthickness=2,
-            font=self._font(9, bold=True),
-            padx=22,
-            pady=6,
-            cursor="hand2",
-        ).pack()
-
-        body = tk.Frame(dlg, bg=T["bg"])
-        body.pack(side="top", fill="both", expand=True, padx=16, pady=(12, 4))
-
-        sections = [
-            (
-                T["primary"],
-                "1. 贴身角标怎么看（颜色 / EV / 哨冲）",
-                "• 橙金 ★ 首选：当前综合期望收益 (EV) 最高；灰蓝 🥈/🥉 为次选对比。\n"
-                "• EV 数值：已折算 1200 折半、属性上限与经理充能后的等效属性分。\n"
-                "• 哨冲 / 控体提示：支援口哨快满 70/100 熟度时自动提醒留体或冲线。",
-            ),
-            (
-                T["blue"],
-                "2. 个人角色 / 笔记 / 器材池自动同步",
-                "• 无需任何手动录入！正常打开游戏或点「扫描历史战绩」，就会自动从本地日志识别你已有的角色、自备/好友笔记与 SSR 器材。\n"
-                "• 首次进入开局选人页与作战室网页，即可直接看到按你手头库存算出的最优配对。",
-            ),
-            (
-                T["ok_dot"],
-                "3. 自动隐身与窗口化小提示",
-                "• 贴身角标 100% 鼠标穿透，切到微信/浏览器或进大厅、过场与比赛时自动隐身。\n"
-                "• 游戏画面内看不到角标时，请确认游戏设为「无边框窗口化」或「窗口化」（独占全屏会压住桌面置顶窗）。",
-            ),
-        ]
-
-        wrap_w = max(320, init_w - 88)
-        for bar_col, title_txt, desc_txt in sections:
-            card = tk.Frame(
-                body,
-                bg=T["surface"],
-                highlightbackground=T["card_border"],
-                highlightthickness=1,
-            )
-            card.pack(fill="x", pady=(0, 10))
-            tk.Frame(card, bg=bar_col, width=4).pack(side="left", fill="y")
-            inner = tk.Frame(card, bg=T["surface"], padx=11, pady=9)
-            inner.pack(side="left", fill="both", expand=True)
-            tk.Label(
-                inner,
-                text=title_txt,
-                bg=T["surface"],
-                fg=T["ink"],
-                font=self._font(9, bold=True),
-                anchor="w",
-            ).pack(fill="x", pady=(0, 4))
-            tk.Label(
-                inner,
-                text=desc_txt,
-                bg=T["surface"],
-                fg=T["text_secondary"],
-                font=self._font(8),
-                anchor="w",
-                justify="left",
-                wraplength=wrap_w,
-            ).pack(fill="x")
+        open_quickstart_legend_dialog(self, tk_mod=tk)
 
     def _on_focus_changed(self, _event=None) -> None:
         sel_stat = self.var_focus_stat.get()

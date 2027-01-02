@@ -937,8 +937,8 @@ class TestResilientHttpsOpen(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_patch_zip_includes_sponsor_qr_and_dialogs_expose_sponsor_btn(self):
-        # 1. 热更包自动纳入 wechat_reward.jpg，保障老用户热更即可离线显示赞赏码
+    def test_patch_zip_includes_sponsor_qr_and_dialogs_omit_sponsor_btn(self):
+        # 1. 热更包自动纳入 wechat_reward.jpg，保障老用户热更即可离线显示赞赏码（由控制台底栏「支持作者」入口使用）
         with tempfile.TemporaryDirectory(prefix="lqsn_patch_qr_") as tmp:
             os.makedirs(os.path.join(tmp, "packaging", "assets", "site"), exist_ok=True)
             for name in ("wechat_reward.jpg", "alipay_qr.jpg"):
@@ -951,7 +951,7 @@ class TestResilientHttpsOpen(unittest.TestCase):
                 self.assertIn("packaging/assets/site/wechat_reward.jpg", names)
                 self.assertIn("packaging/assets/site/alipay_qr.jpg", names)
 
-        # 2. 更新对话框与更新日志弹窗均在底栏提供低打扰赞赏回调入口
+        # 2. 更新对话框与更新日志弹窗不再显示「请喝咖啡」赞赏入口（统一仅保留控制台右下角「支持作者」）
         if updater.tk is None:
             return
         ensure_offscreen_tk_display()
@@ -960,19 +960,28 @@ class TestResilientHttpsOpen(unittest.TestCase):
             root.withdraw()
         except Exception:
             return
+
+        def _collect_texts(widget) -> list[str]:
+            out: list[str] = []
+            try:
+                txt = widget.cget("text")
+                if txt:
+                    out.append(str(txt))
+            except Exception:
+                pass
+            for child in widget.winfo_children():
+                out.extend(_collect_texts(child))
+            return out
+
         try:
-            clicked: list[str] = []
-            win_cl = None
-            win_up = None
             win_cl = updater.open_changelog_dialog(
                 root,
                 {"version": "v0.33.1", "github_repo": "EjuneG/HoopCoach", "release_notes": "- 测试条目"},
                 grab_modal=False,
-                on_open_sponsor=lambda: clicked.append("changelog"),
             )
             self.assertIsNotNone(win_cl)
-            win_cl._btn_sponsor.invoke()
-            self.assertEqual(clicked, ["changelog"])
+            self.assertFalse(hasattr(win_cl, "_btn_sponsor"))
+            self.assertFalse(any("咖啡" in t or "支持作者" in t for t in _collect_texts(win_cl)))
             win_cl.destroy()
             win_cl = None
 
@@ -991,11 +1000,10 @@ class TestResilientHttpsOpen(unittest.TestCase):
                 root,
                 res_upd,
                 grab_modal=False,
-                on_open_sponsor=lambda: clicked.append("update"),
             )
             self.assertIsNotNone(win_up)
-            win_up._btn_sponsor.invoke()
-            self.assertEqual(clicked, ["changelog", "update"])
+            self.assertFalse(hasattr(win_up, "_btn_sponsor"))
+            self.assertFalse(any("咖啡" in t or "支持作者" in t for t in _collect_texts(win_up)))
             win_up.destroy()
             win_up = None
         finally:

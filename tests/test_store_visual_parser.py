@@ -947,7 +947,7 @@ class TestStoreVisualParser(unittest.TestCase):
             self.assertEqual(p_bad["reason"], "unparsed_side_effect_approx", desc_line)
 
     def test_neg_ps_cap_delta_local_cache_no_crowd_and_ev_penalty(self) -> None:
-        """未知商品带负向 ps_cap_delta 时：本机缓存完整透传、暂不发射缺字段 store_ocr、EV 正常扣减上限惩罚。"""
+        """未知商品带正/负 ps_cap_delta 时：本机缓存与 store_ocr 完整透传 ps_cap_delta（不混入 max_ps），EV 正常算分。"""
         import tempfile
         from ev.shop_core import calc_shop_stat_item_ev
 
@@ -960,9 +960,11 @@ class TestStoreVisualParser(unittest.TestCase):
             st["ps_max"] = 130
             st["store_items"] = [
                 {"id": 39220, "num": 1, "price": 100, "orig_price": 100, "frozen": False},
+                {"id": 39218, "num": 1, "price": 30, "orig_price": 60, "frozen": False},
             ]
             shelf_sig = svp.compute_store_shelf_signature(st)
 
+            # 1) 负向 ps_cap_delta 混合属性商品（苦荞茶型）
             parsed = svp.parse_store_detail_text(
                 "未知苦荞茶",
                 ["本局精力上限-10，随机一个属性+100"],
@@ -985,21 +987,48 @@ class TestStoreVisualParser(unittest.TestCase):
             )
             self.assertTrue(res["applied"])
             self.assertTrue(res["persisted_local"])
-            self.assertFalse(res["emitted_crowd"])
-            self.assertFalse(st.get("_crowd_events"))
+            self.assertTrue(res["emitted_crowd"])
+            ev_neg = st["_crowd_events"][-1]
+            self.assertEqual(ev_neg["type"], "store_ocr")
+            self.assertEqual(ev_neg["ps_cap_delta"], -10)
+            self.assertNotIn("max_ps", ev_neg)
 
-            # 跨重启回载完整保留 ps_cap_delta=-10 且不混入 max_ps
+            # 2) 纯正向 ps_cap_delta 商品（烤甘薯+型）：上报 ps_cap_delta=+20 且严禁混入 max_ps
+            parsed_pos = svp.parse_store_detail_text("烤甘薯+", ["本局精力上限+20"])
+            self.assertTrue(parsed_pos["ok"])
+            self.assertEqual(parsed_pos["ps_cap_delta"], 20)
+            res_pos = svp.apply_visual_store_detail_to_state(
+                st,
+                {**parsed_pos, "item_id": 39218, "orig_price": 60, "confidence": 0.95},
+                expected_shelf_sig=shelf_sig,
+                persist_local_cache=True,
+                local_cache_path=cache_file,
+            )
+            self.assertTrue(res_pos["applied"])
+            self.assertTrue(res_pos["emitted_crowd"])
+            ev_pos = st["_crowd_events"][-1]
+            self.assertEqual(ev_pos["ps_cap_delta"], 20)
+            self.assertNotIn("max_ps", ev_pos)
+
+            # 跨重启回载完整保留 ps_cap_delta 且不混入 max_ps
             loaded = svp.load_local_store_ocr_cache(cache_path=cache_file)
             self.assertIn(39220, loaded)
             self.assertEqual(loaded[39220]["ps_cap_delta"], -10)
             self.assertNotIn("max_ps", loaded[39220])
+            self.assertIn(39218, loaded)
+            self.assertEqual(loaded[39218]["ps_cap_delta"], 20)
 
-            # EV 引擎正确读取 blizzard_store_learned_map 中的 ps_cap_delta 并扣分
+            # EV 引擎正确读取 blizzard_store_learned_map 中的正/负 ps_cap_delta
             ev_with_cap = calc_shop_stat_item_ev(39220, st)
             st_no_cap = {**st, "blizzard_store_learned_map": {39220: {k: v for k, v in st["blizzard_store_learned_map"][39220].items() if k != "ps_cap_delta"}}}
             ev_no_cap = calc_shop_stat_item_ev(39220, st_no_cap)
             self.assertIn("上限-10", ev_with_cap["tag"])
             self.assertLess(ev_with_cap["ev"], ev_no_cap["ev"])
+
+            st_w1 = dict(st, round=5, exp_round=6)
+            ev_sweet = calc_shop_stat_item_ev(39218, st_w1)
+            self.assertGreater(ev_sweet["ev"], 40.0)
+            self.assertEqual(ev_sweet["tag"], "精力上限+20")
 
     def test_controller_enable_switch_foreground_guard_and_circuit_breaker(self) -> None:
         """验证转正三道上线门禁：独立关停开关、前台焦点保护、OCR 连续异常熔断与恢复。"""

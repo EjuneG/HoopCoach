@@ -4038,6 +4038,17 @@ BLIZZARD_STORE_ITEM_CATALOG: dict[int, dict] = {
         "verified_from_log": True,
         "desc": "🥤随机1属性+30～80（期望+55，原价50金，金框吃商店PPA[4]；12/29 实机截图+25火焰泡与实买折半+60零误差实锤，众包26设备原价一致）",
     },
+    31218: {
+        "name": "烤甘薯",
+        "cat": "stat",
+        "orig_price": 60,
+        "ps_cap_delta": 10,
+        "uses_store_ppa": False,
+        "rarity": "gold",
+        "tier": "T1",
+        "verified_from_log": True,
+        "desc": "🍠本局精力上限+10（原价60金，金框不吃商店PPA；2027-01-03 实机R7折后30金×1截图与22设备曝光实锤）",
+    },
     31220: {
         "name": "苦荞茶",
         "cat": "stat",

@@ -1388,11 +1388,13 @@ def _crowd_start_event_branch(state: dict, branch_idx: int) -> None:
         # 跳过球星卡动态缩放事件（100000..199999）
         if ev_id <= 0 or (100000 <= ev_id < 200000):
             return
+        ev_name = str(cs_tup[1] if len(cs_tup) > 1 else "").strip()
         cid_ch = int(state.get("chapter_cfg_id", 5) or 5)
         fam = _crowd_chapter_family(state)
         main_cid = int(state.get("main_char_id", 0) or 0)
         state["_crowd_pending_event_branch"] = {
             "event_id": ev_id,
+            "event_name": ev_name,
             "branch_idx": br,
             "chapter_cfg_id": cid_ch,
             "chapter_family": fam,
@@ -1457,6 +1459,9 @@ def _crowd_finalize_event_branch(state: dict) -> None:
         main_cid = int(pend.get("main_char_id", 0) or 0)
         if main_cid > 0:
             ev["main_char_id"] = main_cid
+        ev_name = str(pend.get("event_name") or "").strip()
+        if ev_name:
+            ev["event_name"] = ev_name
         crowd_dict.append_crowd_event(state, ev)
     except Exception:
         pass

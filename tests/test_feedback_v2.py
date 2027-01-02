@@ -831,14 +831,25 @@ class TestFeedbackV2DesktopDialogTk(unittest.TestCase):
         self.assertTrue(ali_path.endswith(os.path.join("assets", "site", "alipay_qr.jpg")))
         self.assertTrue(os.path.isfile(ali_path))
 
-        # 2. 手动反馈弹窗展示业余维护降温声明 + 感谢卡含赞赏按钮；auto_error 模式不展示降温声明
+        # 2. 手动反馈弹窗展示业余维护降温声明且感谢卡不含赞赏入口；auto_error 模式不展示降温声明
         dlg_manual = ir.open_feedback_dialog(self.root, is_dark=False)
         try:
             st = dlg_manual.feedback_state
             self.assertIsNotNone(st["lbl_maint_notice"])
             self.assertIn("业余", str(st["lbl_maint_notice"].cget("text")))
-            self.assertIsNotNone(st["btn_suc_sponsor"])
-            self.assertIn("咖啡", str(st["btn_suc_sponsor"].cget("text")))
+            self.assertNotIn("btn_suc_sponsor", st)
+            def _walk_texts(w):
+                res = []
+                try:
+                    t = w.cget("text")
+                    if t:
+                        res.append(str(t))
+                except Exception:
+                    pass
+                for c in w.winfo_children():
+                    res.extend(_walk_texts(c))
+                return res
+            self.assertFalse(any("咖啡" in t for t in _walk_texts(st["success_view"])))
         finally:
             dlg_manual.feedback_state.clear()
             dlg_manual._feedback_img_refs.clear()
