@@ -2622,6 +2622,148 @@ class TestBlizzardHudBadges(unittest.TestCase):
         self.assertEqual(sat_pills[0].get("style"), "muted")
         self.assertEqual(sat_pills[0].get("right"), "赠礼留周日一起领")
 
+    def test_unmodeled_wish_and_non_gold_store_items_manual_pill_and_no_free_mislead(self) -> None:
+        """通用防误导回归（岚山生长道具 / 泠奈汉堡券 / 未来同类角色）：
+        1) `cat == "other"` 且 `orig_price > 0` 被折 0 金（如岚山 104105 命运洛阳铲）绝不误推「0金·速领」，
+           并识别为占岚山补货槽；
+        2) 消耗非金币专属代币 `currency_tbl`（如汉堡券）的商品，即便未录表也天生不进 0 金免费/延后赠礼通道；
+        3) 商店页统一追加平静中性灰蓝（style='unknown'）「自选 | <商品名>·未纳算」尾标，
+           超过 3 项常规推荐时自动折成 3+其余+自选（≤5 槽不撑爆底栏）；无常规必买时顶栏透明提示按需自选。
+        """
+        from unittest import mock
+        import coach_catalogs as cc
+        from ev import shop_core
+
+        cat = dict(cc.BLIZZARD_STORE_ITEM_CATALOG)
+        ov_map = {
+            104101: {"name": "狂暴生长素", "cat": "other", "orig_price": 50, "desc": "当前生长度×2"},
+            104104: {"name": "养生续命盆", "cat": "other", "orig_price": 20, "desc": "生长度+30"},
+            104105: {"name": "命运洛阳铲", "cat": "other", "orig_price": 10, "desc": "生长度+10"},
+        }
+        cat_with_ov = dict(cat)
+        cat_with_ov.update(ov_map)
+
+        # 1) 岚山折 0 金道具（104105 原价 10 -> 折 0 金）绝不进 0 金真免费，且识别为占补货槽
+        it_shovel = {"id": 104105, "num": 1, "price": 0, "frozen": False, "currency_tbl": {}}
+        it_growth = {"id": 104101, "num": 1, "price": 20, "frozen": False, "currency_tbl": {}}
+        it_burger_voucher = {"id": 100199, "num": 1, "price": 0, "frozen": False, "currency_tbl": {201: 1}}
+        st_r9 = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=9,
+            round=7,
+            round_type=1,
+            gold=300,
+            main_char_id=1041,
+            teammate_char_ids=[1045, 1019, 1011, 1038],
+            store_items=[it_growth, it_shovel, it_burger_voucher],
+        )
+
+        with mock.patch("ev.primitives.get_store_item_meta", side_effect=lambda iid, _st=None: cat_with_ov.get(int(iid))), \
+             mock.patch("ev.shop_core.get_store_item_meta", side_effect=lambda iid, _st=None: cat_with_ov.get(int(iid))):
+            self.assertTrue(shop_core.is_store_item_arashiyama_restockable(it_shovel, st_r9))
+            self.assertFalse(shop_core.is_recommended_free_store_item(it_shovel, st_r9))
+            # 消耗汉堡券(currency_tbl 非空)即使未录表也天生不进 0 金免费 / 延后赠礼
+            self.assertFalse(shop_core.is_recommended_free_store_item(it_burger_voucher, st_r9))
+            self.assertFalse(shop_core.is_blizzard_deferred_free_gift(it_burger_voucher, st_r9))
+
+        self.assertFalse(hud_badges._is_blizzard_deferred_free_gift_for_hud(it_burger_voucher, st_r9, cat))
+
+        # 2) 商店同时有 5 种常规必买 + 2 件岚山道具：常规折叠为 3 + 其余(还有2种) + 1 枚中性灰蓝「自选」尾标（总计 5 槽）
+        st_mix = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=14,
+            round=10,
+            round_type=2,
+            weekend_day=2,
+            gold=400,
+            main_char_id=1041,
+            teammate_char_ids=[1045, 1019, 1011, 1038],
+            store_items=[
+                {"id": 31019, "num": 1, "price": 30, "frozen": False},
+                {"id": 31027, "num": 1, "price": 30, "frozen": False},
+                {"id": 31031, "num": 1, "price": 30, "frozen": False},
+                {"id": 31039, "num": 1, "price": 30, "frozen": False},
+                {"id": 31023, "num": 1, "price": 30, "frozen": False},
+                it_growth,
+                it_shovel,
+            ],
+        )
+        wk_mix = {
+            "day_tag": "第2周·周日",
+            "recommended_shop_buys": [
+                {"id": 31019, "count": 1, "cat": "stat", "price": 30, "reason": "周末投资"},
+                {"id": 31027, "count": 1, "cat": "stat", "price": 30, "reason": "周末投资"},
+                {"id": 31031, "count": 1, "cat": "stat", "price": 30, "reason": "周末投资"},
+                {"id": 31039, "count": 1, "cat": "stat", "price": 30, "reason": "周末投资"},
+                {"id": 31023, "count": 1, "cat": "stat", "price": 30, "reason": "周末投资"},
+            ],
+        }
+        specs_mix, trough_mix = hud_badges.build_badges_for_mode(
+            "store",
+            st_mix,
+            last_wk_adv=wk_mix,
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat_with_ov,
+        )
+        cl_mix = [sp for sp in specs_mix if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(len(cl_mix), 5)
+        self.assertEqual(cl_mix[-2]["left"], "其余")
+        self.assertEqual(cl_mix[-2]["right"], "还有2种")
+        self.assertEqual(cl_mix[-1]["left"], "自选")
+        self.assertEqual(cl_mix[-1]["right"], "狂暴生长素等2件·未纳算")
+        self.assertEqual(cl_mix[-1]["style"], "unknown")
+        self.assertNotIn("道具#104105", trough_mix)
+
+        # 3) 无常规必买且仅有 1 件 cat="other"（养生续命盆）：顶栏透明提示按需自选 + 底栏灰蓝尾标
+        st_only_wish = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=16,
+            round=10,
+            round_type=1,
+            gold=200,
+            main_char_id=1041,
+            store_items=[{"id": 104104, "num": 1, "price": 0, "frozen": False}],
+        )
+        with mock.patch("ev.primitives.get_store_item_meta", side_effect=lambda iid, _st=None: cat_with_ov.get(int(iid))), \
+             mock.patch("ev.shop_core.get_store_item_meta", side_effect=lambda iid, _st=None: cat_with_ov.get(int(iid))):
+            specs_ow, trough_ow = hud_badges.build_badges_for_mode(
+                "store",
+                st_only_wish,
+                last_turn_scored=[],
+                hud_config={"recommendations": {"shop": True}},
+                store_item_catalog=cat_with_ov,
+                extract_weekday_shop_badge_fn=lambda _s, _sc: "",
+                extract_weekday_shop_items_fn=lambda _s, _sc, **_kw: [],
+            )
+        self.assertEqual(trough_ow, "商店｜养生续命盆未纳算 · 按需自选")
+        cl_ow = [sp for sp in specs_ow if sp.get("row_group") == "store_checklist"]
+        self.assertEqual([(sp["left"], sp["right"], sp["style"]) for sp in cl_ow], [("自选", "养生续命盆·未纳算", "unknown")])
+
+        # 4) 未录表但消耗汉堡券(currency_tbl 非空)的商品：进商店自动亮出自选尾标与空店透明提示
+        st_voucher_only = _blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=16,
+            round=10,
+            round_type=1,
+            gold=200,
+            main_char_id=1001,
+            store_items=[it_burger_voucher],
+        )
+        specs_vo, trough_vo = hud_badges.build_badges_for_mode(
+            "store",
+            st_voucher_only,
+            last_turn_scored=[],
+            hud_config={"recommendations": {"shop": True}},
+            store_item_catalog=cat,
+            extract_weekday_shop_badge_fn=lambda _s, _sc: "",
+            extract_weekday_shop_items_fn=lambda _s, _sc, **_kw: [],
+        )
+        self.assertIn("未纳算 · 按需自选", trough_vo)
+        cl_vo = [sp for sp in specs_vo if sp.get("row_group") == "store_checklist"]
+        self.assertEqual(len(cl_vo), 1)
+        self.assertEqual(cl_vo[0]["left"], "自选")
+        self.assertEqual(cl_vo[0]["style"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

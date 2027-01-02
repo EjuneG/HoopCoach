@@ -222,6 +222,22 @@ def calc_free_pure_stamina_qty(it: dict, meta: dict, st: dict) -> int:
     return min(num, max(1, (deficit + 8) // eff_gain))
 
 
+def _has_non_gold_store_currency(it: Optional[dict]) -> bool:
+    """判定商品是否需要消耗非金币专属代币（如汉堡券等 currency_tbl），天生不属于 0 金真免费赠礼。"""
+    if not isinstance(it, dict):
+        return False
+    curr = it.get("currency_tbl")
+    if not isinstance(curr, dict) or not curr:
+        return False
+    for v in curr.values():
+        try:
+            if int(v or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bool:
     """
     判定雪原商店 0 金增值赠礼/属性货或未收录 0 金商品当前是否处于「留至刷店前最后窗口吃更高加成后再同买」的延后窗：
@@ -244,6 +260,8 @@ def is_blizzard_deferred_free_gift(it: dict, state: Optional[dict] = None) -> bo
     """
     st = state if isinstance(state, dict) else {}
     if not is_blizzard_chapter(st) or not is_store_item_buyable(it):
+        return False
+    if _has_non_gold_store_currency(it):
         return False
     price = int(it.get("price", 0) or 0)
     if price != 0:
@@ -304,7 +322,9 @@ def resolve_blizzard_item_orig_price(item: Optional[dict], state: Optional[dict]
             pass
     iid = int(item.get("id", 0) or 0)
     meta = BLIZZARD_STORE_ITEM_CATALOG.get(iid)
-    if meta is not None and meta.get("orig_price") is not None:
+    if meta is None:
+        meta = get_store_item_meta(iid, state)
+    if isinstance(meta, dict) and meta.get("orig_price") is not None:
         return int(meta["orig_price"])
     if isinstance(state, dict) and 30001 <= iid <= 30099:
         price = int(item.get("price", 0) or 0)
@@ -349,7 +369,9 @@ def is_store_item_arashiyama_restockable(item: Optional[dict], state: Optional[d
     if is_shira_sp:
         return not is_shira_free
     meta = STORE_ITEM_CATALOG.get(iid)
-    if meta is not None:
+    if meta is None:
+        meta = get_store_item_meta(iid, state)
+    if isinstance(meta, dict):
         if meta.get("cat") == "free" or meta.get("is_free_gift") or iid in (1151, 1152):
             return False
         if meta.get("orig_price") is not None:
@@ -2337,6 +2359,8 @@ def is_recommended_free_store_item(it: dict, state: Optional[dict] = None) -> bo
     """
     if not is_store_item_buyable(it):
         return False
+    if _has_non_gold_store_currency(it):
+        return False
     iid = int(it.get("id", 0) or 0)
     price = int(it.get("price", 0) or 0)
     st = state if isinstance(state, dict) else {}
@@ -2364,6 +2388,9 @@ def is_recommended_free_store_item(it: dict, state: Optional[dict] = None) -> bo
     ):
         return True
     if price != 0:
+        return False
+    if isinstance(meta, dict) and str(meta.get("cat") or "").strip().lower() == "other":
+        # 角色心愿/特殊自选道具（cat=='other'）刻意交由玩家自选，绝不误推成 0 金真免费赠礼
         return False
     # 核心一刀切：凡 orig_price > 0（占岚山补货槽）一律退出真免费旁路，回流主 EV/岚山求解器
     if is_store_item_arashiyama_restockable(it, st):

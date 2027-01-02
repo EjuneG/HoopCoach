@@ -567,19 +567,17 @@ class TestCrowdDictConsumptionAndHudDegradation(unittest.TestCase, _OverlaySandb
         self.assertEqual(adv_unk["scored_options"], [])
         self.assertIn("未收录心愿分支", adv_unk["recommendation"])
 
-        # HUD 剧情选项页优雅降级提示
+        # HUD 剧情选项页优雅降级提示：仅由顶栏单泡展示（不再叠第二张同文案居中浮动贴纸导致重影）
         specs_story, trough_story = hb.build_badges_for_mode(
             "story_choice",
             st,
             hud_config={"recommendations": {"story": True}},
             last_story_adv=adv_unk,
         )
-        self.assertEqual(len(specs_story), 1)
-        self.assertEqual(specs_story[0]["style"], "unknown")
-        self.assertEqual(specs_story[0]["left"], "未收录心愿分支")
-        self.assertIn("选后自动记住", specs_story[0]["right"])
-        self.assertIn("开篇选1", specs_story[0]["right"])
+        self.assertEqual(specs_story, [])
         self.assertIn("未收录心愿分支", trough_story)
+        self.assertIn("选后自动记住", trough_story)
+        self.assertIn("开篇选1", trough_story)
 
     def test_hud_unknown_wish_task_progress_and_guide_view_badge(self) -> None:
         self._install_overlay({

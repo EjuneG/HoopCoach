@@ -4115,7 +4115,8 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
                     "font_scale": 0.92,
                 })
     # 剧情选项页已由按钮正上方贴纸直接给出各选项 EV/收益，不再在顶栏重复挂老旧横幅；
-    # 对未收录的 910xxxx/91xxxx 心愿剧情分支给出客观冷静的优雅降级提示（不编造假 EV，若有 wish_guides 则顺手附短口诀）。
+    # 对未收录的 910xxxx/91xxxx 心愿剧情分支仅通过顶栏单条给出客观冷静的优雅降级提示
+    # （不再同时叠一张同文案居中浮动贴纸导致双泡泡重影；不编造假 EV，若有 wish_guides 则顺手附短口诀）。
     if not specs:
         ev_id_s = adv.get("ev_id")
         is_unk_wish = bool(adv.get("is_unknown_char_wish")) or _is_char_wish_event_id_hud(ev_id_s)
@@ -4125,19 +4126,8 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
                 wg = _lookup_wish_guide_hud((ctx.get("state") or {}).get("main_char_id"))
             wg_short = str((wg or {}).get("short") or (wg or {}).get("headline") or "").strip()[:36]
             right_txt = f"选后自动记住 · {wg_short}" if wg_short else "选后自动记住"
-            specs.append({
-                "left": "未收录心愿分支",
-                "right": html.escape(right_txt),
-                "rx": 0.500,
-                "ry": 0.145,
-                "anchor": "center",
-                "style": "unknown",
-                "tail": False,
-                "font_scale": 0.92,
-                "wish_unknown_branch": True,
-            })
             trough_txt = f"未收录心愿分支｜{html.escape(right_txt)}"
-            return specs, trough_txt
+            return [], trough_txt
     return specs, ""
 
 
@@ -5211,6 +5201,22 @@ def _has_pending_blizzard_shop_ppa_growth_for_hud(state: Optional[dict]) -> bool
     return False
 
 
+def _has_non_gold_store_currency_hud(it: Optional[dict]) -> bool:
+    """判定商店条目是否消耗非金币专属代币（如汉堡券等 currency_tbl），不按 0 金真免费赠礼处理。"""
+    if not isinstance(it, dict):
+        return False
+    curr = it.get("currency_tbl")
+    if not isinstance(curr, dict) or not curr:
+        return False
+    for v in curr.values():
+        try:
+            if int(v or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Optional[dict] = None) -> bool:
     """判定雪原 0 金吃商店 PPA 属性货（买满赠礼 / 名雪 0 金属性货 / 白神的训练手册）是否处于延后至刷店前最后窗口的静默期。"""
     cb = get_registered_hud_callback("is_blizzard_deferred_free_gift_fn")
@@ -5222,6 +5228,8 @@ def _is_blizzard_deferred_free_gift_for_hud(it: dict, state: dict, catalog: Opti
     if not isinstance(it, dict) or not is_blizzard_chapter(state):
         return False
     if int(it.get("num", 0) or 0) <= 0 or bool(it.get("frozen", False)):
+        return False
+    if _has_non_gold_store_currency_hud(it):
         return False
     if int(it.get("price", 0) or 0) != 0:
         return False
@@ -5278,6 +5286,8 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
             pass
     if not isinstance(it, dict) or int(it.get("num", 0) or 0) <= 0:
         return False
+    if _has_non_gold_store_currency_hud(it):
+        return False
     iid = int(it.get("id", 0) or 0)
     iprice = int(it.get("price", 0) or 0)
     _shira_drink_ps = {30043: 50, 30044: 55, 30045: 60, 30046: 62, 30047: 65, 30048: 67, 30049: 70}
@@ -5296,7 +5306,10 @@ def _is_recommended_free_item_for_hud(it: dict, state: dict, catalog: dict) -> b
     else:
         if iprice != 0:
             return False
-        meta = catalog.get(iid, {})
+        eff_cat = _get_effective_store_catalog(catalog, state)
+        meta = eff_cat.get(iid, {}) if isinstance(eff_cat, dict) else {}
+        if isinstance(meta, dict) and str(meta.get("cat") or "").strip().lower() == "other":
+            return False
         if not meta:
             if is_blizzard_chapter(state) and _is_blizzard_deferred_free_gift_for_hud(it, state, catalog):
                 return False
@@ -6054,6 +6067,77 @@ def _build_store_checklist_specs(
     return specs
 
 
+def _collect_manual_unmodeled_store_items(
+    state: Optional[dict],
+    *,
+    catalog: Optional[dict] = None,
+    exclude_ids: Optional[set[int]] = None,
+) -> list[dict]:
+    """
+    收集货架上可买、但刻意未纳入军师 EV 策略求解的角色心愿/特殊自选道具：
+    1. 在有效目录（含云端 overlay 与本机视觉学习表）中标为 `cat == "other"` 的可买商品（如岚山生长道具、泠奈汉堡等）；
+    2. 消耗非金币专属货币 `currency_tbl` 的可买商品（如汉堡券等，无需预先录表即可防误导）。
+    返回按货架顺序去重后的轻量列表 `[{"id": iid, "name": display_name}]`。
+    """
+    st = state if isinstance(state, dict) else {}
+    eff_cat = _get_effective_store_catalog(catalog, st)
+    excl = set(exclude_ids or ())
+    seen: set[int] = set()
+    out: list[dict] = []
+    for it in (st.get("store_items") or []):
+        if not isinstance(it, dict):
+            continue
+        try:
+            iid = int(it.get("id", 0) or 0)
+            num = int(it.get("num", 0) or 0)
+            price = int(it.get("price", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if iid <= 0 or num <= 0 or bool(it.get("frozen", False)):
+            continue
+        if iid in excl or iid in seen:
+            continue
+        meta = eff_cat.get(iid) if isinstance(eff_cat.get(iid), dict) else {}
+        is_cat_other = str(meta.get("cat") or "").strip().lower() == "other"
+        is_non_gold = _has_non_gold_store_currency_hud(it)
+        if not (is_cat_other or is_non_gold):
+            continue
+        raw_nm = str(meta.get("name") or "").strip()
+        if not raw_nm:
+            raw_nm = _resolve_store_item_label(iid, price, eff_cat, st)
+        nm = clean_store_item_display_name(raw_nm) or f"道具#{iid}"
+        if len(nm) > 7 and not re.search(r"#\d+", nm):
+            nm = nm[:7]
+        seen.add(iid)
+        out.append({"id": iid, "name": nm})
+    return out
+
+
+def _build_manual_unmodeled_store_spec(
+    manual_items: list[dict],
+    *,
+    rx: float = 0.5,
+    ry: float = 0.918,
+) -> Optional[dict]:
+    """为未纳算的心愿/特殊自选道具生成 1 枚平静中性灰蓝尾标，避免玩家误以为军师故意建议跳过。"""
+    if not manual_items:
+        return None
+    nm0 = str(manual_items[0].get("name") or "").strip() or "特殊道具"
+    cnt = len(manual_items)
+    right = f"{nm0}·未纳算" if cnt == 1 else f"{nm0}等{cnt}件·未纳算"
+    return {
+        "left": "自选",
+        "right": right,
+        "rx": rx,
+        "ry": ry,
+        "anchor": "center",
+        "style": "unknown",
+        "tail": False,
+        "font_scale": 0.90,
+        "row_group": "store_checklist",
+    }
+
+
 def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
     """
     进商店（mode='store'）统一输出：
@@ -6096,15 +6180,33 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             is_final=is_final,
             blz_summary=blz_summary,
         )
+        ordered_ids = {
+            int(it.get("id", 0) or 0)
+            for it in ordered_items
+            if isinstance(it, dict) and int(it.get("id", 0) or 0) > 0
+        }
+        manual_items = _collect_manual_unmodeled_store_items(
+            state,
+            catalog=catalog,
+            exclude_ids=ordered_ids,
+        )
+        checklist_max_slots = 3 if (manual_items and len(ordered_items) > 3) else 4
         checklist_specs = _build_store_checklist_specs(
             ordered_items,
             rx=0.5,
             ry=checklist_ry,
-            max_slots=4,
+            max_slots=checklist_max_slots,
             blz_summary=blz_summary,
             catalog=catalog,
             state=state,
         )
+        manual_spec = _build_manual_unmodeled_store_spec(
+            manual_items,
+            rx=0.5,
+            ry=checklist_ry,
+        )
+        if manual_spec is not None:
+            checklist_specs.append(manual_spec)
         all_specs = list(blz_specs) + checklist_specs
         first_it = ordered_items[0] if ordered_items else None
         first_nm = clean_store_item_display_name(str((first_it or {}).get("name") or "").strip())
@@ -6150,6 +6252,12 @@ def _build_badges_store(ctx: dict) -> tuple[list[dict], str]:
             blizzard_gift_label=blz_gift_lbl,
             prefer_blizzard_gift=True,
         )
+        if empty_store_right == "暂无必买" and manual_items:
+            m_nm0 = str(manual_items[0].get("name") or "特殊道具")
+            if len(manual_items) == 1:
+                empty_store_right = f"{m_nm0}未纳算 · 按需自选"
+            else:
+                empty_store_right = f"{m_nm0}等{len(manual_items)}件未纳算 · 按需自选"
         return all_specs, f"商店｜{empty_store_right}"
 
     # 1. 终局决赛清仓（走精确背包求解，只展示当前预算下唯一最优购买组合）
