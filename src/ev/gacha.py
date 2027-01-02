@@ -29,6 +29,7 @@ from .primitives import (
     calc_raw_cap_headroom,
     calc_real_stat_gain,
     calc_stat_gain_ev,
+    calc_wish_accumulate_action_bonus,
     count_maxed_crit_cards,
     count_training_days_in_window,
     get_blizzard_blind_gasha_stat_mults,
@@ -1709,7 +1710,14 @@ def calc_gashapon_dynamic_ev(
     # 驻留队友每人提供 +10 原始随机属性（六维均值终局 1200 权重恒为 1.0，仅扣满上限溢出）+ 默契微调
     open_dim_cnt = sum(1 for k in range(101, 107) if props.get(k, 200) < prop_max.get(k, 1600))
     mate_unit_ev = round(10.0 * (open_dim_cnt / 6.0) + 1.0, 1)
-    total_ev = round(base_ev + mates * mate_unit_ev, 1)
+    wish_gasha_bonus = 0.0
+    if state.get("active_wish_tasks"):
+        wish_gasha_bonus, _ = calc_wish_accumulate_action_bonus(
+            state,
+            "gasha_buy",
+            action_count=1,
+        )
+    total_ev = round(base_ev + mates * mate_unit_ev + wish_gasha_bonus, 1)
     return total_ev, short_tag, ps_gain
 
 

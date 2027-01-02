@@ -62,6 +62,7 @@ from .strategy import (
     get_default_strategy,
     get_passive_sat_allowance,
     get_weekday_gold_reserve,
+    resolve_turn_strategy,
 )
 from .facility import calc_shop_facility_book_p5_ev, eval_single_card_trammel_gain_ev
 from .stamina import (
@@ -2637,7 +2638,8 @@ def order_items_for_arashiyama_restock(
     if rem_total_cur <= 0:
         return _reorder_arashi_exhausted_inline_finish(items, state, avail_gold=avail_gold)
 
-    strat_eff = strategy if strategy is not None else get_default_strategy()
+    strat_raw = strategy if strategy is not None else get_default_strategy()
+    strat_eff = resolve_turn_strategy(strat_raw, state)
     if isinstance(strat_eff, dict) and "_focus_override" not in strat_eff:
         strat_eff = dict(strat_eff)
         strat_eff["_focus_override"] = get_active_focus(strat_eff)
@@ -3277,7 +3279,8 @@ def plan_final_match_shop_clearance(
             "items": [],
         }
 
-    strat_eff = strategy if strategy is not None else get_default_strategy()
+    strat_raw = strategy if strategy is not None else get_default_strategy()
+    strat_eff = resolve_turn_strategy(strat_raw, state)
     if isinstance(strat_eff, dict) and "_focus_override" not in strat_eff:
         strat_eff = dict(strat_eff)
         strat_eff["_focus_override"] = get_active_focus(strat_eff)

@@ -122,6 +122,11 @@ _RE_EMPTY_TASK_LIST = re.compile(r"task_list\s*=\s*\{\s*\}")
 _RE_GOLD_TASK = re.compile(
     r"left_round\s*=\s*(\d+),\s*task_cfg_id\s*=\s*(\d+),\s*task_progress\s*=\s*(\d+),\s*task_status\s*=\s*(\d+)"
 )
+_RE_TASK_CFG_ID = re.compile(r"\btask_cfg_id\s*=\s*(\d+)")
+_RE_TASK_PROGRESS = re.compile(r"\btask_progress\s*=\s*(-?\d+)")
+_RE_TASK_STATUS = re.compile(r"\btask_status\s*=\s*(\d+)")
+_RE_TASK_LEFT_ROUND = re.compile(r"\bleft_round\s*=\s*(\d+)")
+_RE_EVENT_BRANCH_IDX = re.compile(r"\bbranch_idx\s*=\s*(\d+)")
 _RE_FOCUS_LEVELS = re.compile(r"focus_levels\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", re.S)
 _RE_TRAIN_COUNTS = re.compile(r"train_counts\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", re.S)
 _RE_TRAIN_UP_NEED = re.compile(r"train_up_need_counts\s*=\s*\{((?:\s*(?:\[\d+\]\s*=\s*)?\{[^}]*\},?)+)\s*\}", re.S)
@@ -350,6 +355,96 @@ def _is_pre_edu_formation_view(vname: Any) -> bool:
     return short_v in _PRE_EDU_FORMATION_VIEW_SET
 
 _GOLD_TASK_TARGETS = {113: 200, 114: 350, 115: 500, 116: 650}
+_BUILTIN_WISH_TASKS: dict[int, dict[str, Any]] = {
+    113: {
+        "char_id": 1002,
+        "name": "零用钱200金",
+        "kind": "gold_hold",
+        "target": 200,
+        "stat_id": 0,
+        "reward_ev": 180,
+        "reward_mode": "ryuguji_free_shop",
+        "deadline_round": 31,
+        "short": "攒200金",
+    },
+    114: {
+        "char_id": 1002,
+        "name": "零用钱350金",
+        "kind": "gold_hold",
+        "target": 350,
+        "stat_id": 0,
+        "reward_ev": 240,
+        "reward_mode": "ryuguji_free_shop",
+        "deadline_round": 31,
+        "short": "攒350金",
+    },
+    115: {
+        "char_id": 1002,
+        "name": "零用钱500金",
+        "kind": "gold_hold",
+        "target": 500,
+        "stat_id": 0,
+        "reward_ev": 320,
+        "reward_mode": "ryuguji_free_shop",
+        "deadline_round": 31,
+        "short": "攒500金",
+    },
+    116: {
+        "char_id": 1002,
+        "name": "零用钱650金",
+        "kind": "gold_hold",
+        "target": 650,
+        "stat_id": 0,
+        "reward_ev": 420,
+        "reward_mode": "ryuguji_free_shop_refresh",
+        "deadline_round": 31,
+        "short": "攒650金买单",
+    },
+}
+# 编入 910xxxx 号段但属于 R10/R30 通用固定节日日程的事件（非 210 级角色心愿解锁链）
+_NON_WISH_910_EVENT_IDS: frozenset[int] = frozenset((9104720, 9104722))
+
+
+def is_char_wish_event_id(ev_id: Any) -> bool:
+    """判定事件 ID 是否属于角色心愿剧情链（91xxxx / 910xxxx，排除通用圣诞/新年固定日程号段）。"""
+    s = str(ev_id or "").strip()
+    if not s.isdigit():
+        return False
+    num = int(s)
+    if num in _NON_WISH_910_EVENT_IDS:
+        return False
+    return (910000 <= num <= 919999) or (9100000 <= num <= 9199999)
+
+
+def lookup_wish_task_spec(task_cfg_id: Any) -> Optional[dict[str, Any]]:
+    """
+    只读查询通用心愿任务规格（优先级：verified_overrides.wish_tasks → 内置静态表 → overlay.wish_tasks）。
+    未知 task_cfg_id 返回 None（优雅降级，严禁瞎猜或锁金币）。
+    """
+    try:
+        tid = int(task_cfg_id)
+    except (TypeError, ValueError):
+        return None
+    if tid <= 0:
+        return None
+    try:
+        vo = crowd_dict.lookup_verified_override("wish_tasks", tid)
+        if isinstance(vo, dict):
+            return dict(vo)
+    except Exception:
+        pass
+    builtin = _BUILTIN_WISH_TASKS.get(tid)
+    if isinstance(builtin, dict):
+        return dict(builtin)
+    try:
+        ov = crowd_dict.lookup_overlay_wish_task(tid)
+        if isinstance(ov, dict):
+            return dict(ov)
+    except Exception:
+        pass
+    return None
+
+
 _HIDDEN_EDU_STATE_IDS = frozenset((
     2, 3, 4, 5, 7, 8, 9, 10, 15, 18, 20, 21, 24, 29,
     101, 110, 111, 113, 114, 117, 201, 301, 302, 303,
@@ -489,6 +584,13 @@ def _reset_blizzard_run_fields(state: dict, *, reset_chapter: bool = False) -> N
     state["_ce_entry_param"] = None
     state["_crowd_pending_store_buy"] = None
     state["_crowd_pending_gasha_buy"] = None
+    state["_crowd_pending_event_branch"] = None
+    state["_crowd_event_branch_req_buf_active"] = False
+    state["_crowd_event_branch_req_idx"] = 0
+    state["active_wish_tasks"] = []
+    state["active_gold_task"] = None
+    state["seen_char_wish_events"] = set()
+    state["_wish_task_snapshots"] = {}
     state["_crowd_seen_unknown_entities"] = set()
     state["_crowd_last_store_shelf_sig"] = None
     state["_crowd_seen_props"] = False
@@ -1252,6 +1354,7 @@ def _crowd_finalize_gasha_buy(state: dict) -> None:
             "ps_cap_before": int(pend["ps_cap_before"]),
             "ps_cap_after": ps_cap_after,
             "ps_max_confirmed": ps_max_confirmed,
+            "max_ps_delta": ps_cap_after - int(pend["ps_cap_before"]),
             "states_added": states_added,
             "gasha_ppa": pend["gasha_ppa_before"],
             "eff66_s2": int(pend["eff66_s2_before"]),
@@ -1269,11 +1372,103 @@ def _crowd_finalize_gasha_buy(state: dict) -> None:
         pass
 
 
+def _crowd_start_event_branch(state: dict, branch_idx: int) -> None:
+    """在发起 cs_event_branch 时记录纯数字前态快照，用于离开状态 2 时结算 event_branch_diff。"""
+    try:
+        br = int(branch_idx)
+        if not (1 <= br <= 10):
+            return
+        cs_tup = state.get("cur_story")
+        if not (isinstance(cs_tup, (tuple, list)) and cs_tup):
+            return
+        ev_s = str(cs_tup[0] or "").strip()
+        if not ev_s.isdigit():
+            return
+        ev_id = int(ev_s)
+        # 跳过球星卡动态缩放事件（100000..199999）
+        if ev_id <= 0 or (100000 <= ev_id < 200000):
+            return
+        cid_ch = int(state.get("chapter_cfg_id", 5) or 5)
+        fam = _crowd_chapter_family(state)
+        main_cid = int(state.get("main_char_id", 0) or 0)
+        state["_crowd_pending_event_branch"] = {
+            "event_id": ev_id,
+            "branch_idx": br,
+            "chapter_cfg_id": cid_ch,
+            "chapter_family": fam,
+            "round": infer_exp_round(state),
+            "main_char_id": main_cid,
+            "ps_before": int(state.get("ps", 0) or 0),
+            "gold_before": int(state.get("gold", 0) or 0),
+            "props_before": {int(k): int(v) for k, v in (state.get("props") or {}).items()},
+            "prop_max_before": {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()},
+            "states_before": set(state.get("active_states") or ()),
+            "atomic_clean": True,
+        }
+    except Exception:
+        pass
+
+
+def _crowd_finalize_event_branch(state: dict) -> None:
+    """结算剧情/心愿分支纯数字差分并通过 crowd_dict.append_crowd_event 上报 event_branch_diff。"""
+    pend = state.get("_crowd_pending_event_branch")
+    state["_crowd_pending_event_branch"] = None
+    if not isinstance(pend, dict):
+        return
+    try:
+        ev_id = int(pend.get("event_id", 0) or 0)
+        br_idx = int(pend.get("branch_idx", 0) or 0)
+        if ev_id <= 0 or not (1 <= br_idx <= 10):
+            return
+        props_before = pend.get("props_before") or {}
+        props_after = {int(k): int(v) for k, v in (state.get("props") or {}).items()}
+        prop_deltas = {}
+        for k in range(101, 107):
+            d = int(props_after.get(k, 0)) - int(props_before.get(k, 0))
+            if d != 0:
+                prop_deltas[k] = d
+        pmax_before = pend.get("prop_max_before") or {}
+        pmax_after = {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()}
+        prop_max_deltas = {}
+        for k in range(101, 107):
+            d = int(pmax_after.get(k, 0)) - int(pmax_before.get(k, 0))
+            if d != 0:
+                prop_max_deltas[k] = d
+        states_before: set[int] = set(pend.get("states_before") or ())
+        states_after: set[int] = set(state.get("active_states") or ())
+        states_added = sorted(s for s in (states_after - states_before) if isinstance(s, int) and s > 0)
+        ps_delta = int(state.get("ps", 0) or 0) - int(pend.get("ps_before", 0) or 0)
+        gold_delta = int(state.get("gold", 0) or 0) - int(pend.get("gold_before", 0) or 0)
+
+        ev: dict[str, Any] = {
+            "type": "event_branch_diff",
+            "chapter_cfg_id": int(pend.get("chapter_cfg_id", 5) or 5),
+            "chapter_family": str(pend.get("chapter_family") or _crowd_chapter_family(state)),
+            "round": int(pend.get("round", 1) or 1),
+            "event_id": ev_id,
+            "branch_idx": br_idx,
+            "ps_delta": ps_delta,
+            "gold_delta": gold_delta,
+            "prop_deltas": prop_deltas,
+            "prop_max_deltas": prop_max_deltas,
+            "states_added": states_added,
+            "atomic_clean": bool(pend.get("atomic_clean", True)),
+        }
+        main_cid = int(pend.get("main_char_id", 0) or 0)
+        if main_cid > 0:
+            ev["main_char_id"] = main_cid
+        crowd_dict.append_crowd_event(state, ev)
+    except Exception:
+        pass
+
+
 def apply_load_story_event(state: dict, ev_id: str, ev_name: str = "") -> None:
-    """统一登记 [EDU_MODEL]_LoadStory 剧情事件，同步标记老口哨 70/71 与雪原薪火之灯 50/70/100 熟事件已触发。"""
+    """统一登记 [EDU_MODEL]_LoadStory 剧情事件，同步标记老口哨 70/71、雪原薪火之灯熟事件与 910xxxx/91xxxx 心愿剧情已触发。"""
     eid = str(ev_id or "").strip()
     if not eid:
         return
+    if isinstance(state.get("_crowd_pending_event_branch"), dict):
+        _crowd_finalize_event_branch(state)
     state["cur_story"] = (eid, str(ev_name or ""))
     state["story_choice_seq"] = int(state.get("story_choice_seq", 0) or 0) + 1
     state["story_visual_ocr"] = None
@@ -1288,6 +1483,8 @@ def apply_load_story_event(state: dict, ev_id: str, ev_name: str = "") -> None:
         state["fired_71"] = True
     elif eid in BLIZZARD_LAMP_STORY_EVENT_IDS:
         state.setdefault("lamp_fired_events", set()).add(eid)
+    if is_char_wish_event_id(eid):
+        state.setdefault("seen_char_wish_events", set()).add(int(eid))
 
 
 def parse_common_effects_store_extra_pct(block_text: str) -> int:
@@ -1640,6 +1837,9 @@ def make_initial_state():
         "active_states": set(),
         "state_rounds": {},
         "active_gold_task": None,
+        "active_wish_tasks": [],
+        "seen_char_wish_events": set(),
+        "_wish_task_snapshots": {},
         "cur_story": ("unknown", "未知事件"),
         "cur_story_source_type": 0,
         "story_choice_seq": 0,
@@ -1776,6 +1976,9 @@ def make_initial_state():
         "_crowd_events": [],
         "_crowd_pending_store_buy": None,
         "_crowd_pending_gasha_buy": None,
+        "_crowd_pending_event_branch": None,
+        "_crowd_event_branch_req_buf_active": False,
+        "_crowd_event_branch_req_idx": 0,
         "_crowd_seen_unknown_entities": set(),
         "_crowd_last_store_shelf_sig": None,
         "_crowd_seen_props": False,
@@ -1823,6 +2026,8 @@ def clone_state_snapshot(state: dict) -> dict:
         "active_states": set(state.get("active_states", set())),
         "state_rounds": dict(state.get("state_rounds", {})),
         "active_gold_task": dict(state["active_gold_task"]) if isinstance(state.get("active_gold_task"), dict) else None,
+        "active_wish_tasks": [dict(x) for x in (state.get("active_wish_tasks") or []) if isinstance(x, dict)],
+        "seen_char_wish_events": set(state.get("seen_char_wish_events") or set()),
         "cur_story": state.get("cur_story", ("unknown", "未知事件")),
         "cur_story_source_type": int(state.get("cur_story_source_type", 0) or 0),
         "story_choice_seq": int(state.get("story_choice_seq", 0) or 0),
@@ -2222,27 +2427,6 @@ def _apply_token_shop_quest_cards(state: dict, tok: str, erm: Any) -> tuple[bool
                     if int(ai.get("num", 0) or 0) > 0 and (ai["id"], ai["price"]) not in existing_keys:
                         cur_items.append(ai)
                         existing_keys.add((ai["id"], ai["price"]))
-
-    # 提取角色心愿攒钱挑战任务 (龙宫寺心叶 task_cfg_id: 113=200金, 114=350金, 115=500金, 116=650金；固定于 R31 第5周周三验收)
-    if "task_list" in tok:
-        if _RE_EMPTY_TASK_LIST.search(tok):
-            state["active_gold_task"] = None
-        else:
-            _tm = _RE_GOLD_TASK.search(tok)
-            if _tm:
-                _lr, _tid, _tprog, _tst = int(_tm.group(1)), int(_tm.group(2)), int(_tm.group(3)), int(_tm.group(4))
-                if _tid in _GOLD_TASK_TARGETS:
-                    if _tst == 1 and _lr > 0:
-                        state["active_gold_task"] = {
-                            "id": _tid,
-                            "target": _GOLD_TASK_TARGETS[_tid],
-                            "progress": _tprog,
-                            "left_round": _lr,
-                            "deadline_round": 31,
-                            "status": _tst,
-                        }
-                    else:
-                        state["active_gold_task"] = None
 
     # 提取 6 项训练当前设施等级 (focus_levels)、级内次数 (train_counts) 与升下一级步长 (train_up_need_counts)
     flm = _RE_FOCUS_LEVELS.search(tok) if "focus_levels" in tok else None
@@ -3383,6 +3567,306 @@ def _apply_token_store_bldg_teambuilding(
                 state["minigame_list"] = m_list
 
 
+def _capture_wish_task_state_snap(state: dict) -> dict[str, Any]:
+    """捕获用于 edu_target_task 归因差分与达标奖励捕获的轻量纯数字快照。"""
+    t_counts = state.get("train_counts") or {}
+    train_sum = sum(int(v or 0) for v in t_counts.values())
+    return {
+        "gold": int(state.get("gold", 0) or 0),
+        "ps": int(state.get("ps", 0) or 0),
+        "props": {int(k): int(v) for k, v in (state.get("props") or {}).items()},
+        "prop_max": {int(k): int(v) for k, v in (state.get("prop_max") or {}).items()},
+        "states": set(state.get("active_states") or ()),
+        "train_sum": train_sum,
+        "shop_cnt": int(state.get("normal_store_buy_cnt", 0) or 0),
+        "gasha_cnt": int(state.get("gasha_select_cnt", 0) or 0),
+        "team_cnt": int(state.get("train_with_team_cnt", 0) or 0),
+        "exp_round": infer_exp_round(state),
+    }
+
+
+def _parse_wish_task_entries(tok: str) -> list[tuple[int, int, int, int]]:
+    """
+    通用解析 edu_target_task.task_list 全部条目，返回 [(task_cfg_id, task_progress, left_round, task_status), ...]。
+    兼容子表内字段任意顺序与紧凑单行格式；空 task_list 返回 []。
+    """
+    if _RE_EMPTY_TASK_LIST.search(tok):
+        tl_body_chk = _extract_lua_table_body(tok, "task_list")
+        if tl_body_chk is None or not tl_body_chk.strip():
+            return []
+    entries: list[tuple[int, int, int, int]] = []
+    seen_ids: set[int] = set()
+    tl_body = _extract_lua_table_body(tok, "task_list")
+    if tl_body is not None:
+        for sub_tbl in _iter_lua_top_tables(tl_body):
+            m_id = _RE_TASK_CFG_ID.search(sub_tbl)
+            m_st = _RE_TASK_STATUS.search(sub_tbl)
+            if not (m_id and m_st):
+                continue
+            tid = int(m_id.group(1))
+            if tid <= 0 or tid in seen_ids:
+                continue
+            m_prog = _RE_TASK_PROGRESS.search(sub_tbl)
+            m_lr = _RE_TASK_LEFT_ROUND.search(sub_tbl)
+            tprog = int(m_prog.group(1)) if m_prog else 0
+            lr = int(m_lr.group(1)) if m_lr else 0
+            tst = int(m_st.group(1))
+            entries.append((tid, tprog, lr, tst))
+            seen_ids.add(tid)
+    if not entries:
+        for m in _RE_GOLD_TASK.finditer(tok):
+            lr, tid, tprog, tst = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            if tid > 0 and tid not in seen_ids:
+                entries.append((tid, tprog, lr, tst))
+                seen_ids.add(tid)
+    return entries
+
+
+def _infer_wish_task_attribution(
+    tprog: int,
+    d_prog: int,
+    base_snap: dict[str, Any],
+    after_snap: dict[str, Any],
+    *,
+    is_first_obs: bool = False,
+) -> tuple[str, int]:
+    """基于任务进度与金币/六维属性/训练/商店/扭蛋/队友计数差分，纯数字推断 (inferred_kind, inferred_stat_id)。"""
+    gold_after = int(after_snap.get("gold", 0) or 0)
+    d_gold = gold_after - int(base_snap.get("gold", 0) or 0)
+    # 1) gold_hold 特征：进度实时等于当前持有金币且同步增减（尤其随消费回落）
+    if tprog == gold_after and (
+        (d_prog != 0 and d_prog == d_gold)
+        or (d_prog < 0 and d_gold < 0)
+        or (is_first_obs and gold_after > 0)
+    ):
+        return "gold_hold", 0
+
+    if d_prog <= 0:
+        return "unknown", 0
+
+    # 2) 单项/总属性累积 (stat_gain)
+    props_b = base_snap.get("props") or {}
+    props_a = after_snap.get("props") or {}
+    pos_prop_deltas = {
+        k: (int(props_a.get(k, 0)) - int(props_b.get(k, 0)))
+        for k in range(101, 107)
+        if (int(props_a.get(k, 0)) - int(props_b.get(k, 0))) > 0
+    }
+    exact_stats = [k for k, dv in pos_prop_deltas.items() if dv == d_prog]
+    if len(exact_stats) == 1:
+        return "stat_gain", exact_stats[0]
+    if pos_prop_deltas and sum(pos_prop_deltas.values()) == d_prog:
+        return "stat_gain", 0
+
+    # 3) 商店 / 扭蛋 / 队友 / 训练次数
+    d_shop = int(after_snap.get("shop_cnt", 0) or 0) - int(base_snap.get("shop_cnt", 0) or 0)
+    if d_shop > 0 and d_prog == d_shop:
+        return "shop_buy", 0
+    d_gasha = int(after_snap.get("gasha_cnt", 0) or 0) - int(base_snap.get("gasha_cnt", 0) or 0)
+    if d_gasha > 0 and d_prog == d_gasha:
+        return "gasha_buy", 0
+    d_team = int(after_snap.get("team_cnt", 0) or 0) - int(base_snap.get("team_cnt", 0) or 0)
+    if d_team > 0 and d_prog == d_team:
+        return "teammate_count", 0
+    d_train = int(after_snap.get("train_sum", 0) or 0) - int(base_snap.get("train_sum", 0) or 0)
+    if d_train > 0 and d_prog == d_train:
+        return "train_count", 0
+
+    return "unknown", 0
+
+
+def _apply_token_wish_tasks(state: dict, tok: str, pre_snap: dict[str, Any]) -> None:
+    """
+    通用解析 edu_target_task.task_list 全部条目：
+    1. 将全部 status==1 且 left_round>0 的活跃心愿写入 state['active_wish_tasks']（动态推导 deadline_round）；
+    2. 凡命中 kind=='gold_hold' 且有 target 的活跃任务，向下兼容投影至 state['active_gold_task']（未知任务绝不锁金币）；
+    3. 对未收录的未知 task_cfg_id，执行进度归因差分与 status 1->2/3 达标临界捕获并上报纯数字 wish_task_obs。
+    """
+    entries = _parse_wish_task_entries(tok)
+    after_snap = _capture_wish_task_state_snap(state)
+    exp_r_now = int(after_snap["exp_round"])
+    snaps: dict[int, dict[str, Any]] = state.setdefault("_wish_task_snapshots", {})
+
+    active_list: list[dict[str, Any]] = []
+    projected_gold_task: Optional[dict[str, Any]] = None
+
+    for tid, tprog, lr, tst in entries:
+        spec = lookup_wish_task_spec(tid)
+        prev_rec = snaps.get(tid)
+        # 实机协议双语义兼容推导 deadline_round：
+        # 1) 逐回合递减型（如 117：999->998->997）：lr < prev_lr 时实时按 exp_r + lr 推导；
+        # 2) 初始期限锁死不递减型（如龙宫寺 116：R03~R31 恒报 left_round=28）：lr == prev_lr 且回合推进时锁定首见 deadline_round，
+        #    防止 R30 错算成 30+28=58 导致留金护栏与前夜清仓失效！
+        if 0 < lr < 900:
+            prev_raw_lr = int(prev_rec.get("raw_left_round", prev_rec.get("left_round", -1))) if isinstance(prev_rec, dict) else -1
+            prev_dl = prev_rec.get("deadline_round") if isinstance(prev_rec, dict) else None
+            spec_dl = int(spec["deadline_round"]) if (isinstance(spec, dict) and spec.get("deadline_round")) else None
+            if prev_rec is None:
+                deadline_r: Optional[int] = spec_dl if spec_dl is not None else (exp_r_now + lr)
+            elif lr < prev_raw_lr:
+                deadline_r = exp_r_now + lr
+            elif lr == prev_raw_lr and prev_dl is not None:
+                deadline_r = int(prev_dl)
+            else:
+                deadline_r = spec_dl if spec_dl is not None else (exp_r_now + lr)
+            eff_left_r = max(0, deadline_r - exp_r_now) if deadline_r is not None else lr
+        else:
+            deadline_r = None
+            eff_left_r = lr
+
+        if tst == 1 and lr > 0:
+            item: dict[str, Any] = {
+                "id": tid,
+                "progress": tprog,
+                "left_round": eff_left_r,
+                "raw_left_round": lr,
+                "deadline_round": deadline_r,
+                "status": tst,
+                "known": spec is not None,
+            }
+            if isinstance(spec, dict):
+                item["kind"] = str(spec.get("kind") or "")
+                if spec.get("target") is not None:
+                    item["target"] = int(spec["target"])
+                item["stat_id"] = int(spec.get("stat_id", 0) or 0)
+                item["reward_ev"] = int(spec.get("reward_ev", 0) or 0)
+                item["reward_mode"] = str(spec.get("reward_mode") or "")
+                item["name"] = str(spec.get("name") or "")
+                item["short"] = str(spec.get("short") or "")
+            active_list.append(item)
+
+            if (
+                projected_gold_task is None
+                and isinstance(spec, dict)
+                and str(spec.get("kind") or "") == "gold_hold"
+                and int(spec.get("target", 0) or 0) > 0
+            ):
+                projected_gold_task = {
+                    "id": tid,
+                    "target": int(spec["target"]),
+                    "progress": tprog,
+                    "left_round": eff_left_r,
+                    "deadline_round": deadline_r if deadline_r is not None else 31,
+                    "status": 1,
+                    "kind": "gold_hold",
+                    "reward_ev": int(spec.get("reward_ev", 0) or 0),
+                    "reward_mode": str(spec.get("reward_mode") or ""),
+                    "name": str(spec.get("name") or ""),
+                }
+
+        # 未知任务纯数字归因差分 + 达标临界捕获（已知静态任务与 overlay 收录项跳过）
+        if spec is None and tid not in _BUILTIN_WISH_TASKS:
+            try:
+                prev_st = int(prev_rec.get("status", 0)) if isinstance(prev_rec, dict) else 0
+                prev_prog = int(prev_rec.get("progress", tprog)) if isinstance(prev_rec, dict) else tprog
+                obs_phase = ""
+                if prev_st == 1 and tst == 2:
+                    obs_phase = "completed"
+                elif prev_st == 1 and tst == 3:
+                    obs_phase = "failed"
+                elif tst == 1 and (prev_rec is None or tprog != prev_prog):
+                    obs_phase = "progress"
+
+                if obs_phase:
+                    # 若同一块内已有数值变动则用 pre_snap，否则回退对比上一快照 prev_rec
+                    tok_changed = (
+                        after_snap["gold"] != pre_snap["gold"]
+                        or after_snap["ps"] != pre_snap["ps"]
+                        or after_snap["props"] != pre_snap["props"]
+                        or after_snap["prop_max"] != pre_snap["prop_max"]
+                        or after_snap["train_sum"] != pre_snap["train_sum"]
+                        or after_snap["shop_cnt"] != pre_snap["shop_cnt"]
+                        or after_snap["gasha_cnt"] != pre_snap["gasha_cnt"]
+                        or after_snap["team_cnt"] != pre_snap["team_cnt"]
+                        or after_snap["states"] != pre_snap["states"]
+                    )
+                    base_snap = pre_snap if (tok_changed or not isinstance(prev_rec, dict)) else prev_rec
+                    d_prog = tprog - prev_prog
+                    inf_kind, inf_stat_id = _infer_wish_task_attribution(
+                        tprog,
+                        d_prog,
+                        base_snap,
+                        after_snap,
+                        is_first_obs=(prev_rec is None),
+                    )
+                    if inf_kind == "unknown" and isinstance(prev_rec, dict) and prev_rec.get("inferred_kind"):
+                        inf_kind = str(prev_rec["inferred_kind"])
+                        inf_stat_id = int(prev_rec.get("inferred_stat_id", 0) or 0)
+                    ev: dict[str, Any] = {
+                        "type": "wish_task_obs",
+                        "chapter_cfg_id": int(state.get("chapter_cfg_id", 5) or 5),
+                        "chapter_family": _crowd_chapter_family(state),
+                        "round": exp_r_now,
+                        "task_cfg_id": tid,
+                        "obs_phase": obs_phase,
+                        "progress_before": prev_prog,
+                        "progress_after": tprog,
+                        "left_round": lr,
+                        "inferred_kind": inf_kind,
+                        "inferred_stat_id": inf_stat_id,
+                    }
+                    main_cid = int(state.get("main_char_id", 0) or 0)
+                    if main_cid > 0:
+                        ev["main_char_id"] = main_cid
+                    # 仅当达标同块内确实伴随数值变动（tok_changed=True）时相对 pre_snap 计算达标奖励差分，
+                    # 严禁在纯任务态回包里回退对比多回合前的 prev_rec，防止常规回合收益被错算成任务奖励。
+                    if obs_phase == "completed" and tok_changed:
+                        r_ps = after_snap["ps"] - int(pre_snap.get("ps", after_snap["ps"]) or 0)
+                        r_gold = after_snap["gold"] - int(pre_snap.get("gold", after_snap["gold"]) or 0)
+                        r_props = {
+                            k: (after_snap["props"].get(k, 0) - int((pre_snap.get("props") or {}).get(k, 0)))
+                            for k in range(101, 107)
+                            if (after_snap["props"].get(k, 0) - int((pre_snap.get("props") or {}).get(k, 0))) != 0
+                        }
+                        r_pmax = {
+                            k: (after_snap["prop_max"].get(k, 0) - int((pre_snap.get("prop_max") or {}).get(k, 0)))
+                            for k in range(101, 107)
+                            if (after_snap["prop_max"].get(k, 0) - int((pre_snap.get("prop_max") or {}).get(k, 0))) != 0
+                        }
+                        r_states = sorted(
+                            s for s in (after_snap["states"] - set(pre_snap.get("states") or ()))
+                            if isinstance(s, int) and s > 0
+                        )
+                        if r_ps != 0:
+                            ev["reward_ps_delta"] = r_ps
+                        if r_gold != 0:
+                            ev["reward_gold_delta"] = r_gold
+                        if r_props:
+                            ev["reward_prop_deltas"] = r_props
+                        if r_pmax:
+                            ev["reward_prop_max_deltas"] = r_pmax
+                        if r_states:
+                            ev["reward_states_added"] = r_states
+                    crowd_dict.append_crowd_event(state, ev)
+                    snaps[tid] = {
+                        **after_snap,
+                        "progress": tprog,
+                        "status": tst,
+                        "left_round": eff_left_r,
+                        "raw_left_round": lr,
+                        "deadline_round": deadline_r,
+                        "inferred_kind": inf_kind,
+                        "inferred_stat_id": inf_stat_id,
+                    }
+                    continue
+            except Exception:
+                pass
+
+        snaps[tid] = {
+            **after_snap,
+            "progress": tprog,
+            "status": tst,
+            "left_round": eff_left_r,
+            "raw_left_round": lr,
+            "deadline_round": deadline_r,
+            "inferred_kind": str((prev_rec or {}).get("inferred_kind") or ""),
+            "inferred_stat_id": int((prev_rec or {}).get("inferred_stat_id", 0) or 0),
+        }
+
+    state["active_wish_tasks"] = active_list
+    state["active_gold_task"] = projected_gold_task
+
+
 def update_state_from_token(state: dict, tok: str):
     """从单个 EDU_MODEL 更新育成数据块中提取最新属性、成长率、设施训练次数、经理能量、金币、支援卡熟练度(trammel)、笔记词条、商店货架、周末建筑/扭蛋及雪原赛季状态。"""
     if not tok:
@@ -3391,6 +3875,9 @@ def update_state_from_token(state: dict, tok: str):
         update_common_effects_from_block(state, tok)
         if "更新育成数据" not in tok and "chapter_cfg_id" not in tok and "edu_store_info" not in tok:
             return
+
+    has_task_list_in_tok = "task_list" in tok
+    pre_wish_snap = _capture_wish_task_state_snap(state) if has_task_list_in_tok else None
 
     # 0. 顶层 2 空格缩进精确提取 chapter_cfg_id 与 season_id（严防嵌套 8 空格笔记子表中的 ch5 / season 1 污染）
     erm = _RE_EXP_ROUND.search(tok) if "experience_round" in tok else None
@@ -3434,6 +3921,9 @@ def update_state_from_token(state: dict, tok: str):
 
     prev_exp_r_for_reset, gold_spent_in_tok = _apply_token_stamina_round_match(state, tok, erm)
     _apply_token_store_bldg_teambuilding(state, tok, erm, prev_exp_r_for_reset, gold_spent_in_tok)
+
+    if has_task_list_in_tok and pre_wish_snap is not None:
+        _apply_token_wish_tasks(state, tok, pre_wish_snap)
 
     # 解锁完成后的紧邻更新育成数据块：结算单步商店/扭蛋购买只读差分事件
     _pend_sb_end = state.get("_crowd_pending_store_buy")
@@ -4017,6 +4507,18 @@ def _flush_ui_line_buffers(
         elif line.strip() == "}" or line.startswith("["):
             state["_crowd_store_buy_disp_buf_active"] = False
 
+    if bool(state.get("_crowd_event_branch_req_buf_active")):
+        if not line.startswith("["):
+            bm_eb = _RE_EVENT_BRANCH_IDX.search(line)
+            if bm_eb:
+                state["_crowd_event_branch_req_idx"] = int(bm_eb.group(1))
+        if "}" in line or line.startswith("["):
+            eb_idx = int(state.get("_crowd_event_branch_req_idx", 0) or 0)
+            state["_crowd_event_branch_req_buf_active"] = False
+            state["_crowd_event_branch_req_idx"] = 0
+            if eb_idx > 0:
+                _crowd_start_event_branch(state, eb_idx)
+
     if has_tb_sel_buf:
         im_tb = _RE_TB_SELECT_IDX.search(line)
         if im_tb:
@@ -4396,6 +4898,15 @@ def _handle_ui_story_and_switch_state(
             )
     if "request_call:" in line and ("education.cs_event_branch" in line or "education.cs_event_finish" in line):
         state["in_story_choice"] = False
+        if "education.cs_event_branch" in line:
+            bm_ev_s = _RE_EVENT_BRANCH_IDX.search(line)
+            if bm_ev_s:
+                state["_crowd_event_branch_req_buf_active"] = False
+                state["_crowd_event_branch_req_idx"] = 0
+                _crowd_start_event_branch(state, int(bm_ev_s.group(1)))
+            elif "{" in line and "}" not in line:
+                state["_crowd_event_branch_req_buf_active"] = True
+                state["_crowd_event_branch_req_idx"] = 0
         if "education.cs_event_finish" in line:
             state["story_visual_ocr"] = None
             _ui_views_discard_suffix(views, "story_view", "story_popup_view", "story_end_transition_view")
@@ -4511,6 +5022,7 @@ def _handle_ui_story_and_switch_state(
         elif leave_m:
             lv_id = int(leave_m.group(1))
             if lv_id == 2:
+                _crowd_finalize_event_branch(state)
                 state["in_story_choice"] = False
                 state["cur_story_source_type"] = 0
                 state["story_visual_ocr"] = None
@@ -4639,6 +5151,9 @@ def _handle_ui_request_and_dispatch(
         elif "education.cs_start_education" in line or "education.cs_restore_education" in line:
             state["_crowd_pending_store_buy"] = None
             state["_crowd_pending_gasha_buy"] = None
+            state["_crowd_pending_event_branch"] = None
+            state["_crowd_event_branch_req_buf_active"] = False
+            state["_crowd_event_branch_req_idx"] = 0
             state["_crowd_chapter_confirmed"] = False
             state["_crowd_saw_top_chapter"] = False
             state["_ps_max_confirmed"] = False
@@ -4687,6 +5202,9 @@ def _handle_ui_request_and_dispatch(
         elif "education.cs_end_education" in line:
             state["_crowd_pending_store_buy"] = None
             state["_crowd_pending_gasha_buy"] = None
+            state["_crowd_pending_event_branch"] = None
+            state["_crowd_event_branch_req_buf_active"] = False
+            state["_crowd_event_branch_req_idx"] = 0
             state["pre_edu_char_id"] = None
             state["ycjm_scene"] = ""
             state["is_beach_scene"] = False
@@ -4871,6 +5389,7 @@ def update_ui_state_from_line(
     has_ce_buf = bool(state.get("_ce_buf_active"))
     has_crowd_sb_req_buf = bool(state.get("_crowd_store_buy_req_buf_active"))
     has_crowd_sb_disp_buf = bool(state.get("_crowd_store_buy_disp_buf_active"))
+    has_crowd_eb_req_buf = bool(state.get("_crowd_event_branch_req_buf_active"))
     has_sw1_reopen_buf = bool(state.get("_sw1_reopen_buf_active"))
     # 极速快路径：98.8%+ 日志行不含任何 UI/状态机触发关键词，零状态变更、仅算一次 mode
     if (
@@ -4886,6 +5405,7 @@ def update_ui_state_from_line(
         and not has_ce_buf
         and not has_crowd_sb_req_buf
         and not has_crowd_sb_disp_buf
+        and not has_crowd_eb_req_buf
         and not has_sw1_reopen_buf
         and _UI_LINE_TRIGGER_SEARCH(line) is None
     ):

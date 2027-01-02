@@ -1457,7 +1457,11 @@ class TestWinLauncherReadiness(unittest.TestCase):
             all_texts = [str(getattr(w, "_text", "")) for w in _walk(ui_app.root) if isinstance(w, win_launcher._PillButton)]
             self.assertEqual(sum(1 for t in all_texts if "咖啡" in t or "支持作者" in t), 1)
             self.assertEqual(sum(1 for t in all_texts if t == "反馈问题"), 1)
-            # 常态下「偏好与工具」一屏完整呈现，不再高于首屏高度导致出滚动条
+            # 常态下（收起一次性「共建新赛季词典」轻说明卡后）「偏好与工具」一屏完整呈现，不再高于首屏高度导致出滚动条
+            if ui_app._should_show_crowd_settings_guide_card():
+                ui_app.hud_cfg["crowd_dict_settings_card_dismissed"] = True
+                ui_app._sync_crowd_settings_guide_card_visibility()
+                ui_app.root.update_idletasks()
             home_h = ui_app._tab_frames["home"].winfo_reqheight()
             settings_h = ui_app._tab_frames["settings"].winfo_reqheight()
             self.assertLessEqual(settings_h, home_h + 6)

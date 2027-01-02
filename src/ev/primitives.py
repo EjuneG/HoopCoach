@@ -29,7 +29,13 @@ from coach_catalogs import (
     get_char_rec_stats,
     resolve_blizzard_gashapon_base_and_tier,
 )
-from edu_state_machine import get_temperature_tier, infer_exp_round, is_blizzard_chapter
+from edu_state_machine import (
+    get_temperature_tier,
+    infer_exp_round,
+    is_blizzard_chapter,
+    is_char_wish_event_id,
+    lookup_wish_task_spec,
+)
 
 from .constants import (
     BLIZZARD_GASHA_TIER_BY_BASE_ID,
@@ -245,19 +251,240 @@ def get_blizzard_enhance_mat_delta(
     return max(0.0, get_blizzard_enhance_mat_bonus(state) - float(baseline_bonus))
 
 
+WISH_ACCUMULATE_KINDS: frozenset[str] = frozenset((
+    "stat_gain",
+    "train_count",
+    "shop_buy",
+    "gasha_buy",
+    "teammate_count",
+))
+
+
+def get_active_gold_hold_task(state: Optional[dict]) -> Optional[dict]:
+    """
+    统一读取当前活跃的攒钱类心愿任务（kind == 'gold_hold'）：
+    1. 优先向下兼容 state['active_gold_task']（含旧单测桩与龙宫寺 113..116）；
+    2. 其次扫描 state['active_wish_tasks'] 中由 wish_tasks（静态表 / overlay / verified_overrides）
+       声明为 kind == 'gold_hold' 且有合法 target 的活跃任务；
+    3. 对未收录的未知 task_cfg_id 绝不臆测为 gold_hold，严守不乱锁金币。
+    """
+    if not isinstance(state, dict):
+        return None
+    gt = state.get("active_gold_task")
+    if isinstance(gt, dict) and int(gt.get("status", 0) or 0) == 1:
+        tid = int(gt.get("id", 0) or 0)
+        spec = lookup_wish_task_spec(tid) if tid > 0 else None
+        if isinstance(spec, dict) and (not gt.get("reward_mode") or not gt.get("reward_ev")):
+            merged = dict(gt)
+            merged.setdefault("kind", str(spec.get("kind") or "gold_hold"))
+            if not merged.get("reward_ev") and spec.get("reward_ev") is not None:
+                merged["reward_ev"] = int(spec["reward_ev"])
+            if not merged.get("reward_mode") and spec.get("reward_mode"):
+                merged["reward_mode"] = str(spec["reward_mode"])
+            if not merged.get("name") and spec.get("name"):
+                merged["name"] = str(spec["name"])
+            return merged
+        return gt
+
+    for t in (state.get("active_wish_tasks") or ()):
+        if not isinstance(t, dict) or int(t.get("status", 0) or 0) != 1:
+            continue
+        tid = int(t.get("id", 0) or 0)
+        kind = str(t.get("kind") or "").strip().lower()
+        target = int(t.get("target", t.get("target_gold", 0)) or 0)
+        reward_ev = int(t.get("reward_ev", 0) or 0)
+        reward_mode = str(t.get("reward_mode") or "")
+        name = str(t.get("name") or "")
+        if tid > 0 and (not kind or target <= 0):
+            spec = lookup_wish_task_spec(tid)
+            if isinstance(spec, dict):
+                kind = kind or str(spec.get("kind") or "").strip().lower()
+                if target <= 0 and spec.get("target") is not None:
+                    target = int(spec["target"])
+                if reward_ev <= 0 and spec.get("reward_ev") is not None:
+                    reward_ev = int(spec["reward_ev"])
+                if not reward_mode and spec.get("reward_mode"):
+                    reward_mode = str(spec["reward_mode"])
+                if not name and spec.get("name"):
+                    name = str(spec["name"])
+        if kind == "gold_hold" and target > 0:
+            lr = int(t.get("left_round", 0) or 0)
+            dl = t.get("deadline_round")
+            if dl is None:
+                dl = (infer_exp_round(state) + lr) if (0 < lr < 900) else 49
+            return {
+                "id": tid,
+                "target": target,
+                "progress": int(t.get("progress", 0) or 0),
+                "left_round": lr,
+                "deadline_round": int(dl),
+                "status": 1,
+                "kind": "gold_hold",
+                "reward_ev": reward_ev,
+                "reward_mode": reward_mode,
+                "name": name,
+            }
+    return None
+
+
+def get_active_accumulate_wish_tasks(state: Optional[dict]) -> list[dict]:
+    """
+    返回当前活跃且已收录为 accumulate 类（stat_gain/train_count/shop_buy/gasha_buy/teammate_count）的未达标心愿任务列表。
+    未知 task_cfg_id 一律过滤（不装懂、不乱加分）。
+    """
+    if not isinstance(state, dict):
+        return []
+    raw_tasks = state.get("active_wish_tasks")
+    if not raw_tasks:
+        return []
+    out: list[dict] = []
+    for t in raw_tasks:
+        if not isinstance(t, dict) or int(t.get("status", 0) or 0) != 1:
+            continue
+        tid = int(t.get("id", 0) or 0)
+        kind = str(t.get("kind") or "").strip().lower()
+        target = int(t.get("target", 0) or 0)
+        stat_id = int(t.get("stat_id", 0) or 0)
+        reward_ev = int(t.get("reward_ev", 0) or 0)
+        name = str(t.get("name") or "")
+        if tid > 0 and (not kind or target <= 0 or reward_ev <= 0):
+            spec = lookup_wish_task_spec(tid)
+            if isinstance(spec, dict):
+                kind = kind or str(spec.get("kind") or "").strip().lower()
+                if target <= 0 and spec.get("target") is not None:
+                    target = int(spec["target"])
+                if stat_id == 0 and spec.get("stat_id") is not None:
+                    stat_id = int(spec["stat_id"])
+                if reward_ev <= 0 and spec.get("reward_ev") is not None:
+                    reward_ev = int(spec["reward_ev"])
+                if not name and spec.get("name"):
+                    name = str(spec["name"])
+        if kind not in WISH_ACCUMULATE_KINDS or target <= 0 or reward_ev <= 0:
+            continue
+        prog = max(0, int(t.get("progress", 0) or 0))
+        if prog >= target:
+            continue
+        raw_lr = t.get("left_round")
+        out.append({
+            "id": tid,
+            "kind": kind,
+            "target": target,
+            "progress": prog,
+            "stat_id": stat_id,
+            "reward_ev": min(800, reward_ev),
+            "left_round": 999 if raw_lr is None else int(raw_lr),
+            "name": name,
+        })
+    return out
+
+
+def calc_wish_accumulate_action_bonus(
+    state: Optional[dict],
+    action_kind: str,
+    *,
+    stat_gains: Optional[dict] = None,
+    teammate_cnt: int = 0,
+    action_count: int = 1,
+) -> tuple[float, list[str]]:
+    """
+    轻量通用 accumulate 心愿进度推力调度器：
+    - 覆盖 stat_gain / train_count / shop_buy / gasha_buy / teammate_count 五类单调累积任务；
+    - 根据剩余缺口 (target - progress)、left_round 与 reward_ev 叠加有上限护栏的温和边际加分（cap <= reward_ev），
+      推进任务但绝不绑架整局；无活跃已知 accumulate 任务时 O(1) 短路返回 (0.0, [])，保证老对局 0 漂移。
+    """
+    tasks = get_active_accumulate_wish_tasks(state)
+    if not tasks:
+        return 0.0, []
+
+    act = str(action_kind or "").strip().lower()
+    total_bonus = 0.0
+    tags: list[str] = []
+
+    for t in tasks:
+        kind = t["kind"]
+        target = float(t["target"])
+        prog = float(t["progress"])
+        gap = max(0.0, target - prog)
+        if gap <= 0.0 or target <= 0.0:
+            continue
+        reward_ev = float(t["reward_ev"])
+        left_r = int(t["left_round"])
+        stat_id = int(t["stat_id"])
+
+        raw_step = 0.0
+        if kind == "stat_gain":
+            if isinstance(stat_gains, dict) and stat_gains:
+                if stat_id in (101, 102, 103, 104, 105, 106):
+                    raw_step = max(0.0, float(stat_gains.get(stat_id, 0) or 0))
+                else:
+                    raw_step = sum(
+                        max(0.0, float(v or 0))
+                        for k, v in stat_gains.items()
+                        if str(k).isdigit() and int(k) in (101, 102, 103, 104, 105, 106)
+                    )
+        elif kind == "train_count" and act == "train":
+            raw_step = float(max(0, int(action_count or 1)))
+        elif kind == "shop_buy" and act == "shop_buy":
+            raw_step = float(max(0, int(action_count or 1)))
+        elif kind == "gasha_buy" and act == "gasha_buy":
+            raw_step = float(max(0, int(action_count or 1)))
+        elif kind == "teammate_count" and act == "train":
+            raw_step = float(max(0, int(teammate_cnt or 0)))
+
+        eff_step = min(gap, raw_step)
+        if eff_step <= 0.0:
+            continue
+
+        if left_r >= 900:
+            urgency = 0.75
+        elif left_r <= 2:
+            urgency = 1.20
+        elif left_r <= 5:
+            urgency = 1.05
+        else:
+            urgency = 0.85
+
+        raw_val = reward_ev * (eff_step / target) * urgency
+        if eff_step >= gap:
+            # 本步直接达标兑现：确保兑现推力有感知，但严格封顶 <= reward_ev
+            step_bonus = min(reward_ev, max(raw_val, min(reward_ev, reward_ev * (gap / target) * 1.15)))
+        else:
+            # 中间推进步：温和推力且单步严守不超过 reward_ev * 0.65，防止单步绑架整局
+            step_bonus = min(reward_ev * 0.65, raw_val)
+
+        step_bonus = round(min(reward_ev, max(0.0, step_bonus)), 1)
+        if step_bonus >= 0.5:
+            total_bonus += step_bonus
+            lbl = t.get("name") or "心愿"
+            tags.append(f"🎯{lbl}+{step_bonus:.0f}")
+
+    return round(total_bonus, 1), tags
+
+
 def is_blizzard_wish_gated(state: Optional[dict]) -> bool:
     """
     雪原低强化期心愿/专属事件门禁：
     - 老剧本 ch5 恒返 False（零漂移）；
-    - 雪原下若未检出已激活心愿（active_gold_task status==1 或 state_id=396），
-      且雪原强化等级 season_enhance_total_lv（或反推下界）低于 210（或未观测到），关闭未解锁心愿的未来 EV 透支。
+    - 雪原下只要观测到任意活跃心愿任务（active_wish_tasks / active_gold_task status==1）、
+      任意已触发 910xxxx/91xxxx 角色心愿剧情事件（seen_char_wish_events 或 cur_story）、
+      或 state_id=396，即自动判定本局已过 210 级心愿解锁门禁（返回 False）；
+    - 否则按雪原强化等级 season_enhance_total_lv（或反推下界）< 210（或未观测）返回 True。
     """
     if not is_blizzard_chapter(state):
         return False
-    gt = state.get("active_gold_task") or {}
-    has_active_gold = bool(gt.get("status") == 1)
-    has_active_stock = 396 in (state.get("active_states") or set())
-    if has_active_gold or has_active_stock:
+    if get_active_gold_hold_task(state) is not None:
+        return False
+    if any(
+        isinstance(t, dict) and int(t.get("status", 0) or 0) == 1
+        for t in (state.get("active_wish_tasks") or ())
+    ):
+        return False
+    if 396 in (state.get("active_states") or set()):
+        return False
+    if any(is_char_wish_event_id(ev_i) for ev_i in (state.get("seen_char_wish_events") or ())):
+        return False
+    cur_st = state.get("cur_story")
+    if isinstance(cur_st, (tuple, list)) and cur_st and is_char_wish_event_id(cur_st[0]):
         return False
     enh_lv = get_effective_season_enhance_total_lv(state)
     if enh_lv is None:
@@ -419,14 +646,20 @@ def is_final_clearance_round(state: Optional[dict], exp_r: Optional[int] = None)
 
 
 def is_ryuguji_650_gold_task(gold_task: Optional[dict]) -> bool:
-    """判定是否为龙宫寺 650 金最高档攒钱心愿任务（task_cfg_id=116 / target>=650；实机仅 650 档 R31 验收后刷新商店）。"""
+    """判定是否为龙宫寺 650 金最高档攒钱心愿任务（task_cfg_id=116 / reward_mode='ryuguji_free_shop_refresh'；实机仅此档验收后刷新商店）。"""
     if not isinstance(gold_task, dict):
         return False
     if int(gold_task.get("status", 0) or 0) != 1:
         return False
     tid = int(gold_task.get("id", 0) or 0)
+    reward_mode = str(gold_task.get("reward_mode") or "").strip().lower()
+    if tid == 116 or reward_mode == "ryuguji_free_shop_refresh":
+        return True
+    # 兼容未填 id 的旧龙宫寺单测桩；非龙宫寺的新 gold_hold 任务（如林原树里）绝不误触发 R30 刷店清仓
+    if tid not in (0, 113, 114, 115, 116):
+        return False
     target = int(gold_task.get("target", gold_task.get("target_gold", 0)) or 0)
-    return tid == 116 or target >= 650
+    return target >= 650
 
 
 def is_ryuguji_650_pre_refresh_eve(state: Optional[dict], exp_r: Optional[int] = None) -> bool:
@@ -440,7 +673,7 @@ def is_ryuguji_650_pre_refresh_eve(state: Optional[dict], exp_r: Optional[int] =
     st = state if isinstance(state, dict) else {}
     if int(st.get("round_type", 1) or 1) != 1:
         return False
-    gold_task = st.get("active_gold_task")
+    gold_task = get_active_gold_hold_task(st)
     if not is_ryuguji_650_gold_task(gold_task):
         return False
     er = infer_exp_round(st) if exp_r is None else int(exp_r)

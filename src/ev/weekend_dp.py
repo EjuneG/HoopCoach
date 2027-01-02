@@ -5724,7 +5724,16 @@ def _solve_final_step_weekend(dp: _WeekendDpCtx) -> dict:
                 "shop_buys": list(stat_fb["items"]),
             })
 
-    sun_options.sort(key=lambda x: x["total_ev"], reverse=True)
+    # 末周无后续训练时（如 R48 跨日进 R49 决赛前终店），体力消耗零负面代价：
+    # 当轻打工与重打工清仓总 EV 完全打平时，优先推荐重打工提供额外安全垫资金，避免玩家困惑。
+    is_final_no_next_train = bool(dp.next_week_trains <= 0 and not dp.is_weekday_outing)
+    sun_options.sort(
+        key=lambda x: (
+            round(float(x["total_ev"]), 1),
+            1 if (is_final_no_next_train and x.get("act") == (8, 20)) else 0,
+        ),
+        reverse=True,
+    )
     _apply_r48_arashiyama_probe_first(dp, fctx, sun_options)
     top_sun = sun_options[0]
     headline = f"👑 首选(EV:{_to_net_ev(dp, top_sun['total_ev']):.0f})：{top_sun['compact']}"

@@ -2671,6 +2671,182 @@ def _has_actionable_shop_spec(specs: list[dict]) -> bool:
     return any(sp.get("style") == "shop" for sp in (specs or ()))
 
 
+_NON_WISH_910_EVENT_IDS_HUD: frozenset[int] = frozenset((9104720, 9104722))
+_BUILTIN_WISH_TASKS_HUD: dict[int, dict[str, Any]] = {
+    113: {"name": "零用钱200金", "kind": "gold_hold", "target": 200, "short": "攒200金"},
+    114: {"name": "零用钱350金", "kind": "gold_hold", "target": 350, "short": "攒350金"},
+    115: {"name": "零用钱500金", "kind": "gold_hold", "target": 500, "short": "攒500金"},
+    116: {"name": "零用钱650金", "kind": "gold_hold", "target": 650, "short": "攒650金买单", "reward_mode": "ryuguji_free_shop_refresh"},
+}
+
+
+def _is_char_wish_event_id_hud(ev_id: Any) -> bool:
+    s = str(ev_id or "").strip()
+    if not s.isdigit():
+        return False
+    num = int(s)
+    if num in _NON_WISH_910_EVENT_IDS_HUD:
+        return False
+    return (910000 <= num <= 919999) or (9100000 <= num <= 9199999)
+
+
+def _lookup_wish_task_spec_hud(task_cfg_id: Any) -> Optional[dict[str, Any]]:
+    try:
+        tid = int(task_cfg_id)
+    except (TypeError, ValueError):
+        return None
+    if tid <= 0:
+        return None
+    vo_fn = get_registered_hud_callback("lookup_verified_override_fn")
+    if callable(vo_fn):
+        try:
+            vo = vo_fn("wish_tasks", tid)
+            if isinstance(vo, dict):
+                return vo
+        except Exception:
+            pass
+    builtin = _BUILTIN_WISH_TASKS_HUD.get(tid)
+    if isinstance(builtin, dict):
+        return dict(builtin)
+    ov_fn = get_registered_hud_callback("lookup_overlay_wish_task_fn")
+    if callable(ov_fn):
+        try:
+            ov = ov_fn(tid)
+            if isinstance(ov, dict):
+                return ov
+        except Exception:
+            pass
+    return None
+
+
+def _lookup_wish_guide_hud(char_id: Any) -> Optional[dict[str, Any]]:
+    try:
+        cid = int(char_id or 0)
+    except (TypeError, ValueError):
+        return None
+    if cid <= 0:
+        return None
+    wg_fn = get_registered_hud_callback("lookup_overlay_wish_guide_fn")
+    if not callable(wg_fn):
+        return None
+    try:
+        g = wg_fn(cid)
+        return g if isinstance(g, dict) else None
+    except Exception:
+        return None
+
+
+def build_wish_status_summary(state: Optional[dict]) -> dict[str, Any]:
+    """
+    构建通用角色心愿状态与攻略口诀的平静客观摘要（遵循零焦虑、不装懂、不乱锁金币原则）：
+    - 已知 wish_tasks：显示名称/短标、实时进度 progress/target 与剩余回合；
+    - 未知 task_cfg_id：优雅降级显示 `心愿任务 #{tid} · 进度 {progress} · 剩{lr}回`；
+    - 命中 wish_guides.trigger_views 时附带 1 行纯文本极简口诀。
+    """
+    if not isinstance(state, dict):
+        return {"tasks": [], "guide": None, "guide_triggered": False}
+
+    raw_tasks = state.get("active_wish_tasks") or []
+    tasks_out: list[dict[str, Any]] = []
+    for t in raw_tasks:
+        if not isinstance(t, dict) or int(t.get("status", 0) or 0) != 1:
+            continue
+        tid = int(t.get("id", 0) or 0)
+        if tid <= 0:
+            continue
+        prog = int(t.get("progress", 0) or 0)
+        lr = int(t.get("left_round", 0) or 0)
+        spec = _lookup_wish_task_spec_hud(tid)
+        target = int(t.get("target") or (spec.get("target") if isinstance(spec, dict) else 0) or 0)
+        known = bool(spec is not None or target > 0)
+        name = str(
+            t.get("short")
+            or t.get("name")
+            or ((spec or {}).get("short") if isinstance(spec, dict) else "")
+            or ((spec or {}).get("name") if isinstance(spec, dict) else "")
+            or ""
+        ).strip()
+        rem_txt = f" · 剩{lr}回" if 0 < lr < 900 else ""
+        if known and target > 0:
+            lbl = name or f"心愿#{tid}"
+            text = f"{lbl} {prog}/{target}{rem_txt}"
+            done = prog >= target
+        else:
+            text = f"心愿任务 #{tid} · 进度 {prog}{rem_txt}"
+            done = False
+        tasks_out.append({
+            "id": tid,
+            "known": known,
+            "progress": prog,
+            "target": target if target > 0 else None,
+            "left_round": lr,
+            "done": done,
+            "text": text,
+        })
+
+    cid = int(state.get("main_char_id") or 0)
+    guide = _lookup_wish_guide_hud(cid)
+    guide_triggered = False
+    if isinstance(guide, dict):
+        t_views = [str(v).strip().lower() for v in (guide.get("trigger_views") or []) if str(v).strip()]
+        if t_views:
+            cur_views = [str(v).strip().lower() for v in (state.get("active_ui_views") or ())]
+            for cv in cur_views:
+                if any(cv == tv or cv.endswith("/" + tv) or tv in cv for tv in t_views):
+                    guide_triggered = True
+                    break
+
+    return {
+        "tasks": tasks_out,
+        "guide": guide,
+        "guide_triggered": guide_triggered,
+    }
+
+
+def _build_wish_status_specs(state: Optional[dict]) -> list[dict]:
+    """
+    将活跃心愿任务（含未知 task_cfg_id 优雅降级）或命中 trigger_views 的攻略卡转为 1 枚轻量中性灰蓝角标。
+    无活跃心愿且未命中攻略视图时返回 []（零干扰、零漂移）。
+    """
+    summary = build_wish_status_summary(state)
+    tasks = summary.get("tasks") or []
+    guide = summary.get("guide")
+    guide_triggered = bool(summary.get("guide_triggered"))
+    if not tasks and not (guide_triggered and isinstance(guide, dict)):
+        return []
+
+    if guide_triggered and isinstance(guide, dict):
+        g_name = str(guide.get("wish_name") or "心愿攻略").strip()[:10]
+        g_txt = str(guide.get("short") or guide.get("headline") or "").strip()[:48]
+        if g_txt:
+            return [{
+                "left": f"🎯 {g_name}",
+                "right": html.escape(g_txt),
+                "rx": 0.145,
+                "ry": 0.135,
+                "anchor": "left_center",
+                "style": "unknown",
+                "tail": False,
+                "font_scale": 0.88,
+                "wish_status": True,
+            }]
+
+    first_t = tasks[0]
+    more_sfx = f" (+{len(tasks) - 1})" if len(tasks) > 1 else ""
+    left_lbl = "🎯 心愿进度" if first_t["known"] else "🎯 未知心愿"
+    return [{
+        "left": left_lbl,
+        "right": html.escape(f"{first_t['text']}{more_sfx}"),
+        "rx": 0.145,
+        "ry": 0.135,
+        "anchor": "left_center",
+        "style": "unknown",
+        "tail": False,
+        "font_scale": 0.88,
+        "wish_status": True,
+    }]
+
+
 def _is_weekday_shop_refresh_eve(state: Optional[dict]) -> bool:
     """
     判定当前平日是否为次日商店刷新的最后清仓窗口：
@@ -2691,7 +2867,9 @@ def _is_weekday_shop_refresh_eve(state: Optional[dict]) -> bool:
         tid = int(gt.get("id", 0) or 0)
         target = int(gt.get("target", gt.get("target_gold", 0)) or 0)
         deadline_r = int(gt.get("deadline_round", 31) or 31)
-        if (tid == 116 or target >= 650) and exp_r == (deadline_r - 1):
+        rmode = str(gt.get("reward_mode") or "").strip().lower()
+        is_ryu_650 = (tid == 116) or (rmode == "ryuguji_free_shop_refresh") or (tid in (0, 113, 114, 115) and target >= 650)
+        if is_ryu_650 and exp_r == (deadline_r - 1):
             gold_now = max(0, int(state.get("gold", 0) or 0))
             if gold_now >= target:
                 return True
@@ -3113,6 +3291,9 @@ def _build_badges_ycjm01(ctx: dict) -> tuple[list[dict], str]:
 
     if show_shop:
         specs.extend(shop_specs_01)
+    wish_specs_01 = _build_wish_status_specs(state)
+    if wish_specs_01:
+        specs.extend(wish_specs_01)
     if show_train:
         if wd_out_wk and wd_out_best:
             out_ev_d = _wk_display_ev(wd_out_wk, float(wd_out_wk.get("best_ev", 0.0)), wd_out_wk.get("net_best_ev"))
@@ -3760,8 +3941,30 @@ def _build_badges_story_choice(ctx: dict) -> tuple[list[dict], str]:
                     "tail": True,
                     "font_scale": 0.92,
                 })
-    # 剧情选项页已由按钮正上方贴纸直接给出各选项 EV/收益，不再在顶栏重复挂老旧横幅
-    # （未知事件无贴纸时返回空串自然整组隐藏，不再弹出过期的『属性/技能优先』兜底条）
+    # 剧情选项页已由按钮正上方贴纸直接给出各选项 EV/收益，不再在顶栏重复挂老旧横幅；
+    # 对未收录的 910xxxx/91xxxx 心愿剧情分支给出客观冷静的优雅降级提示（不编造假 EV，若有 wish_guides 则顺手附短口诀）。
+    if not specs:
+        ev_id_s = adv.get("ev_id")
+        is_unk_wish = bool(adv.get("is_unknown_char_wish")) or _is_char_wish_event_id_hud(ev_id_s)
+        if is_unk_wish:
+            wg = adv.get("wish_guide")
+            if not isinstance(wg, dict):
+                wg = _lookup_wish_guide_hud((ctx.get("state") or {}).get("main_char_id"))
+            wg_short = str((wg or {}).get("short") or (wg or {}).get("headline") or "").strip()[:36]
+            right_txt = f"选后自动记住 · {wg_short}" if wg_short else "选后自动记住"
+            specs.append({
+                "left": "未收录心愿分支",
+                "right": html.escape(right_txt),
+                "rx": 0.500,
+                "ry": 0.145,
+                "anchor": "center",
+                "style": "unknown",
+                "tail": False,
+                "font_scale": 0.92,
+                "wish_unknown_branch": True,
+            })
+            trough_txt = f"未收录心愿分支｜{html.escape(right_txt)}"
+            return specs, trough_txt
     return specs, ""
 
 
@@ -4094,6 +4297,9 @@ def _build_badges_weekend_main(ctx: dict) -> tuple[list[dict], str]:
                 "style": "best",
                 "tail": True,
             })
+    wish_specs_wk = _build_wish_status_specs(state)
+    if wish_specs_wk:
+        specs.extend(wish_specs_wk)
     return specs, _format_weekend_trough(wk, catalog=ctx["catalog"], state=ctx["state"])
 
 
@@ -4118,7 +4324,15 @@ def _build_badges_weekend_map(ctx: dict) -> tuple[list[dict], str]:
     w_keys = ((10, 104), (10, 105), (8, 19), (8, 20)) if is_blz_map else ((8, 19), (8, 20), (10, 104), (10, 105))
     w_opts = [(k, act_ev_map[k]) for k in w_keys if k in act_ev_map]
     if w_opts:
-        bk, bv = max(w_opts, key=lambda x: x[1]["total_ev"])
+        best_act_wm = tuple(wk.get("best_act") or ())
+        best_is_heavy_wm = bool(len(best_act_wm) >= 2 and int(best_act_wm[0]) in (8, 10) and int(best_act_wm[1]) in (20, 105))
+        bk, bv = max(
+            w_opts,
+            key=lambda x: (
+                round(float(x[1]["total_ev"]), 1),
+                1 if (tuple(x[0]) == best_act_wm or (best_is_heavy_wm and x[0][1] in (20, 105))) else 0,
+            ),
+        )
         gwo_map = bv.get("gamble_work_option")
         if gwo_map and bk[1] in (20, 105):
             w_map_lbl = "先清槽赌·中重/未中轻" if gwo_map.get("clear_arashi_slots_first") else "先赌饮料·中重/未中轻"
@@ -4611,7 +4825,16 @@ def _build_badges_weekend_restaurant(ctx: dict) -> tuple[list[dict], str]:
             )
             rs_cands.append(("heavy", h_lbl, _wk_display_ev(wk, vh["total_ev"], vh.get("net_total_ev")), vh.get("sat_ev")))
             break
-    rs_cands.sort(key=lambda x: x[2], reverse=True)
+    best_is_heavy_rs = bool(
+        best_act and len(best_act) >= 2 and int(best_act[0]) in (8, 10) and int(best_act[1]) in (20, 105)
+    )
+    rs_cands.sort(
+        key=lambda x: (
+            round(float(x[2]), 1),
+            1 if (best_is_heavy_rs and x[0] == "heavy") else 0,
+        ),
+        reverse=True,
+    )
     for r_i, (rk_k, rk_lbl, rk_ev, rk_sat_ev) in enumerate(rs_cands[:2]):
         rc = rs_a.get(rk_k)
         if not rc:

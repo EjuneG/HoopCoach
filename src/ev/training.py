@@ -25,6 +25,7 @@ from .primitives import (
     calc_raw_cap_headroom,
     calc_train_cap_proximity_mult,
     calc_train_fail_penalty,
+    calc_wish_accumulate_action_bonus,
     get_blizzard_onsen_r25_ps_req,
     get_days_until_shop_refresh,
     get_remaining_trains,
@@ -1047,6 +1048,22 @@ def score_single_training_cmd(cmd: dict, state: dict, strategy: dict, turn_ctx: 
                             reasons.append(f"保周末打工体-{fri_work_risk:.0f}")
                             if fri_work_risk >= 10.0:
                                 hud_tags.append(f"保打工体-{fri_work_risk:.0f}")
+
+    # 通用 accumulate 心愿任务推力（无活跃已知任务时 O(1) 内联短路，严守 0 漂移与零额外函数调用）
+    if state.get("active_wish_tasks"):
+        wish_acc_bonus, wish_acc_tags = calc_wish_accumulate_action_bonus(
+            state,
+            "train",
+            stat_gains=cmd.get("gains") or {},
+            teammate_cnt=len(cmd.get("mate_ids") or ()),
+            action_count=1,
+        )
+        if wish_acc_bonus > 0.0:
+            score += wish_acc_bonus
+            pre_ps_score += wish_acc_bonus
+            for wt in wish_acc_tags:
+                reasons.append(wt)
+                hud_tags.append(wt)
 
     raw_zero_fail_score = round(score, 1)
     non_ps_score = pre_ps_score

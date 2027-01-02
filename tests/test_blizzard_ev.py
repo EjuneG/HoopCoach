@@ -12549,6 +12549,135 @@ class TestBlizzardV3HighLvAndExactHeatDP(unittest.TestCase):
         self.assertFalse(res_rem2["can_reach_great"], f"rem_heat_turns==2 且 T=-1°C 最多+5°C 物理不可达 +5°C: {res_rem2}")
         self.assertEqual(res_rem2["reserve_heat_ev"], 0.0)
 
+    def test_r48_final_clearance_milk_store_mult_and_auto_strategy_consistency(self):
+        """31200 牧场牛奶在终局清仓须吃商店流乘区与岚山补货加成，且 auto 策略与 R48/R49 排单完全一致。"""
+        import coach_catalogs
+        from ev.shop_core import eval_final_clearance_stamina_stat_item
+
+        st = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=48,
+            round=31,
+            gold=288,
+            ps=64,
+            max_ps=115,
+            main_char_id=1007,
+            teammate_char_ids=[1011, 1019, 1041, 1045],
+            char_talents={
+                1011: {101101: 5, 10111: 1, 10112: 1},
+                1019: {101901: 5, 10191: 1, 10192: 1},
+                1041: {104101: 7, 10411: 1, 10412: 1},
+            },
+            store_ppa={0: 28, 1: 28, 2: 61, 3: 61, 4: 61, 5: 61},
+            props={101: 1827, 102: 2408, 103: 2048, 104: 1577, 105: 2602, 106: 1687},
+            prop_max={101: 3113, 102: 3005, 103: 2487, 104: 2515, 105: 2780, 106: 2395},
+            item_restock_tbl={31039: 1, 31216: 1, 31027: 2},
+            last_store_buy_item_id=31027,
+            store_items=[
+                {"id": 31200, "num": 1, "price": 40, "orig_price": 70, "restock_item_effect_percent": 0},
+                {"id": 31011, "num": 2, "price": 30, "orig_price": 50, "restock_item_effect_percent": 0},
+                {"id": 31027, "num": 1, "price": 30, "orig_price": 50, "restock_item_effect_percent": 50},
+                {"id": 31031, "num": 2, "price": 30, "orig_price": 50, "restock_item_effect_percent": 0},
+                {"id": 31073, "num": 1, "price": 30, "orig_price": 50, "restock_item_effect_percent": 0},
+            ],
+        )
+        auto_strat = coach_catalogs.load_strategy("auto")
+        store_strat = ev.resolve_turn_strategy(auto_strat, st)
+        train_strat = coach_catalogs.load_strategy("training_flow")
+
+        # 1. 牧场牛奶在商店流下 EV 必须高于训练流，且吃岚山补货加成
+        milk_train = eval_final_clearance_stamina_stat_item(31200, st, train_strat, st["props"], cnt=1)
+        milk_store_0 = eval_final_clearance_stamina_stat_item(31200, st, store_strat, st["props"], cnt=1)
+        milk_store_25 = eval_final_clearance_stamina_stat_item(
+            31200, st, store_strat, st["props"], cnt=1, restock_pct_override=25
+        )
+        self.assertGreater(milk_store_0["ev"], milk_train["ev"] * 1.4)
+        self.assertGreater(milk_store_25["ev"], milk_store_0["ev"])
+        self.assertGreater(milk_store_25["real_gain"], milk_store_0["real_gain"])
+
+        # 2. plan_final_match_shop_clearance 对未解析 auto 与已解析 store_flow 输出完全一致的顺序与 EV
+        clr_auto = ev.plan_final_match_shop_clearance(st, auto_strat, avail_gold=288)
+        clr_store = ev.plan_final_match_shop_clearance(st, store_strat, avail_gold=288)
+        ids_auto = [int(x["id"]) for x in clr_auto["items"]]
+        ids_store = [int(x["id"]) for x in clr_store["items"]]
+        self.assertEqual(ids_auto, ids_store)
+        self.assertEqual(clr_auto["ev"], clr_store["ev"])
+        self.assertEqual(ids_auto[0], 31027)
+        self.assertLess(ids_auto.index(31200), ids_auto.index(31031))
+        self.assertLess(ids_auto.index(31200), ids_auto.index(31011))
+
+    def test_r48_final_weekend_tie_prefers_heavy_work_and_badges_sync(self):
+        """R48 末周无后续训练且轻/重打工清仓 EV 打平时，主推重打工且地图/食堂角标同步高亮重打工。"""
+        import coach_catalogs
+        import hud_badges
+
+        st = _make_blizzard_state(
+            chapter_cfg_id=6,
+            exp_round=48,
+            round=31,
+            gold=188,
+            ps=64,
+            max_ps=115,
+            main_char_id=1007,
+            teammate_char_ids=[1011, 1019, 1041, 1045],
+            char_talents={
+                1011: {101101: 5, 10111: 1, 10112: 1},
+                1019: {101901: 5, 10191: 1, 10192: 1},
+                1041: {104101: 7, 10411: 1, 10412: 1},
+            },
+            store_ppa={0: 28, 1: 28, 2: 61, 3: 61, 4: 61, 5: 61},
+            props={101: 1827, 102: 2408, 103: 2048, 104: 1577, 105: 2602, 106: 1687},
+            prop_max={101: 3113, 102: 3005, 103: 2487, 104: 2515, 105: 2780, 106: 2395},
+            item_restock_tbl={31039: 1, 31216: 1, 31027: 2},
+            last_store_buy_item_id=31027,
+            store_feature_open=True,
+            store_items=[
+                {"id": 31200, "num": 1, "price": 40, "orig_price": 70, "restock_item_effect_percent": 0},
+                {"id": 31011, "num": 2, "price": 30, "orig_price": 50, "restock_item_effect_percent": 0},
+                {"id": 31027, "num": 1, "price": 30, "orig_price": 50, "restock_item_effect_percent": 50},
+                {"id": 31031, "num": 2, "price": 30, "orig_price": 50, "restock_item_effect_percent": 0},
+                {"id": 31073, "num": 1, "price": 30, "orig_price": 50, "restock_item_effect_percent": 0},
+            ],
+            gashapon_list=[],
+            minigame_list=[],
+        )
+        auto_strat = coach_catalogs.load_strategy("auto")
+        wk = ev.evaluate_weekend_and_shop(st, auto_strat)
+        self.assertEqual(wk["best_act"], (8, 20))
+        self.assertIn("重打工", wk["best_compact"])
+        self.assertEqual(
+            wk["act_ev_map"][(8, 20)]["total_ev"],
+            wk["act_ev_map"][(8, 19)]["total_ev"],
+        )
+
+        # 验证 weekend_map 与 restaurant_screen 角标同步高亮「重度打工」
+        hud_cfg = {"show_weekend": True, "show_shop": True, "show_second": True}
+        wm_specs, _ = hud_badges.build_badges_for_mode(
+            "weekend_map",
+            st,
+            hud_config=hud_cfg,
+            anchors=hud_badges.DEFAULT_HUD_ANCHORS,
+            strategy=auto_strat,
+            last_wk_adv=wk,
+            store_item_catalog=coach_catalogs.STORE_ITEM_CATALOG,
+            plan_final_match_shop_clearance_fn=ev.plan_final_match_shop_clearance,
+        )
+        best_wm = [s for s in wm_specs if s.get("style") == "best"]
+        self.assertTrue(best_wm and "重度打工" in str(best_wm[0].get("right") or ""), wm_specs)
+
+        rs_specs, _ = hud_badges.build_badges_for_mode(
+            "weekend_restaurant",
+            st,
+            hud_config=hud_cfg,
+            anchors=hud_badges.DEFAULT_HUD_ANCHORS,
+            strategy=auto_strat,
+            last_wk_adv=wk,
+            store_item_catalog=coach_catalogs.STORE_ITEM_CATALOG,
+            plan_final_match_shop_clearance_fn=ev.plan_final_match_shop_clearance,
+        )
+        best_rs = [s for s in rs_specs if s.get("style") == "best"]
+        self.assertTrue(best_rs and "重度打工" in str(best_rs[0].get("right") or ""), rs_specs)
+
 
 if __name__ == "__main__":
     unittest.main()

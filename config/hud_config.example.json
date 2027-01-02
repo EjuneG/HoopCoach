@@ -11,8 +11,10 @@
   "minimize_to_tray": true,
   "crowd_dict_enabled": false,
   "crowd_dict_prompted": false,
+  "crowd_dict_settings_card_dismissed": false,
   "crowd_dict_pull_enabled": true,
   "crowd_dict_install_salt": "",
+  "store_visual_ocr_enabled": true,
   "hud_positions": {},
   "recommendations": {
     "train": true,

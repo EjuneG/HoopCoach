@@ -486,18 +486,27 @@ class TestCrowdDictHygieneGates(unittest.TestCase):
         st_clean = _make_clean_state()
         cd.append_crowd_event(st_clean, {
             "type": "gasha_buy_diff",
-            "cfg_id": 30055,
+            "cfg_id": 35502,
             "atomic_clean": True,
             "mates": 2,
             "price": 80,
             "props_before": {101: 400},
             "props_after": {101: 460},
             "prop_max_after": {101: 1600},
+            "ps_max_confirmed": True,
+            "ps_cap_before": 130,
+            "ps_cap_after": 110,
         })
         self.assertEqual(self.obs.drain_state_events(st_clean, hud_config=self.cfg_on), 1)
-        g_unk = self.obs.peek_queue()[-1]
-        self.assertEqual(g_unk["obs_kind"], "unknown_id")
-        self.assertEqual(g_unk["clean_grade"], "info_only")
+        g_sv = self.obs.peek_queue()[-1]
+        self.assertEqual(g_sv["obs_kind"], "gasha_diff")
+        self.assertEqual(g_sv["clean_grade"], "silver")
+        self.assertEqual(g_sv["payload"]["mates"], 2)
+        self.assertEqual(g_sv["payload"]["max_ps_delta"], -20)
+        self.assertIs(g_sv["payload"]["clean_stat"], False)
+        self.assertIs(g_sv["payload"]["clean_ps"], False)
+        self.assertNotIn("base_lo", g_sv["payload"])
+        self.assertNotIn("inferred_mode", g_sv["payload"])
 
         # 2) 纯净雪原扭蛋差分（mates=0, 无先斗/天赋, gasha_ppa[2]=25, eff66_s2=12 不参与扭蛋）
         # 先验证连抽过期池 gasha_pool_stale=True 时：已知扭蛋 0 误报，未知扭蛋降级 unknown_id (info_only)
@@ -1597,8 +1606,20 @@ class TestCrowdDictV11Hardening(unittest.TestCase):
         client.get_candidates = fake_get_candidates  # type: ignore[method-assign]
         merged, err = client.get_all_candidates(days=14)
         self.assertEqual(err, "")
-        self.assertEqual(seen_kinds, ["store_diff", "store_ocr", "gasha_ocr", "gasha_diff", "unknown_id"])
-        self.assertEqual(len(merged["candidates"]), 5)
+        self.assertEqual(
+            seen_kinds,
+            [
+                "store_diff",
+                "store_ocr",
+                "gasha_ocr",
+                "gasha_diff",
+                "gasha_card",
+                "event_branch_diff",
+                "wish_task_obs",
+                "unknown_id",
+            ],
+        )
+        self.assertEqual(len(merged["candidates"]), 8)
         self.assertEqual(merged["truncated_kinds"], ["unknown_id"])
 
 
@@ -2397,6 +2418,161 @@ class TestCrowdDictV2DataPackAndGashaSpecs(unittest.TestCase):
             },
         })
         self.assertIsNone(bad_wt)
+
+    def test_knife2_store_id_guard_gasha_card_and_silver_max_ps_delta(self) -> None:
+        """刀 2：商店异常小 ID/大 ID 区间守卫、gasha_card 四重硬闸与紫泡剥离、silver 档 max_ps_delta 推导与纯数字事件/心愿采集。"""
+        obs = cd.CrowdDictObserver()
+        cfg_on = {
+            "crowd_dict_enabled": True,
+            "crowd_dict_install_salt": "abcd1234abcd1234",
+        }
+        st = _make_clean_state()
+
+        # 1) 商店异常小 ID (1/2/3/5/9/41) 与异常大 ID (104101..104107) 在 shelf/buy_diff/store_ocr 全部静默拦截
+        for bad_iid in (1, 2, 3, 5, 9, 41, 104101, 104107):
+            self.assertFalse(cd.is_valid_store_item_id_for_crowd(bad_iid, "blizzard"))
+            cd.append_crowd_event(st, {"type": "store_shelf", "item_id": bad_iid, "price": 50})
+            cd.append_crowd_event(st, {
+                "type": "store_buy_diff",
+                "item_id": bad_iid,
+                "atomic_clean": True,
+                "props_before": {101: 400},
+                "props_after": {101: 430},
+                "prop_max_after": {101: 1600},
+            })
+            cd.append_crowd_event(st, {
+                "type": "store_ocr",
+                "item_id": bad_iid,
+                "name": "异常串场道具",
+                "cat": "stat",
+                "mode": "single",
+                "gain": 30,
+                "confidence": 0.95,
+            })
+        self.assertEqual(obs.drain_state_events(st, hud_config=cfg_on), 0)
+        self.assertTrue(cd.is_valid_store_item_id_for_crowd(31299, "blizzard"))
+        self.assertTrue(cd.is_valid_store_item_id_for_crowd(400105, "blizzard"))
+        self.assertTrue(cd.is_valid_store_item_id_for_crowd(1005, "ch5"))
+        self.assertFalse(cd.is_valid_store_item_id_for_crowd(41, "ch5"))
+
+        # 2) gasha_card 四重硬闸：缺 foreground_verified 丢弃；带雪原紫泡文本防御性剥离后干净入队
+        cd.append_crowd_event(st, {
+            "type": "gasha_card",
+            "cfg_id": 30308,
+            "price": 100,
+            "tier_color": "gold",
+            "card_title": "以寒淬骨+",
+            "card_desc": "体能、意识各+105 [+63]，本局精力上限-20",
+            "foreground_verified": False,
+        })
+        self.assertEqual(obs.drain_state_events(st, hud_config=cfg_on), 0)
+
+        cd.append_crowd_event(st, {
+            "type": "gasha_card",
+            "cfg_id": 30308,
+            "price": 100,
+            "trans_id_list": [30308, 30320, 30332],
+            "tier_color": "gold",
+            "card_title": "以寒淬骨+",
+            "card_desc": "体能、意识各+105\n[十63]，本局精力上限-20",
+            "confidence": 0.92,
+            "foreground_verified": True,
+            "ui_anchor_verified": True,
+            "price_aligned": True,
+            "inferred_spec": {"stats": [104, 106], "per_stat_gain": 105, "ps_cap_delta": -20},
+        })
+        self.assertEqual(obs.drain_state_events(st, hud_config=cfg_on), 1)
+        gc_it = obs.peek_queue()[-1]
+        self.assertEqual(gc_it["obs_kind"], "gasha_card")
+        self.assertEqual(gc_it["payload"]["card_desc"], "体能、意识各+105，本局精力上限-20")
+        self.assertEqual(gc_it["payload"]["per_stat_gain"], 105)
+        self.assertEqual(gc_it["payload"]["stats"], [104, 106])
+        self.assertEqual(gc_it["payload"]["ps_cap_delta"], -20)
+        self.assertNotIn("gain", gc_it["payload"])
+
+        # 3) gasha_diff (silver)：直接传 max_ps_delta vs ps_max_confirmed=False 不误采
+        cd.append_crowd_event(st, {
+            "type": "gasha_buy_diff",
+            "cfg_id": 30308,
+            "atomic_clean": True,
+            "mates": 1,
+            "price": 100,
+            "trans_id_list": [30308, 30320, 30332],
+            "max_ps_delta": -20,
+            "ps_max_confirmed": True,
+            "props_before": {104: 400, 106: 400, 101: 400},
+            "props_after": {104: 505, 106: 505, 101: 415},
+            "prop_max_after": {104: 1600, 106: 1600, 101: 1600},
+        })
+        self.assertEqual(obs.drain_state_events(st, hud_config=cfg_on), 1)
+        sv_it = obs.peek_queue()[-1]
+        self.assertEqual(sv_it["obs_kind"], "gasha_diff")
+        self.assertEqual(sv_it["clean_grade"], "silver")
+        self.assertEqual(sv_it["payload"]["max_ps_delta"], -20)
+        self.assertIs(sv_it["payload"]["clean_stat"], False)
+        self.assertNotIn("base_lo", sv_it["payload"])
+
+        # ps_max_confirmed=False 时不得推导 max_ps_delta
+        cd.append_crowd_event(st, {
+            "type": "gasha_buy_diff",
+            "cfg_id": 30320,
+            "atomic_clean": True,
+            "mates": 1,
+            "price": 100,
+            "ps_max_confirmed": False,
+            "ps_cap_before": 130,
+            "ps_cap_after": 110,
+            "states_added": [99001],
+        })
+        self.assertEqual(obs.drain_state_events(st, hud_config=cfg_on), 1)
+        sv_unconf = obs.peek_queue()[-1]
+        self.assertNotIn("max_ps_delta", sv_unconf["payload"])
+        self.assertEqual(sv_unconf["payload"]["states_added"], [99001])
+
+        # 4) 纯数字 event_branch_diff 与 wish_task_obs 旁路采集事件可正常入队通过白名单
+        cd.append_crowd_event(st, {
+            "type": "event_branch_diff",
+            "event_id": 910888,
+            "branch_idx": 2,
+            "main_char_id": 1041,
+            "ps_delta": 20,
+            "gold_delta": 40,
+            "prop_deltas": {104: 15},
+            "atomic_clean": True,
+        })
+        cd.append_crowd_event(st, {
+            "type": "wish_task_obs",
+            "task_cfg_id": 189,
+            "obs_phase": "completed",
+            "main_char_id": 1030,
+            "progress_before": 450,
+            "progress_after": 500,
+            "inferred_kind": "gold_hold",
+            "reward_ps_delta": 15,
+        })
+        self.assertEqual(obs.drain_state_events(st, hud_config=cfg_on), 2)
+        kinds_tail = [x["obs_kind"] for x in obs.peek_queue()[-2:]]
+        self.assertEqual(kinds_tail, ["event_branch_diff", "wish_task_obs"])
+
+        # 5) 静态 event_choices.json 已收录的 (event_id=40, branch_idx=1) 必须被硬锁跳过；
+        #    gasha_card 缺省 ui_anchor_verified / price_aligned 必须 fail-closed 拒收
+        cd.append_crowd_event(st, {
+            "type": "event_branch_diff",
+            "event_id": 40,
+            "branch_idx": 1,
+            "ps_delta": 10,
+            "atomic_clean": True,
+        })
+        cd.append_crowd_event(st, {
+            "type": "gasha_card",
+            "cfg_id": 30308,
+            "price": 100,
+            "tier_color": "gold",
+            "card_title": "以寒淬骨+",
+            "card_desc": "体能、意识各+105，本局精力上限-20",
+            "foreground_verified": True,
+        })
+        self.assertEqual(obs.drain_state_events(st, hud_config=cfg_on), 0)
 
 
 if __name__ == "__main__":

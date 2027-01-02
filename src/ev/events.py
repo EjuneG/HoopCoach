@@ -10,6 +10,7 @@ import math
 import re
 from typing import Optional
 
+import crowd_dict
 from coach_catalogs import (
     BLIZZARD_LAMP_EQUIP_ID,
     NON_CRIT_EQUIPMENT_IDS,
@@ -33,6 +34,7 @@ from .primitives import (
     calc_stat_gain_ev,
     estimate_shop_window_stamina_room,
     eval_bank_extended_stamina_potential,
+    get_active_gold_hold_task,
     get_days_until_shop_refresh,
     get_remaining_trains,
     get_store_item_meta,
@@ -160,8 +162,46 @@ def classify_shared_story_event(ev_id: str, ev_name: str, state: dict = None) ->
     return None
 
 
+def _normalize_crowd_event_branches(raw_entry: Optional[dict]) -> dict:
+    """将 crowd_dict event_choices（verified_overrides / overlay）条目规整为 infer_event_branches 兼容字典。"""
+    if not isinstance(raw_entry, dict):
+        return {}
+    raw_branches = raw_entry.get("branches")
+    if not isinstance(raw_branches, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for bk, bv in raw_branches.items():
+        if not isinstance(bv, dict):
+            continue
+        b_key = str(bk).strip()
+        if not b_key.isdigit():
+            continue
+        props_clean = {}
+        for pk, pv in (bv.get("props") or {}).items():
+            if str(pk).isdigit() and int(pv or 0) != 0:
+                props_clean[str(int(pk))] = int(pv)
+        max_props_clean = {}
+        for mk, mv in (bv.get("max_props") or {}).items():
+            if str(mk).isdigit() and int(mv or 0) != 0:
+                max_props_clean[str(int(mk))] = int(mv)
+        norm: dict = {
+            "count": 1,
+            "effect_id": None,
+            "ps": int(bv.get("ps", 0) or 0),
+            "coins": int(bv.get("coins", 0) or 0),
+            "props": props_clean,
+            "max_props": max_props_clean,
+            "_from_crowd_overlay": True,
+        }
+        lbl = str(bv.get("label") or "").strip()
+        if lbl:
+            norm["label"] = lbl
+        out[b_key] = norm
+    return out
+
+
 def infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict = None) -> dict:
-    """获取或按通用模板 / 事件 ID 段 / 实时白底胶囊 OCR 自动推导事件各选项的基础属性/精力/金币/上限收益结构。"""
+    """获取或按通用模板 / 事件 ID 段 / 实时白底胶囊 OCR / crowd_dict 词典自动推导事件各选项的基础属性/精力/金币/上限收益结构。"""
     eid_num = int(ev_id) if str(ev_id).isdigit() else 0
 
     # 优先采用当次高置信实拍白底胶囊 OCR 结果（可精准反映本号球星卡升级档位与任意新卡排布/反序）
@@ -176,6 +216,31 @@ def infer_event_branches(ev_id: str, ev_name: str, event_db: dict, state: dict =
         return {str(k): dict(v) for k, v in sv_ocr["branches"].items() if isinstance(v, dict)}
 
     existing = json.loads(json.dumps(event_db.get(str(ev_id), {}).get("branches", {})))
+
+    # 消费 crowd_dict 缓存中的 event_choices，严格保证四层优先级：
+    # verified_overrides > 静态 data/event_choices.json > 云端 overlay.event_choices > 本地 event_choices.local.json
+    if eid_num > 0:
+        try:
+            ov_ev = crowd_dict.lookup_overlay_event_choice(eid_num)
+            if isinstance(ov_ev, dict):
+                ov_branches = _normalize_crowd_event_branches(ov_ev)
+                for bk, bv in ov_branches.items():
+                    br_num = int(bk) if str(bk).isdigit() else None
+                    if bk not in existing or (
+                        br_num is not None and not crowd_dict.is_known_static_event_choice(eid_num, br_num)
+                    ):
+                        existing[bk] = bv
+        except Exception:
+            pass
+        try:
+            vo_ev = crowd_dict.lookup_verified_override("event_choices", eid_num)
+            if isinstance(vo_ev, dict):
+                vo_branches = _normalize_crowd_event_branches(vo_ev)
+                for bk, bv in vo_branches.items():
+                    existing[bk] = bv
+        except Exception:
+            pass
+
     shared_kind = classify_shared_story_event(str(ev_id), ev_name, state=state)
 
     if shared_kind == "camp_r10":
@@ -1271,10 +1336,10 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
     # 使用全局统一的精力边际价值标尺（低体高溢价、海滩周提权、高体防溢出）
     ps_unit_ev = get_stamina_unit_ev(ps_eval_state, ps_override=ps, strategy=strategy)
 
-    # 龙宫寺心愿攒钱挑战 (task 113~116: 200/350/500/650金，固定于 R31 第5周周三验收) 激活且未达标时：
+    # 攒钱心愿任务（龙宫寺 113..116 或任意 wish_tasks kind=='gold_hold'）激活且未达标时：
     # 卡片事件(+10精力)与日常回体享有额外续航溢价，避免周末被迫寝室休息而丢掉打工位；直接给金币也按高折现计价
     # 雪原低强化期（is_blizzard_wish_gated）关闭未解锁心愿的 R1~R3 提前透支
-    _gt_ev = state.get("active_gold_task") or {}
+    _gt_ev = get_active_gold_hold_task(state) or {}
     _er_ev = int(state.get("exp_round", 1) or 1)
     _gold_ev = float(state.get("gold", 0) or 0)
     _gt_deadline = int(_gt_ev.get("deadline_round", 31) or 31)
@@ -1282,7 +1347,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         (
             _gt_ev.get("status") == 1
             and _er_ev <= _gt_deadline
-            and _gold_ev < float(_gt_ev.get("target", 650))
+            and _gold_ev < float(_gt_ev.get("target", _gt_ev.get("target_gold", 650)) or 650)
         )
         or (int(state.get("main_char_id") or 0) == 1002 and _er_ev <= 3 and not is_blizzard_wish_gated(state))
     )
@@ -1623,6 +1688,17 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
 
     # 仅当至少有 2 个可比分支（或单分支有明确非零 EV）时输出 EV 排序榜单
     has_meaningful_ev = len(scored_options) >= 2 or (len(scored_options) == 1 and scored_options[0]["ev"] > 0)
+    shared_kind_ev = classify_shared_story_event(str(ev_id), ev_name, state=state)
+    is_unknown_char_wish = bool(shared_kind_ev == "char_wish" and not has_meaningful_ev)
+    wish_guide_entry: Optional[dict] = None
+    main_cid_ev = int((state or {}).get("main_char_id") or 0)
+    if main_cid_ev > 0 and shared_kind_ev == "char_wish":
+        try:
+            wg = crowd_dict.lookup_overlay_wish_guide(main_cid_ev)
+            if isinstance(wg, dict):
+                wish_guide_entry = wg
+        except Exception:
+            wish_guide_entry = None
     opt_lines = []
 
     if has_meaningful_ev:
@@ -1648,6 +1724,14 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
             )
         else:
             recommended_choice = f"👑 推荐点【{best['title']}】(EV: {best['ev']:.1f}) — {best['effects']}"
+    elif is_unknown_char_wish:
+        for item in scored_options:
+            opt_lines.append(f"• {item['title']}：{item['effects']}")
+        wg_hint = str((wish_guide_entry or {}).get("headline") or (wish_guide_entry or {}).get("short") or "").strip()
+        if wg_hint:
+            recommended_choice = f"ℹ️ 未收录心愿分支（选后自动记住）\n   └ 攻略参考：{wg_hint}"
+        else:
+            recommended_choice = "ℹ️ 未收录心愿分支（选后自动记住），当前暂不编造分支 EV。"
     else:
         for item in scored_options:
             opt_lines.append(f"• {item['title']}：{item['effects']}")
@@ -1675,7 +1759,7 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
     )
     ocr_layout_key = str(sv_ocr.get("layout_key") or "").strip() if ocr_active else ""
 
-    return {
+    res_story: dict = {
         "ev_id": ev_id,
         "ev_name": ev_name,
         "scored_options": scored_options if has_meaningful_ev else [],
@@ -1685,4 +1769,8 @@ def evaluate_story_event(ev_id: str, ev_name: str, state: dict, strategy: dict, 
         "lowest_two": lowest_two,
         "layout_key": ocr_layout_key,
         "visual_ocr_used": ocr_active,
+        "is_unknown_char_wish": is_unknown_char_wish,
     }
+    if wish_guide_entry is not None:
+        res_story["wish_guide"] = wish_guide_entry
+    return res_story

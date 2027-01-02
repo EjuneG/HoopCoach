@@ -1920,8 +1920,10 @@ def get_default_hud_config() -> dict:
         "minimize_to_tray": True,
         "crowd_dict_enabled": False,
         "crowd_dict_prompted": False,
+        "crowd_dict_settings_card_dismissed": False,
         "crowd_dict_pull_enabled": True,
         "crowd_dict_install_salt": "",
+        "store_visual_ocr_enabled": True,
         "hud_positions": {},
         "recommendations": {key: True for key, *_ in HUD_RECOMMENDATION_SPECS},
         "focus": {
@@ -2034,12 +2036,16 @@ def _normalize_hud_config_dict(raw: Optional[dict]) -> dict:
         normalized["crowd_dict_enabled"] = bool(raw["crowd_dict_enabled"])
     if "crowd_dict_prompted" in raw:
         normalized["crowd_dict_prompted"] = bool(raw["crowd_dict_prompted"])
+    if "crowd_dict_settings_card_dismissed" in raw:
+        normalized["crowd_dict_settings_card_dismissed"] = bool(raw["crowd_dict_settings_card_dismissed"])
     if "crowd_dict_pull_enabled" in raw:
         normalized["crowd_dict_pull_enabled"] = bool(raw["crowd_dict_pull_enabled"])
     if "crowd_dict_install_salt" in raw:
         normalized["crowd_dict_install_salt"] = _normalize_crowd_dict_install_salt(
             raw.get("crowd_dict_install_salt")
         )
+    if "store_visual_ocr_enabled" in raw:
+        normalized["store_visual_ocr_enabled"] = bool(raw["store_visual_ocr_enabled"])
     if "hud_positions" in raw:
         normalized["hud_positions"] = normalize_hud_positions(raw.get("hud_positions"))
     recs = raw.get("recommendations", raw)

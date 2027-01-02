@@ -109,10 +109,17 @@ from hud_badges import (
     hit_test_weekend_outing_entry_click,
     layout_badge_row_positions,
     read_active_live_scan_hud_state,
+    register_hud_badge_callbacks,
     resolve_badge_markups,
     resolve_q_avatar_path,
     split_legacy_markup,
     truncate_badge_label,
+)
+register_hud_badge_callbacks(
+    get_overlay_store_items_fn=crowd_dict.get_overlay_store_items_map,
+    lookup_verified_override_fn=crowd_dict.lookup_verified_override,
+    lookup_overlay_wish_task_fn=crowd_dict.lookup_overlay_wish_task,
+    lookup_overlay_wish_guide_fn=crowd_dict.lookup_overlay_wish_guide,
 )
 from hud_controller_base import HUDControllerBase, HoldToDragController
 import profile_store
@@ -4911,77 +4918,76 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
     compute_store_shelf_signature = None  # type: ignore
     collect_unknown_buyable_store_items = None  # type: ignore
     try:
-        _svp_path = os.path.join(BASE_DIR, "src", "experimental", "store_visual_parser.py")
-        if os.path.isfile(_svp_path):
-            import importlib.util
+        import store_visual_parser as _svp_mod
 
-            _svp_spec = importlib.util.spec_from_file_location("_lqsn_exp_store_visual_parser", _svp_path)
-            _svp_mod = (
-                importlib.util.module_from_spec(_svp_spec)
-                if (_svp_spec is not None and _svp_spec.loader is not None)
-                else None
+        StoreDetailAutoCaptureController = _svp_mod.StoreDetailAutoCaptureController
+        _apply_store_detail_to_state = _svp_mod.apply_visual_store_detail_to_state
+        _collect_unk_store_items = _svp_mod.collect_unknown_buyable_store_items
+        _compute_store_shelf_sig = _svp_mod.compute_store_shelf_signature
+
+        apply_visual_store_detail_to_state = _apply_store_detail_to_state
+        compute_store_shelf_signature = _compute_store_shelf_sig
+        collect_unknown_buyable_store_items = _collect_unk_store_items
+
+        if hasattr(_svp_mod, "load_local_store_ocr_cache"):
+            try:
+                _cached_store_ocr = _svp_mod.load_local_store_ocr_cache()
+                if isinstance(_cached_store_ocr, dict) and _cached_store_ocr:
+                    _st_lmap = state.setdefault("blizzard_store_learned_map", {})
+                    _seeded_n = 0
+                    for _k_c, _v_c in _cached_store_ocr.items():
+                        if _k_c not in _st_lmap and isinstance(_v_c, dict):
+                            _st_lmap[_k_c] = dict(_v_c)
+                            _seeded_n += 1
+                    if _seeded_n > 0:
+                        print(f"📦 已加载本机商店 OCR 缓存 {_seeded_n} 条（静态表与公共词典优先）")
+            except Exception:
+                pass
+
+        def _is_linux_store_ocr_enabled() -> bool:
+            cfg_now = getattr(hud, "hud_config", None) if hud is not None else None
+            if isinstance(cfg_now, dict):
+                return bool(cfg_now.get("store_visual_ocr_enabled", True))
+            return True
+
+        def _is_linux_store_detail_pending(shelf_sig: tuple) -> bool:
+            if not _is_linux_store_ocr_enabled():
+                return False
+            if compute_active_hud_view_mode(state) != "store":
+                return False
+            if _compute_store_shelf_sig(state) != shelf_sig:
+                return False
+            unks, _ = _collect_unk_store_items(state.get("store_items") or [], state)
+            return bool(unks)
+
+        def _get_linux_store_parse_ctx(shelf_sig: tuple):
+            if _compute_store_shelf_sig(state) != shelf_sig:
+                return None
+            return (
+                [dict(x) for x in (state.get("store_items") or ()) if isinstance(x, dict)],
+                {
+                    "chapter_cfg_id": state.get("chapter_cfg_id"),
+                    "round": state.get("round"),
+                    "store_ppa": dict(state.get("store_ppa") or {}),
+                    "blizzard_store_learned_map": dict(state.get("blizzard_store_learned_map") or {}),
+                },
             )
-            if _svp_mod is not None and _svp_spec is not None and _svp_spec.loader is not None:
-                _svp_spec.loader.exec_module(_svp_mod)
-                StoreDetailAutoCaptureController = _svp_mod.StoreDetailAutoCaptureController
-                _apply_store_detail_to_state = _svp_mod.apply_visual_store_detail_to_state
-                _collect_unk_store_items = _svp_mod.collect_unknown_buyable_store_items
-                _compute_store_shelf_sig = _svp_mod.compute_store_shelf_signature
 
-                apply_visual_store_detail_to_state = _apply_store_detail_to_state
-                compute_store_shelf_signature = _compute_store_shelf_sig
-                collect_unknown_buyable_store_items = _collect_unk_store_items
+        def _on_linux_store_detail_resolved(shelf_sig: tuple, iid: int, learned_entry: dict, meta: dict) -> None:
+            with store_detail_ocr_lock:
+                pending_store_ocr_results.append((shelf_sig, int(iid), dict(learned_entry or {}), dict(meta or {})))
 
-                if hasattr(_svp_mod, "load_local_store_ocr_cache"):
-                    try:
-                        _cached_store_ocr = _svp_mod.load_local_store_ocr_cache()
-                        if isinstance(_cached_store_ocr, dict) and _cached_store_ocr:
-                            _st_lmap = state.setdefault("blizzard_store_learned_map", {})
-                            _seeded_n = 0
-                            for _k_c, _v_c in _cached_store_ocr.items():
-                                if _k_c not in _st_lmap and isinstance(_v_c, dict):
-                                    _st_lmap[_k_c] = dict(_v_c)
-                                    _seeded_n += 1
-                            if _seeded_n > 0:
-                                print(f"📦 已加载本机商店 OCR 缓存 {_seeded_n} 条（静态表与公共词典优先）")
-                    except Exception:
-                        pass
+        def _on_linux_store_detail_finished(shelf_sig: tuple, meta: dict) -> None:
+            with store_detail_ocr_lock:
+                pending_store_ocr_finished.append((shelf_sig, dict(meta or {})))
 
-                def _is_linux_store_detail_pending(shelf_sig: tuple) -> bool:
-                    if compute_active_hud_view_mode(state) != "store":
-                        return False
-                    if _compute_store_shelf_sig(state) != shelf_sig:
-                        return False
-                    unks, _ = _collect_unk_store_items(state.get("store_items") or [], state)
-                    return bool(unks)
-
-                def _get_linux_store_parse_ctx(shelf_sig: tuple):
-                    if _compute_store_shelf_sig(state) != shelf_sig:
-                        return None
-                    return (
-                        [dict(x) for x in (state.get("store_items") or ()) if isinstance(x, dict)],
-                        {
-                            "chapter_cfg_id": state.get("chapter_cfg_id"),
-                            "round": state.get("round"),
-                            "store_ppa": dict(state.get("store_ppa") or {}),
-                            "blizzard_store_learned_map": dict(state.get("blizzard_store_learned_map") or {}),
-                        },
-                    )
-
-                def _on_linux_store_detail_resolved(shelf_sig: tuple, iid: int, learned_entry: dict, meta: dict) -> None:
-                    with store_detail_ocr_lock:
-                        pending_store_ocr_results.append((shelf_sig, int(iid), dict(learned_entry or {}), dict(meta or {})))
-
-                def _on_linux_store_detail_finished(shelf_sig: tuple, meta: dict) -> None:
-                    with store_detail_ocr_lock:
-                        pending_store_ocr_finished.append((shelf_sig, dict(meta or {})))
-
-                store_detail_auto_capture = StoreDetailAutoCaptureController(
-                    is_still_pending=_is_linux_store_detail_pending,
-                    get_parse_context=_get_linux_store_parse_ctx,
-                    on_resolved=_on_linux_store_detail_resolved,
-                    on_finished=_on_linux_store_detail_finished,
-                )
+        store_detail_auto_capture = StoreDetailAutoCaptureController(
+            is_still_pending=_is_linux_store_detail_pending,
+            get_parse_context=_get_linux_store_parse_ctx,
+            on_resolved=_on_linux_store_detail_resolved,
+            on_finished=_on_linux_store_detail_finished,
+            is_enabled_fn=_is_linux_store_ocr_enabled,
+        )
     except Exception:
         store_detail_auto_capture = None
         apply_visual_store_detail_to_state = None  # type: ignore
@@ -5740,11 +5746,25 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                         hud.render_weekend_advice(state, wk_ocr)
             if blz_ocr_payloads and apply_visual_blizzard_unknown_gacha_to_state is not None:
                 blz_any_applied = False
+                blz_cards_emitted = 0
                 last_blz_meta: dict = {}
                 for p_sig_b, res_by_idx_b, meta_b in blz_ocr_payloads:
+                    if isinstance(meta_b, dict) and isinstance(meta_b.get("card_observations_by_idx"), dict):
+                        try:
+                            import gacha_visual_parser as _gvp_card
+
+                            blz_cards_emitted += _gvp_card.emit_visual_blizzard_gasha_card_observations(
+                                state,
+                                meta_b["card_observations_by_idx"],
+                                expected_pool_sig=p_sig_b,
+                            )
+                        except Exception:
+                            pass
                     if apply_visual_blizzard_unknown_gacha_to_state(state, res_by_idx_b, expected_pool_sig=p_sig_b):
                         blz_any_applied = True
                         last_blz_meta = meta_b or {}
+                if (blz_any_applied or blz_cards_emitted > 0) and hud and hasattr(hud, "_consume_crowd_events"):
+                    hud._consume_crowd_events(state)
                 if blz_any_applied:
                     scored_for_blz = (
                         _timed_score_training_turn(state, last_train_cmds, strategy)
@@ -5773,6 +5793,18 @@ def watch_live(strategy_name=None, auto_play=False, use_gui=True):
                 now_blz_log = time.monotonic()
                 for _p_sig_fin, meta_fin in blz_ocr_finished:
                     m_fin = meta_fin if isinstance(meta_fin, dict) else {}
+                    if isinstance(m_fin.get("card_observations_by_idx"), dict) and m_fin["card_observations_by_idx"]:
+                        try:
+                            import gacha_visual_parser as _gvp_card
+
+                            if _gvp_card.emit_visual_blizzard_gasha_card_observations(
+                                state,
+                                m_fin["card_observations_by_idx"],
+                                expected_pool_sig=_p_sig_fin,
+                            ) > 0 and hud and hasattr(hud, "_consume_crowd_events"):
+                                hud._consume_crowd_events(state)
+                        except Exception:
+                            pass
                     rsn_fin = str(m_fin.get("reason") or "")
                     if m_fin.get("all_resolved") or rsn_fin in ("", "no_target_slots", "cancelled"):
                         continue

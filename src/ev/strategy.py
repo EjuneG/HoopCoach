@@ -28,6 +28,7 @@ from .primitives import (
     calc_1200_marginal_weight,
     calc_raw_cap_headroom,
     calc_train_cap_proximity_mult,
+    get_active_gold_hold_task,
     get_chapter_cfg_id,
     get_remaining_trains,
     has_doumeki_in_lineup,
@@ -1221,7 +1222,9 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
     has_nogami = has_nogami_in_lineup(state)
 
     task_reserve = 0
-    gold_task = state.get("active_gold_task")
+    task_reserve_label = "650金任务"
+    gold_task = get_active_gold_hold_task(state)
+    is_bliz_res = is_blizzard_chapter(state)
     if (
         gold_task
         and gold_task.get("status") == 1
@@ -1229,15 +1232,23 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
     ):
         deadline_r = int(gold_task.get("deadline_round", 31) or 31)
         target = int(gold_task.get("target", gold_task.get("target_gold", 650)) or 650)
-        passive_match = sum(70 for mr in (8, 15, 29) if exp_r <= mr <= deadline_r)
-        passive_sat = sum(sat_allow for sr in (6, 13, 20, 27) if exp_r < sr <= deadline_r) if sat_allow > 0 else 0
+        tid_res = int(gold_task.get("id", 0) or 0)
+        is_ryuguji_res = (tid_res in (0, 113, 114, 115, 116)) or str(gold_task.get("reward_mode") or "").startswith("ryuguji")
+        if is_ryuguji_res and deadline_r <= 31:
+            match_rs: tuple[int, ...] = (8, 15, 29)
+            sat_rs: tuple[int, ...] = (6, 13, 20, 27)
+        else:
+            match_rs = (15, 29, 43) if is_bliz_res else (8, 15, 29, 36, 43)
+            sat_rs = (6, 13, 20, 27, 34, 41)
+            task_reserve_label = str(gold_task.get("name") or f"攒{target}金心愿")
+        passive_match = sum(70 for mr in match_rs if exp_r <= mr <= deadline_r)
+        passive_sat = sum(sat_allow for sr in sat_rs if exp_r < sr <= deadline_r) if sat_allow > 0 else 0
         # 与 keep_gold.py / 笔记底仓同源：R10 集训为三选一且绝大多数局面刚需 +30 体，严禁按固定 +30 金预支抵扣底仓
         task_reserve = max(0, target - passive_match - passive_sat)
 
     note_reserve = 0
-    is_bliz_res = is_blizzard_chapter(state)
     if is_bliz_res and int(state.get("chapter_cfg_id", 7) or 7) == 7 and exp_r >= 41:
-        return (task_reserve, "650金任务") if task_reserve > 0 else (0, "")
+        return (task_reserve, task_reserve_label) if task_reserve > 0 else (0, "")
     if not is_note_egg_exhausted(state):
         if is_bliz_res:
             # 雪原新剧本 W1~W6 周末均会刷 30052 笔记彩蛋（R15/R29 为比赛日 +70 金，R8/R36 为暴风雪 +0 比赛金）：
@@ -1260,7 +1271,7 @@ def get_weekday_gold_reserve(state: dict, strategy: Optional[dict] = None) -> tu
             note_reserve = 120
 
     if task_reserve > 0 and task_reserve >= note_reserve:
-        return task_reserve, "650金任务"
+        return task_reserve, task_reserve_label
     if note_reserve > 0:
         return note_reserve, "攒120金笔记"
     return 0, ""

@@ -642,6 +642,7 @@ class TestGachaOcrAndHudControllerHooks(unittest.TestCase):
                     "reason": "minigame_boost_95_96",
                     "title": "小游戏强化",
                     "confidence": 0.94,
+                    "foreground_verified": True,
                     "screenshot_path": "/home/alice/frame.png",
                 },
                 2: {
@@ -651,6 +652,7 @@ class TestGachaOcrAndHudControllerHooks(unittest.TestCase):
                     "tier_color": "gold",
                     "reason": "generic_rand_stat_fallback",
                     "title": "随机属性",
+                    "foreground_verified": True,
                 },
             },
         )

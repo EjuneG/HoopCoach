@@ -4193,6 +4193,193 @@ class LQSNCoachDesktopApp:
         self._crowd_feedback_lbl = lbl_crowd_fb
         self._bind_theme_fg(lbl_crowd_fb, "surface", "ok_fg")
 
+        # 一次性、无红点、零催更的「共建新赛季词典」透明轻说明卡（默认关闭 Opt-in，开启或点暂不需要后永久收起）
+        self._crowd_guide_card: Optional[tk.Frame] = None
+        guide_card = tk.Frame(
+            s3,
+            bg=T["bg"],
+            highlightbackground=T["border_soft"],
+            highlightthickness=1,
+            padx=self._s(10),
+            pady=self._s(8),
+        )
+        self._bind_theme_bg(guide_card, "bg")
+        self._crowd_guide_card = guide_card
+
+        lbl_gt = tk.Label(
+            guide_card,
+            text="共建新赛季词典",
+            bg=T["bg"],
+            fg=T["ink"],
+            font=self._font(9, bold=True),
+            anchor="w",
+        )
+        lbl_gt.pack(fill="x", pady=(0, self._s(3)))
+        self._bind_theme_fg(lbl_gt, "bg", "ink")
+
+        lbl_gb = tk.Label(
+            guide_card,
+            text=(
+                "仅上报纯数字 ID 与结算数值差，零账号信息，随时可关、可查审计日志。\n"
+                "不开也能照常免费更新公共词典，点「暂不需要」即永久收起。"
+            ),
+            bg=T["bg"],
+            fg=T["text_secondary"],
+            font=self._font(8),
+            anchor="w",
+            justify="left",
+            wraplength=self._s(320),
+        )
+        lbl_gb.pack(fill="x", pady=(0, self._s(6)))
+        self._bind_theme_fg(lbl_gb, "bg", "text_secondary")
+
+        g_btns = tk.Frame(guide_card, bg=T["bg"])
+        g_btns.pack(fill="x")
+        self._bind_theme_bg(g_btns, "bg")
+
+        btn_g_enable = _PillButton(
+            g_btns,
+            text="开启共享",
+            command=lambda: self._dismiss_crowd_settings_guide_card(enable_crowd=True),
+            font=self._font(8, bold=True),
+            outer_bg=T["bg"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["ink"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(7),
+            padx=self._s(8),
+            pady=self._s(3),
+            height=self._s(26),
+        )
+        btn_g_enable.pack(side="left", padx=(0, self._s(6)))
+        self._bind_theme_pill(
+            btn_g_enable,
+            outer_bg="bg",
+            bg="secondary_btn",
+            hover_bg="secondary_btn_hover",
+            fg="ink",
+            border="border_soft",
+            hover_border="chip_hover_border",
+        )
+
+        btn_g_audit = _PillButton(
+            g_btns,
+            text="查看审计日志",
+            command=self._on_open_crowd_audit_dialog,
+            font=self._font(8),
+            outer_bg=T["bg"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["text_secondary"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(7),
+            padx=self._s(8),
+            pady=self._s(3),
+            height=self._s(26),
+        )
+        btn_g_audit.pack(side="left", padx=(0, self._s(6)))
+        self._bind_theme_pill(
+            btn_g_audit,
+            outer_bg="bg",
+            bg="secondary_btn",
+            hover_bg="secondary_btn_hover",
+            fg="text_secondary",
+            border="border_soft",
+            hover_border="chip_hover_border",
+        )
+
+        btn_g_dismiss = _PillButton(
+            g_btns,
+            text="暂不需要",
+            command=lambda: self._dismiss_crowd_settings_guide_card(enable_crowd=False),
+            font=self._font(8),
+            outer_bg=T["bg"],
+            bg=T["secondary_btn"],
+            hover_bg=T["secondary_btn_hover"],
+            fg=T["muted"],
+            border=T["border_soft"],
+            hover_border=T["chip_hover_border"],
+            disabled_bg=T["disabled_bg"],
+            disabled_fg=T["disabled_fg"],
+            radius=self._s(7),
+            padx=self._s(8),
+            pady=self._s(3),
+            height=self._s(26),
+        )
+        btn_g_dismiss.pack(side="right")
+        self._bind_theme_pill(
+            btn_g_dismiss,
+            outer_bg="bg",
+            bg="secondary_btn",
+            hover_bg="secondary_btn_hover",
+            fg="muted",
+            border="border_soft",
+            hover_border="chip_hover_border",
+        )
+        self._crowd_guide_btn_enable = btn_g_enable
+        self._crowd_guide_btn_audit = btn_g_audit
+        self._crowd_guide_btn_dismiss = btn_g_dismiss
+        self._sync_crowd_settings_guide_card_visibility()
+
+    def _should_show_crowd_settings_guide_card(self) -> bool:
+        """设置页一次性透明轻说明卡显示判定：仅在未开启共享且尚未收起时展示（无红点、零催更）。"""
+        cfg = getattr(self, "hud_cfg", None)
+        if not isinstance(cfg, dict):
+            return False
+        if bool(cfg.get("crowd_dict_enabled", False)):
+            return False
+        if bool(cfg.get("crowd_dict_settings_card_dismissed", False)):
+            return False
+        return True
+
+    def _sync_crowd_settings_guide_card_visibility(self) -> None:
+        card = getattr(self, "_crowd_guide_card", None)
+        if card is None:
+            return
+        try:
+            if self._should_show_crowd_settings_guide_card():
+                if not card.winfo_manager():
+                    card.pack(fill="x", pady=(self._s(6), self._s(2)))
+            else:
+                if card.winfo_manager():
+                    card.pack_forget()
+        except Exception:
+            pass
+
+    def _dismiss_crowd_settings_guide_card(self, *, enable_crowd: bool = False) -> None:
+        """一次性处理设置页「共建新赛季词典」轻说明卡选择并永久收起。"""
+        cfg = getattr(self, "hud_cfg", None)
+        if not isinstance(cfg, dict):
+            cfg = {}
+            self.hud_cfg = cfg
+        cfg["crowd_dict_settings_card_dismissed"] = True
+        if enable_crowd:
+            cfg["crowd_dict_enabled"] = True
+            cfg["crowd_dict_prompted"] = True
+            crowd_dict.ensure_install_salt(cfg, persist=False)
+            var_en = getattr(self, "var_crowd_dict_enabled", None)
+            if var_en is not None:
+                try:
+                    var_en.set(True)
+                except Exception:
+                    pass
+        self._save_hud_cfg()
+        self._sync_crowd_cfg_to_hud()
+        self._sync_crowd_settings_guide_card_visibility()
+        self._refresh_crowd_dict_status_label()
+        if enable_crowd and hasattr(self, "_flash_crowd_dict_feedback"):
+            try:
+                self._flash_crowd_dict_feedback("✓ 已开启新赛季图鉴共建（随时可关）")
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------
     # 目录选择与日志异步附着
     # ------------------------------------------------------------------
@@ -4939,11 +5126,13 @@ class LQSNCoachDesktopApp:
         cfg["crowd_dict_prompted"] = True
         if enabled is True:
             cfg["crowd_dict_enabled"] = True
+            cfg["crowd_dict_settings_card_dismissed"] = True
             crowd_dict.ensure_install_salt(cfg, persist=False)
         elif enabled is False:
             cfg["crowd_dict_enabled"] = False
         self._save_hud_cfg()
         self._sync_crowd_cfg_to_hud()
+        self._sync_crowd_settings_guide_card_visibility()
 
         var_en = getattr(self, "var_crowd_dict_enabled", None)
         if var_en is not None and enabled is not None:
@@ -5172,7 +5361,9 @@ class LQSNCoachDesktopApp:
                     "crowd_dict_enabled",
                     "crowd_dict_pull_enabled",
                     "crowd_dict_prompted",
+                    "crowd_dict_settings_card_dismissed",
                     "crowd_dict_install_salt",
+                    "store_visual_ocr_enabled",
                 ):
                     if k in cfg_copy:
                         hud.hud_config[k] = cfg_copy[k]
@@ -5189,9 +5380,11 @@ class LQSNCoachDesktopApp:
         self.hud_cfg["crowd_dict_enabled"] = enabled
         if enabled:
             self.hud_cfg["crowd_dict_prompted"] = True
+            self.hud_cfg["crowd_dict_settings_card_dismissed"] = True
             crowd_dict.ensure_install_salt(self.hud_cfg, persist=False)
         self._save_hud_cfg()
         self._sync_crowd_cfg_to_hud()
+        self._sync_crowd_settings_guide_card_visibility()
         self._refresh_crowd_dict_status_label()
 
     def _on_toggle_crowd_dict_pull_enabled(self) -> None:
@@ -5339,6 +5532,21 @@ class LQSNCoachDesktopApp:
         self._save_hud_cfg()
         self._sync_crowd_cfg_to_hud()
         self._flash_crowd_dict_feedback("✓ 已重置本机匿名标识")
+
+    def _consume_crowd_events(self, state: Optional[dict] = None, *, force_flush: bool = False) -> None:
+        """统一消费视觉解析/状态机写入的 `_crowd_events`（与 hud_controller_base 接口对齐，关闭时零入队零网络）。"""
+        mirror = getattr(self, "mirror", None)
+        if isinstance(state, dict) and (mirror is None or state is not getattr(mirror, "state", None)):
+            try:
+                cfg = self.hud_cfg if isinstance(getattr(self, "hud_cfg", None), dict) else {}
+                obs = crowd_dict.get_observer()
+                obs.drain_state_events(state, hud_config=cfg)
+                if bool(cfg.get("crowd_dict_enabled", False)) and obs.pending_count() > 0 and not obs.is_ingest_paused():
+                    obs.flush_async(hud_config=dict(cfg))
+            except Exception:
+                pass
+            return
+        self._drain_crowd_dict_events_if_any(force_flush=force_flush)
 
     def _drain_crowd_dict_events_if_any(self, *, force_flush: bool = False) -> None:
         """消费日志状态机旁路写入的脱敏图鉴事件（未开启贡献时零入队、零网络请求）。"""
@@ -6726,13 +6934,17 @@ class LQSNCoachDesktopApp:
             bool(self.hud_cfg.get("crowd_dict_enabled", False)),
             bool(self.hud_cfg.get("crowd_dict_pull_enabled", True)),
             bool(self.hud_cfg.get("crowd_dict_prompted", False)),
+            bool(self.hud_cfg.get("crowd_dict_settings_card_dismissed", False)),
             str(self.hud_cfg.get("crowd_dict_install_salt") or ""),
+            bool(self.hud_cfg.get("store_visual_ocr_enabled", True)),
         )
         new_crowd_sig = (
             bool(new_cfg.get("crowd_dict_enabled", False)),
             bool(new_cfg.get("crowd_dict_pull_enabled", True)),
             bool(new_cfg.get("crowd_dict_prompted", False)),
+            bool(new_cfg.get("crowd_dict_settings_card_dismissed", False)),
             str(new_cfg.get("crowd_dict_install_salt") or ""),
+            bool(new_cfg.get("store_visual_ocr_enabled", True)),
         )
         self.hud_cfg = new_cfg
         if new_crowd_sig[0] and not new_crowd_sig[3]:
@@ -6770,6 +6982,7 @@ class LQSNCoachDesktopApp:
                 pass
         if new_crowd_sig != old_crowd_sig:
             self._sync_crowd_cfg_to_hud()
+            self._sync_crowd_settings_guide_card_visibility()
             self._refresh_crowd_dict_status_label()
         if new_sm != old_sm or self.var_skill_mode.get() != new_sm:
             self.var_skill_mode.set("combat" if new_sm == "combat" else "score")
@@ -8230,21 +8443,23 @@ class LQSNCoachDesktopApp:
         if ctrl is not None:
             ctrl.cancel_pending()
 
+    def _is_store_visual_ocr_enabled(self) -> bool:
+        """读取可随时关停的商店详情按需 OCR 配置开关（默认开启）。"""
+        cfg = getattr(self, "hud_cfg", None)
+        if not isinstance(cfg, dict):
+            return True
+        return bool(cfg.get("store_visual_ocr_enabled", True))
+
     def _load_optional_store_visual_parser(self):
-        """按需探测本地实验隔离模块 `src/experimental/store_visual_parser.py`（发包不含该目录时静默返回 None，零开销）。"""
+        """加载已转正公开版的 `src/store_visual_parser.py`（异常时静默返回 None，零崩溃风险）。"""
         cached = getattr(self, "_store_visual_parser_mod", False)
         if cached is not False:
             return cached
         mod = None
         try:
-            plugin_path = os.path.join(pc.BASE_DIR, "src", "experimental", "store_visual_parser.py")
-            if os.path.isfile(plugin_path):
-                import importlib.util
+            import store_visual_parser as _svp_mod
 
-                spec = importlib.util.spec_from_file_location("_lqsn_exp_store_visual_parser", plugin_path)
-                if spec is not None and spec.loader is not None:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
+            mod = _svp_mod
         except Exception as exc:
             storage_io.log_throttled_error("win_launcher.load_store_visual_parser", exc)
             mod = None
@@ -8322,10 +8537,22 @@ class LQSNCoachDesktopApp:
                     except Exception:
                         pass
 
+                def _is_game_fg_for_store() -> bool:
+                    if pc.IS_WINDOWS:
+                        return self._is_game_in_foreground()
+                    try:
+                        import screen_capture as sc
+
+                        return bool(sc.is_game_window_foreground())
+                    except Exception:
+                        return False
+
                 ctrl = store_visual_parser.StoreDetailAutoCaptureController(
                     is_still_pending=_is_store_pending,
                     get_parse_context=_get_store_parse_ctx,
                     on_resolved=_on_store_resolved,
+                    is_enabled_fn=self._is_store_visual_ocr_enabled,
+                    is_foreground_fn=_is_game_fg_for_store,
                 )
                 self._store_detail_auto_capture = ctrl
             except Exception as exc:
@@ -8336,7 +8563,7 @@ class LQSNCoachDesktopApp:
     def _sync_store_detail_auto_capture(self, state: dict, mode: str) -> None:
         if getattr(self, "_closing", False):
             return
-        if mode == "store":
+        if mode == "store" and self._is_store_visual_ocr_enabled():
             store_visual_parser = self._load_optional_store_visual_parser()
             if store_visual_parser is None:
                 return
@@ -8383,6 +8610,7 @@ class LQSNCoachDesktopApp:
                     self._blizzard_store_learned_cache = cache
                 for k_s, v_s in (st.get("blizzard_store_learned_map") or {}).items():
                     cache[k_s] = dict(v_s) if isinstance(v_s, dict) else v_s
+                self._consume_crowd_events(st)
                 self._render_current_state(force=True)
         except Exception as exc:
             storage_io.log_throttled_error("win_launcher.on_store_detail_ocr_resolved", exc)
@@ -8609,24 +8837,36 @@ class LQSNCoachDesktopApp:
             import gacha_visual_parser
 
             st = self.mirror.state
-            if gacha_visual_parser.apply_visual_blizzard_unknown_gacha_to_state(
+            card_obs = meta.get("card_observations_by_idx") if isinstance(meta, dict) else None
+            emitted_cards = 0
+            if isinstance(card_obs, dict) and card_obs:
+                emitted_cards = gacha_visual_parser.emit_visual_blizzard_gasha_card_observations(
+                    st,
+                    card_obs,
+                    expected_pool_sig=pool_sig,
+                )
+            applied = gacha_visual_parser.apply_visual_blizzard_unknown_gacha_to_state(
                 st,
                 resolved_by_idx,
                 expected_pool_sig=pool_sig,
-            ):
-                learned_cache = getattr(self, "_blizzard_gasha_learned_cache", None)
-                if not isinstance(learned_cache, dict):
-                    learned_cache = {}
-                    self._blizzard_gasha_learned_cache = learned_cache
-                for k_l, v_l in (st.get("blizzard_gasha_learned_map") or {}).items():
-                    learned_cache[k_l] = dict(v_l) if isinstance(v_l, dict) else v_l
-                diag_cache = getattr(self, "_blizzard_gasha_learned_diag_cache", None)
-                if not isinstance(diag_cache, dict):
-                    diag_cache = {}
-                    self._blizzard_gasha_learned_diag_cache = diag_cache
-                for k_d, v_d in (st.get("_gasha_blizzard_learned_diag") or {}).items():
-                    diag_cache[k_d] = dict(v_d) if isinstance(v_d, dict) else v_d
-                self._render_current_state(force=True)
+            )
+            if applied or emitted_cards > 0:
+                if applied:
+                    learned_cache = getattr(self, "_blizzard_gasha_learned_cache", None)
+                    if not isinstance(learned_cache, dict):
+                        learned_cache = {}
+                        self._blizzard_gasha_learned_cache = learned_cache
+                    for k_l, v_l in (st.get("blizzard_gasha_learned_map") or {}).items():
+                        learned_cache[k_l] = dict(v_l) if isinstance(v_l, dict) else v_l
+                    diag_cache = getattr(self, "_blizzard_gasha_learned_diag_cache", None)
+                    if not isinstance(diag_cache, dict):
+                        diag_cache = {}
+                        self._blizzard_gasha_learned_diag_cache = diag_cache
+                    for k_d, v_d in (st.get("_gasha_blizzard_learned_diag") or {}).items():
+                        diag_cache[k_d] = dict(v_d) if isinstance(v_d, dict) else v_d
+                self._consume_crowd_events(st)
+                if applied:
+                    self._render_current_state(force=True)
         except Exception as exc:
             storage_io.log_throttled_error("win_launcher.on_blizzard_unknown_gacha_ocr_resolved", exc)
 
@@ -8634,6 +8874,19 @@ class LQSNCoachDesktopApp:
         if getattr(self, "_closing", False) or getattr(self, "mirror", None) is None:
             return
         st = self.mirror.state
+        try:
+            card_obs = meta.get("card_observations_by_idx") if isinstance(meta, dict) else None
+            if isinstance(card_obs, dict) and card_obs:
+                import gacha_visual_parser
+
+                if gacha_visual_parser.emit_visual_blizzard_gasha_card_observations(
+                    st,
+                    card_obs,
+                    expected_pool_sig=pool_sig,
+                ) > 0:
+                    self._consume_crowd_events(st)
+        except Exception as exc:
+            storage_io.log_throttled_error("win_launcher.on_blizzard_unknown_gacha_ocr_finished", exc)
         was_pending = bool(st.get("_blizzard_gasha_ocr_pending"))
         st["_blizzard_gasha_ocr_pending"] = False
         if was_pending and lc.compute_active_hud_view_mode(st) == "weekend_gashapon":

@@ -36,6 +36,7 @@ from .primitives import (
     calc_gasha_ps_cap_bonus,
     calc_raw_cap_headroom,
     calc_stat_gain_ev,
+    calc_wish_accumulate_action_bonus,
     classify_store_stat_tier,
     clean_store_item_display_name,
     count_maxed_crit_cards,
@@ -487,8 +488,19 @@ def arashiyama_restock_bonus_pct(restock_step: int, profile: dict) -> int:
 
 
 def _resolve_shop_stat_dims(meta: Optional[dict], state: Optional[dict]) -> tuple[int, ...]:
-    """解析商店属性道具实际作用的属性维度 ID 元组 (101..106)，供破平分与连补触顶快检共用。"""
-    if not isinstance(meta, dict) or meta.get("cat") != "stat":
+    """解析商店属性道具（含带属性体力药）实际作用的属性维度 ID 元组 (101..106)，供破平分与连补触顶快检共用。"""
+    if not isinstance(meta, dict):
+        return ()
+    cat = meta.get("cat")
+    if cat == "stamina":
+        if float(meta.get("stat_delta", 0) or 0) <= 0.0:
+            return ()
+        mode_s = str(meta.get("mode") or "rand_1")
+        if mode_s == "rec_1":
+            rec_stats = tuple(k for k in get_char_rec_stats(state or {}) if 101 <= int(k) <= 106)
+            return rec_stats or (101, 102)
+        return (101, 102, 103, 104, 105, 106)
+    if cat != "stat":
         return ()
     mode = str(meta.get("mode") or "single")
     if mode == "single":
@@ -568,6 +580,7 @@ def sim_arashiyama_restock_step_evs(
     base_ppa_pct, eff66_pct = (0, 0)
     base_gain = 0
     uses_additive_blz = False
+    is_stamina_stat = False
     if isinstance(meta, dict):
         raw_g_m = meta.get("gain")
         per_s_m = meta.get("per_stat")
@@ -578,8 +591,12 @@ def sim_arashiyama_restock_step_evs(
                 if (mode in ("all_6", "rec_2", "dual_observed") and per_s_m is not None)
                 else (raw_g_m if raw_g_m is not None else (per_s_m or 20))
             )
+        elif meta.get("cat") == "stamina" and float(meta.get("stat_delta", 0) or 0) > 0.0:
+            is_stamina_stat = True
+            base_gain = int(round(float(meta.get("stat_delta", 0) or 0)))
         if isinstance(state, dict) and is_blizzard_chapter(state) and meta.get("uses_store_ppa"):
-            ppa_bucket = int(meta.get("ppa_bucket", 2) or 2)
+            default_bucket = 3 if is_stamina_stat else 2
+            ppa_bucket = int(meta.get("ppa_bucket", default_bucket) or default_bucket)
             base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, ppa_bucket)
             if base_gain > 0 and cur_unit_ev is not None and float(cur_unit_ev) > 0.0:
                 uses_additive_blz = True
@@ -643,37 +660,63 @@ def sim_arashiyama_restock_step_evs(
     uncapped_max = {k: 99999 for k in range(101, 107)}
 
     # 先推进已买完的初始货架库存 stk_cnt 份，得到触发第 1 次补货前的真实属性起点
-    init_res = calc_shop_stat_item_ev(
-        iid, state, strat_eff, cur_props=props_in, cnt=stk_cnt, rem_trains_override=rem_ov
-    )
+    if is_stamina_stat:
+        init_res = eval_final_clearance_stamina_stat_item(
+            iid, state, strat_eff, props_in, cnt=stk_cnt
+        )
+    else:
+        init_res = calc_shop_stat_item_ev(
+            iid, state, strat_eff, cur_props=props_in, cnt=stk_cnt, rem_trains_override=rem_ov
+        )
     sim_p = dict(init_res.get("next_props") or props_in)
 
     out_evs: list[float] = []
     for s_idx in range(1, max_steps + 1):
         b_pct = arashiyama_restock_bonus_pct(cur_r + s_idx, prof)
-        step_res = calc_shop_stat_item_ev(
-            iid,
-            state,
-            strat_eff,
-            cur_props=sim_p,
-            cnt=1,
-            rem_trains_override=rem_ov,
-            restock_pct_override=b_pct,
-        )
+        if is_stamina_stat:
+            step_res = eval_final_clearance_stamina_stat_item(
+                iid,
+                state,
+                strat_eff,
+                sim_p,
+                cnt=1,
+                restock_pct_override=b_pct,
+            )
+        else:
+            step_res = calc_shop_stat_item_ev(
+                iid,
+                state,
+                strat_eff,
+                cur_props=sim_p,
+                cnt=1,
+                rem_trains_override=rem_ov,
+                restock_pct_override=b_pct,
+            )
         step_phys = float(step_res.get("ev", 0.0) or 0.0)
         if step_phys <= 1e-6:
             out_evs.append(0.0)
             continue
-        uncap_res = calc_shop_stat_item_ev(
-            iid,
-            state,
-            strat_eff,
-            cur_props=sim_p,
-            cnt=1,
-            rem_trains_override=rem_ov,
-            restock_pct_override=b_pct,
-            prop_max_override=uncapped_max,
-        )
+        if is_stamina_stat:
+            uncap_res = eval_final_clearance_stamina_stat_item(
+                iid,
+                state,
+                strat_eff,
+                sim_p,
+                cnt=1,
+                restock_pct_override=b_pct,
+                prop_max_override=uncapped_max,
+            )
+        else:
+            uncap_res = calc_shop_stat_item_ev(
+                iid,
+                state,
+                strat_eff,
+                cur_props=sim_p,
+                cnt=1,
+                rem_trains_override=rem_ov,
+                restock_pct_override=b_pct,
+                prop_max_override=uncapped_max,
+            )
         uncap_phys = float(uncap_res.get("ev", 0.0) or 0.0)
         cap_keep_ratio = min(1.0, step_phys / uncap_phys) if uncap_phys > 1e-6 else 1.0
         out_evs.append(linear_evs[s_idx - 1] * cap_keep_ratio)
@@ -3022,6 +3065,22 @@ def calc_shop_stat_item_ev(
         cap_tot = ps_cap_delta * max(1, cnt)
         tag += f"·上限{cap_tot:+d}"
 
+    # 通用 accumulate 心愿任务推力（shop_buy / stat_gain；无活跃已知任务时 O(1) 返回 0.0，严守 0 漂移）
+    if state.get("active_wish_tasks"):
+        item_stat_deltas = {
+            k: max(0, int(sim_p.get(k, 0)) - int(props_in.get(k, 0)))
+            for k in range(101, 107)
+            if int(sim_p.get(k, 0)) > int(props_in.get(k, 0))
+        }
+        wish_shop_bonus, _ = calc_wish_accumulate_action_bonus(
+            state,
+            "shop_buy",
+            stat_gains=item_stat_deltas,
+            action_count=max(1, int(cnt)),
+        )
+        if wish_shop_bonus > 0.0:
+            tot_ev += wish_shop_bonus
+
     return {
         "ev": round(tot_ev, 1),
         "real_gain": tot_real,
@@ -3038,10 +3097,14 @@ def eval_final_clearance_stamina_stat_item(
     strategy: Optional[dict],
     cur_props: dict,
     cnt: int = 1,
+    *,
+    restock_pct_override: Optional[int] = None,
+    prop_max_override: Optional[dict] = None,
 ) -> dict:
     """
     终局决赛清仓专用（无后续训练，体力=0价值）：
-    计算带正向属性增量的体力药水（如 31200 牧场牛奶、1141/1142/31053/31054 酸奶）的精确属性 EV 与递推属性。
+    计算带正向属性增量的体力药水（如 31200 牧场牛奶、1141/1142/31053/31054 酸奶）的精确属性 EV 与递推属性，
+    口径与 calc_shop_stat_item_ev 对齐（含雪原 store_ppa + eff66 + 岚山 restock_item_effect_percent 与商店流物理乘区）。
     """
     meta = get_store_item_meta(iid, state)
     if not meta or meta.get("cat") != "stamina":
@@ -3051,7 +3114,7 @@ def eval_final_clearance_stamina_stat_item(
         return {"ev": 0.0, "real_gain": 0.0, "raw_gain": 0, "next_props": dict(cur_props), "tag": ""}
     strat_eff = strategy if strategy is not None else get_default_strategy()
     is_bliz = is_blizzard_chapter(state)
-    prop_max = state.get("prop_max") or {}
+    prop_max = prop_max_override if prop_max_override is not None else (state.get("prop_max") or {})
     round_num = int(state.get("round", 1) or 1)
     rec_stats = tuple(k for k in get_char_rec_stats(state) if k in (101, 102, 103, 104, 105, 106)) or (101, 102)
     mode = str(meta.get("mode") or "rand_1")
@@ -3060,10 +3123,15 @@ def eval_final_clearance_stamina_stat_item(
     if is_bliz and meta.get("uses_store_ppa"):
         bucket = int(meta.get("ppa_bucket", 3) or 3)
         base_ppa_pct, eff66_pct = get_blizzard_store_ppa_parts(state, bucket)
-    ppa_pct = base_ppa_pct + eff66_pct
+    restock_pct = (
+        max(0, int(restock_pct_override))
+        if restock_pct_override is not None
+        else get_shelf_item_restock_effect_pct(int(iid), state)
+    )
+    eff_ppa_tot = base_ppa_pct + eff66_pct + restock_pct
     eff_raw = (
-        calc_blizzard_store_boosted(base_i, base_ppa_pct, eff66_pct=eff66_pct)
-        if (base_ppa_pct > 0 or eff66_pct > 0)
+        calc_blizzard_store_boosted(base_i, base_ppa_pct, eff66_pct=eff66_pct, extra_pct=restock_pct)
+        if eff_ppa_tot > 0
         else base_i
     )
     target_sids = rec_stats if mode == "rec_1" else (101, 102, 103, 104, 105, 106)
@@ -3079,10 +3147,10 @@ def eval_final_clearance_stamina_stat_item(
             ev_k, real_k = calc_stat_gain_ev(
                 k, eff_raw, sim_p, prop_max, strat_eff, round_num, True, 0
             )
-            if is_bliz and (base_ppa_pct > 0 or eff66_pct > 0):
+            if is_bliz and eff_ppa_tot > 0:
                 real_k = apply_blizzard_ppa(
                     base_i, base_ppa_pct, sim_p.get(k, 200), prop_cap=prop_max.get(k, 1600),
-                    eff66_pct=eff66_pct,
+                    eff66_pct=eff66_pct, extra_pct=restock_pct,
                 )
             step_ev += ev_k * inv_n
             step_real += real_k * inv_n
@@ -3092,6 +3160,14 @@ def eval_final_clearance_stamina_stat_item(
         if mode == "rec_1":
             for k, rk in step_reals.items():
                 sim_p[k] = min(prop_max.get(k, 1600), int(round(sim_p.get(k, 200) + rk * inv_n)))
+    arch_key_st, _, _ = fast_strategy_archetype(strat_eff)
+    if arch_key_st == "store" and mode == "rec_1":
+        # 2027-01-02 双局实机日志 0 误差分流：
+        # - 31200 牧场牛奶（mode=="rec_1"，雪原强化20级特殊商品）实测吃商店流升阶/效果倍率（+35 / 岚山+25%->+40），
+        #   升阶跳幅 30->40 (+33%) 与 high 档一致，须同步乘 calc_store_lineup_mult("high") 避免同店排单被压低；
+        # - 31053/31054 酸奶（mode=="rand_1"，普通回体药）在顶配商店流实测仅吃 store_ppa + restock_pct（+8 / +9），
+        #   严禁套用属性书 2.3x 大倍率导致 R48 重打工买酸奶误压高优街机。
+        tot_ev *= calc_store_lineup_mult(state, strat_eff, "high", is_state_item=False)
     raw_tot = eff_raw * max(1, int(cnt))
     real_disp = int(round(tot_real)) if abs(tot_real - round(tot_real)) < 0.05 else round(tot_real, 1)
     lbl = "随机推" if mode == "rec_1" else "随机"

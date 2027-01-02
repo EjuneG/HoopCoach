@@ -50,7 +50,6 @@ PRIVATE_ONLY_TESTS = {
     "test_profile_advisors_and_dashboard.py",
     "test_public_packaging.py",
     "test_skill_ocr_learner.py",
-    "test_store_visual_parser.py",
     "test_sync_manifest_and_release.py",
     "test_triage_release_ops.py",
     "test_turn_debug_and_ev_diff.py",

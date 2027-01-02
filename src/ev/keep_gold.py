@@ -17,6 +17,7 @@ from coach_catalogs import (
 from edu_state_machine import infer_exp_round, is_blizzard_chapter
 
 from .primitives import (
+    get_active_gold_hold_task,
     get_blizzard_building_lv,
     get_blizzard_lamp_info,
     get_blizzard_store_eff_ppa,
@@ -568,6 +569,8 @@ def calc_keep_gold_ev(
     if g <= 0.0 and end_ps is None:
         return 0.0
     gold_task = state.get("active_gold_task")
+    if gold_task is None and state.get("active_wish_tasks"):
+        gold_task = get_active_gold_hold_task(state)
     exp_r_now = _precomp["exp_r_now"] if _precomp is not None else infer_exp_round(state)
     deadline_r = int((gold_task or {}).get("deadline_round", 31) or 31)
     act_st = state.get("active_states", set())
@@ -613,20 +616,22 @@ def calc_keep_gold_ev(
     ):
         if g <= 0.0:
             return 0.0
-        target = float(gold_task.get("target", 650))
-        # 固定于 R31(第5周周三)验收：仅扣减 R31 前必拿的周一比赛 +70 金 (R08/R15/R29，海滩 R22 无比赛) 与周六补助 (R06/13/20/27)
-        passive_match = sum(70.0 for mr in (8, 15, 29) if exp_r_now < mr <= deadline_r)
-        passive_sat = sum(sat_allow for sr in (6, 13, 20, 27) if exp_r_now < sr <= deadline_r) if sat_allow > 0 else 0.0
+        target = float(gold_task.get("target", gold_task.get("target_gold", 650)) or 650)
+        tid_gt = int(gold_task.get("id", 0) or 0)
+        is_ryuguji_gt = (tid_gt in (0, 113, 114, 115, 116)) or str(gold_task.get("reward_mode") or "").startswith("ryuguji")
+        # 扣除验收前固定比赛金与周六补助：龙宫寺 R31 保持原 (8,15,29)/(6,13,20,27) 零漂移，通用新攒钱心愿支持全赛季任意 deadline_round
+        if is_ryuguji_gt and deadline_r <= 31:
+            match_rounds_gt: tuple[int, ...] = (8, 15, 29)
+            sat_rounds_gt: tuple[int, ...] = (6, 13, 20, 27)
+        else:
+            match_rounds_gt = (15, 29, 43) if is_bliz_now else (8, 15, 29, 36, 43)
+            sat_rounds_gt = (6, 13, 20, 27, 34, 41)
+        passive_match = sum(70.0 for mr in match_rounds_gt if exp_r_now < mr <= deadline_r)
+        passive_sat = sum(sat_allow for sr in sat_rounds_gt if exp_r_now < sr <= deadline_r) if sat_allow > 0 else 0.0
         eff_target = max(0.0, target - passive_match - passive_sat)
         if eff_target > 0:
-            # 达标 R31 奖励 4 天『龙宫寺集团买单』(商店/扭蛋/小游戏全 0 金，综合约 +350~500 EV，且保留全部原有金币)：
-            # - 实机 4/4 局证实后续 W5 周日 + W6 + W7 两轮终店仍会花光全部现金，故超额金币斜率按后期真实购买力校准
-            #   （训练流 0.32、印钞机期 0.20；非训练流按流派倍率平滑至 <=0.45），消除 W4 过线后 EV 虚低；
-            # - 第 4 周末起 (exp_r_now >= 27，死线前最后周末及 R29~R31 无打工窗)：W4 周日结束后再无任何打工机会，
-            #   跌破 eff_target(580金) 即 100% 痛失 4 天买单大奖，故 g >= eff_target 叠加 0/1 达标悬崖护栏
-            #   pass_bonus (+280 * target/650)，彻底杜绝 602 金玩 50 金五折街机跌穿 580 金导致任务暴毙，且严格保持预算单调性；
-            # - 第 4 周平日 (22 <= exp_r_now < 27)：仍有完整 W4 周末可打工补救，维持连续凹积分 [0, eff-140] 2.40 / (eff-140, eff] 1.65；
-            # - 第 1~3 周 (exp_r_now < 22)：[0, eff_target] 边际 1.65。
+            # 达标 R31 奖励 4 天『龙宫寺集团买单』(商店/扭蛋/小游戏全 0 金，综合约 +350~500 EV，且保留全部原有金币)，
+            # 同时通过 wish_tasks(kind=='gold_hold') 零代码泛化服务林原树里及未来全部攒钱类心愿：
             arch_key_gt, arch_gold_m_gt, _ = (
                 _precomp["arch_info"] if _precomp is not None else fast_strategy_archetype(strategy)
             )
@@ -636,13 +641,6 @@ def calc_keep_gold_ev(
             else:
                 excess_rate = 0.22 if high_sat_gt else min(0.45, round(0.32 * arch_gold_m_gt, 2))
             g_excess = max(0.0, g - eff_target)
-            # 龙宫寺 650 档专属溢金精算（实机仅 650 档 R31 验收后强制刷新商店 + 清零重置岚山 6 槽，且 650 底金不扣）：
-            # 1) R30 周二刷店前夜 (exp_r_now == deadline_r - 1)：650 底金不扣 + R31~R34 连免 4 天 + W5 周末双打工进账 ~460 金
-            #    → 进 W6 保底 1,150+ 金，故 R30 高于 650 的溢金留至 W6 属高溢金低边际段（0.28 / 印钞机 0.20），
-            #    放手在 R30 清仓白送的额外一轮商店 + 6 个岚山补货槽（同时仍严守 g >= 650 悬崖）；
-            # 2) W4 周末 (exp_r_now in (27, 28)) 商店流两段凹溢金定价：前 r30_ammo_cap(带岚山 550 / 常规 380) 金
-            #    作为 R30 额外 6 槽商店清仓弹药仓（斜率 0.56 / 印钞机 0.42，低于 W4 周日明牌好货 0.80~1.50 不误伤扫店，
-            #    同时在重打工 vs 边缘街机间精准为 R30 攒足弹药），超出弹药仓的纯溢金平滑回落至 0.30 / 0.20，全局严格凹。
             is_gt_650 = is_ryuguji_650_gold_task(gold_task)
             if is_gt_650 and exp_r_now == (deadline_r - 1):
                 r_r30_ex = 0.20 if high_sat_gt else 0.28
@@ -660,18 +658,29 @@ def calc_keep_gold_ev(
                 excess_ev = g_ammo * r_ammo + g_over * r_over
             else:
                 excess_ev = g_excess * excess_rate
-            if exp_r_now >= 22:
+
+            # 相对死线节奏窗：龙宫寺 deadline=31 时恰好为 urgent_start=22 / cliff_start=27（100% 零漂移）
+            urgent_start = deadline_r - 9
+            cliff_start = deadline_r - 4
+            if is_ryuguji_gt:
+                slope_normal = 1.65
+                slope_urgent = 2.40
+                raw_pass_bonus = round(280.0 * min(1.0, target / 650.0), 1)
+            else:
+                rew_ev_gt = float(gold_task.get("reward_ev", 0) or 0)
+                rew_scale = max(0.35, min(1.0, (rew_ev_gt / 420.0) if rew_ev_gt > 0 else (target / 650.0)))
+                slope_normal = round(0.75 + 0.90 * rew_scale, 2)
+                slope_urgent = round(1.10 + 1.30 * rew_scale, 2)
+                raw_pass_bonus = round(min(280.0, (rew_ev_gt * 0.67) if rew_ev_gt > 0 else (280.0 * rew_scale)), 1)
+
+            if exp_r_now >= urgent_start:
                 urgent_cap = max(0.0, eff_target - 140.0)
                 g_urgent = min(g, urgent_cap)
                 g_normal = max(0.0, min(g, eff_target) - urgent_cap)
-                pass_bonus = (
-                    round(280.0 * min(1.0, target / 650.0), 1)
-                    if (exp_r_now >= 27 and g >= eff_target)
-                    else 0.0
-                )
-                return round(g_urgent * 2.40 + g_normal * 1.65 + excess_ev + pass_bonus, 2)
+                pass_bonus = raw_pass_bonus if (exp_r_now >= cliff_start and g >= eff_target) else 0.0
+                return round(g_urgent * slope_urgent + g_normal * slope_normal + excess_ev + pass_bonus, 2)
             g_toward = min(g, eff_target)
-            return round(g_toward * 1.65 + excess_ev, 2)
+            return round(g_toward * slope_normal + excess_ev, 2)
     exp_r = exp_r_now
     week_no = _precomp["week_no"] if _precomp is not None else min(7, (exp_r - 1) // 7 + 1)
     arch_key, arch_gold_mult, _ = _precomp["arch_info"] if _precomp is not None else fast_strategy_archetype(strategy)
@@ -1389,6 +1398,7 @@ def detect_lineup_archetype(state: dict, strategy: Optional[dict] = None) -> dic
     def _dyn_keep_gold_ratio(ref_gold: float) -> float:
         ref_st = dict(state)
         ref_st["active_gold_task"] = None
+        ref_st["active_wish_tasks"] = []
         ref_st["exp_round"] = min(35, max(1, infer_exp_round(state)))
         base_kg = calc_keep_gold_ev(ref_gold, ref_st, strategy=get_default_strategy())
         arch_kg = calc_keep_gold_ev(ref_gold, ref_st, strategy=eff_strategy)

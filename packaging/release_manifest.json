@@ -65,6 +65,7 @@
     "src/screen_capture.py",
     "src/skill_advisor.py",
     "src/storage_io.py",
+    "src/store_visual_parser.py",
     "src/story_visual_parser.py",
     "src/updater.py",
     "src/visual_primitives.py",
@@ -200,6 +201,7 @@
     "tests/test_run_pace.py",
     "tests/test_skill_advisor_v2.py",
     "tests/test_storage_io_and_cloud.py",
+    "tests/test_store_visual_parser.py",
     "tests/test_story_visual_parser.py",
     "tests/test_tieba_feedback.py",
     "tests/test_updater.py",
@@ -218,7 +220,8 @@
     "tests/test_profile_cloud_sync.py",
     "tests/test_profile_hud_and_scanners.py",
     "tests/test_profile_identity_and_archives.py",
-    "tests/test_run_tests_runner.py"
+    "tests/test_run_tests_runner.py",
+    "tests/test_wish_primitives.py"
   ],
   "protected_rel_paths": [
     "config/hud_config.json",

@@ -61,9 +61,64 @@ MIN_STORE_OCR_CONFIDENCE = 0.85
 _DEFAULT_DATA_DIR = getattr(pc, "DATA_DIR", os.path.join(pc.BASE_DIR, "data"))
 _DEFAULT_OVERLAY_CACHE_PATH = os.path.join(_DEFAULT_DATA_DIR, "cache", "community_dict_overlay.json")
 _DEFAULT_AUDIT_LOG_PATH = os.path.join(_DEFAULT_DATA_DIR, "cache", "crowd_upload_audit.jsonl")
+_DEFAULT_STATIC_EVENT_CHOICES_PATH = os.path.join(_DEFAULT_DATA_DIR, "event_choices.json")
 
 OVERLAY_CACHE_PATH = _DEFAULT_OVERLAY_CACHE_PATH
 UPLOAD_AUDIT_LOG_PATH = _DEFAULT_AUDIT_LOG_PATH
+
+_STATIC_EVENT_CHOICES_LOCK = threading.Lock()
+_STATIC_EVENT_CHOICES_CACHE: Optional[dict[str, dict[str, Any]]] = None
+
+
+def _load_static_event_choices_index() -> dict[str, dict[str, Any]]:
+    """懒加载只读静态剧情/心愿分支表索引（`event_id -> {name, branches}`），用于硬锁「只补未知、绝不覆写静态已知」。"""
+    global _STATIC_EVENT_CHOICES_CACHE
+    with _STATIC_EVENT_CHOICES_LOCK:
+        if _STATIC_EVENT_CHOICES_CACHE is not None:
+            return _STATIC_EVENT_CHOICES_CACHE
+        index: dict[str, dict[str, Any]] = {}
+        try:
+            if os.path.isfile(_DEFAULT_STATIC_EVENT_CHOICES_PATH):
+                with open(_DEFAULT_STATIC_EVENT_CHOICES_PATH, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    for ek, ev in raw.items():
+                        ek_s = str(ek or "").strip()
+                        if not ek_s or not isinstance(ev, dict):
+                            continue
+                        brs = ev.get("branches")
+                        br_set = {str(bk).strip() for bk in brs.keys()} if isinstance(brs, dict) else set()
+                        index[ek_s] = {
+                            "name": str(ev.get("name") or "").strip(),
+                            "branches": br_set,
+                        }
+        except Exception:
+            index = {}
+        _STATIC_EVENT_CHOICES_CACHE = index
+        return _STATIC_EVENT_CHOICES_CACHE
+
+
+def lookup_static_event_choice_info(
+    event_id: int,
+    branch_idx: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """查询静态 `data/event_choices.json` 是否已收录该事件（或指定分支）；未收录返回 None。"""
+    if not (_is_strict_int(event_id) and event_id > 0):
+        return None
+    rec = _load_static_event_choices_index().get(str(int(event_id)))
+    if not isinstance(rec, dict):
+        return None
+    if branch_idx is not None:
+        if not (_is_strict_int(branch_idx) and branch_idx > 0):
+            return None
+        if str(int(branch_idx)) not in (rec.get("branches") or set()):
+            return None
+    return rec
+
+
+def is_known_static_event_choice(event_id: int, branch_idx: Optional[int] = None) -> bool:
+    """判断 `(event_id, branch_idx)` 是否已由本地静态 `data/event_choices.json` 收录。"""
+    return lookup_static_event_choice_info(event_id, branch_idx) is not None
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
 
@@ -114,6 +169,29 @@ def is_blizzard_exclusive_gasha_id(cid: Any) -> bool:
     if isinstance(cid, bool) or not isinstance(cid, int):
         return False
     return BLIZZARD_EXCLUSIVE_GASHA_ID_MIN <= cid <= BLIZZARD_EXCLUSIVE_GASHA_ID_MAX
+
+
+# 商店异常小 ID / 跨系统串场守卫（拦截 1/2/3/5/9/41 与 104101..104107 等非商店商品 ID）
+STORE_VALID_ID_RANGES: dict[str, tuple[int, int]] = {
+    "blizzard": (30000, 39999),
+    "ch5": (1000, 29999),
+    "other": (1000, 99999),
+}
+
+
+def is_valid_store_item_id_for_crowd(item_id: Any, chapter_family: str = "blizzard") -> bool:
+    """
+    校验商店商品 ID 是否落在当前剧本合法商店区间内：
+    - 拦截 `<1000` 小 ID（如 1/2/3/5/9/41）与 `>=100000` 非商品实体 ID（如 104101..104107）；
+    - 白名单放行 `KNOWN_PROBABILISTIC_STORE_IDS`（如 400xxx 已知随机理疗项，仅标 info_only）。
+    """
+    if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id <= 0:
+        return False
+    if item_id in KNOWN_PROBABILISTIC_STORE_IDS:
+        return True
+    fam = str(chapter_family or "other").strip().lower()
+    lo, hi = STORE_VALID_ID_RANGES.get(fam, STORE_VALID_ID_RANGES["other"])
+    return lo <= item_id <= hi
 APPROX_STORE_OCR_REASONS: frozenset[str] = frozenset({
     "compound_effect_approx",
     "unparsed_side_effect_approx",
@@ -386,6 +464,46 @@ _CARD_TITLE_CHAT_COLON_RE = re.compile(r"[:：]")
 _CARD_DESC_ALLOWED_CHARS_RE = re.compile(
     r"^[\u4e00-\u9fffA-Za-z0-9\s+\-%~～·.,，。()（）\[\]【】/:：、]+$"
 )
+_CARD_DESC_PPA_TAIL_GUARD = r"(?!\s*(?:%|回合|天|周|金|个|项|次|级|点|名|位|种|张|星|层))"
+_CARD_DESC_RANGE_PPA_RE = re.compile(
+    r"(\+\s*\d{1,3}\s*[~～\-－—至到]\s*\+?\s*\d{1,3})"
+    r"(?:\s*[\(\[]\s*[+＋十]?\s*\d{1,3}\s*[\)\]]|\s*[+＋十]\s*\d{1,3}" + _CARD_DESC_PPA_TAIL_GUARD + r"|\s+\d{1,3}" + _CARD_DESC_PPA_TAIL_GUARD + r")(?!\s*%)"
+)
+_CARD_DESC_SINGLE_PPA_RE = re.compile(
+    r"(\+\s*\d{1,3})"
+    r"(?:\s*[\(\[]\s*[+＋十]?\s*\d{1,3}\s*[\)\]]|\s*[+＋十]\s*\d{1,3}" + _CARD_DESC_PPA_TAIL_GUARD + r"|\s+\d{1,3}" + _CARD_DESC_PPA_TAIL_GUARD + r")(?!\s*%)"
+)
+
+
+def normalize_card_desc_text(val: Any) -> str:
+    """防御性合并空白并剥离雪原动态 PPA 紫泡/火焰泡（兼顾漏认 `+` 与误认 `十`）。"""
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if not s:
+        return ""
+    s = (
+        s.replace("＋", "+")
+        .replace("－", "-")
+        .replace("％", "%")
+        .replace("［", "[")
+        .replace("］", "]")
+        .replace("【", "[")
+        .replace("】", "]")
+        .replace("（", "(")
+        .replace("）", ")")
+        .replace("～", "~")
+    )
+    s = re.sub(r"\s+", " ", s).strip()
+    for _ in range(3):
+        prev = s
+        s = _CARD_DESC_RANGE_PPA_RE.sub(r"\1", s)
+        s = _CARD_DESC_SINGLE_PPA_RE.sub(r"\1", s)
+        if s == prev:
+            break
+    s = re.sub(r"\[\s*\]|\(\s*\)", "", s)
+    s = re.sub(r"(?<!\d)\s+|\s+(?!\d)", "", s).strip()
+    return s
 _CARD_DESC_GAME_ANCHOR_WORDS = (
     "属性",
     "精力",
@@ -3714,6 +3832,12 @@ class CrowdDictObserver:
             return self._handle_gasha_buy_diff(event, state)
         if ev_type == "gasha_ocr":
             return self._handle_gasha_ocr(event, state)
+        if ev_type == "gasha_card":
+            return self._handle_gasha_card(event, state)
+        if ev_type == "event_branch_diff":
+            return self._handle_event_branch_diff(event, state)
+        if ev_type == "wish_task_obs":
+            return self._handle_wish_task_obs(event, state)
         if ev_type == "unknown_entity":
             return self._handle_unknown_entity(event, state)
         return []
@@ -3734,6 +3858,8 @@ class CrowdDictObserver:
             if not _is_strict_int(raw_iid) or raw_iid <= 0:
                 continue
             iid = int(raw_iid)
+            if not is_valid_store_item_id_for_crowd(iid, fam):
+                continue
             if iid in KNOWN_SHIRAKAMI_STORE_IDS:
                 continue
             if fam == "blizzard" and iid in cc.BLIZZARD_STORE_ITEM_CATALOG:
@@ -3785,9 +3911,11 @@ class CrowdDictObserver:
         if not _is_strict_int(raw_iid) or raw_iid <= 0:
             return []
         iid = int(raw_iid)
+        fam = _resolve_chapter_family(event, state)
+        if not is_valid_store_item_id_for_crowd(iid, fam):
+            return []
         if iid in KNOWN_SHIRAKAMI_STORE_IDS:
             return []
-        fam = _resolve_chapter_family(event, state)
         lineup = _extract_lineup_ids(event, state)
         round_num = event.get("round", (state or {}).get("round") if isinstance(state, dict) else None)
 
@@ -4220,12 +4348,20 @@ class CrowdDictObserver:
             base_cid, upg_tier = cc.resolve_blizzard_gashapon_base_and_tier(cid, trans_id_list=trans_list)
             is_known_static = base_cid is not None
             overlay_hit = None if is_known_static else lookup_overlay_blizzard_gasha(cid, trans_id_list=trans_list)
+            if not is_known_static and overlay_hit is None:
+                spec_hit = lookup_overlay_gasha_spec(cid, fam, trans_id_list=trans_list)
+                if isinstance(spec_hit, dict) and not spec_hit.get("provisional"):
+                    overlay_hit = spec_hit
         else:
             base_cid, upg_tier = _normalize_legacy_gasha_id(cid)
             is_known_static = base_cid in cc.GASHAPON_CFG_NOTES
             if not is_known_static:
                 base_cid = None
             overlay_hit = None
+            if not is_known_static:
+                spec_hit = lookup_overlay_gasha_spec(cid, fam, trans_id_list=trans_list)
+                if isinstance(spec_hit, dict) and not spec_hit.get("provisional"):
+                    overlay_hit = spec_hit
 
         if _is_strict_int(event.get("upgrade_tier")) and int(event["upgrade_tier"]) in (0, 1, 2):
             upg_tier = max(upg_tier, int(event["upgrade_tier"]))
@@ -4253,6 +4389,21 @@ class CrowdDictObserver:
         raw_price = event.get("price_paid", event.get("price"))
         price_i = int(raw_price) if (_is_strict_int(raw_price) and raw_price >= 0) else 0
 
+        # 兼容读取 max_ps_delta，或在仅提供 ps_cap_before/ps_cap_after 且 ps_max_confirmed=True 时自动推导
+        max_ps_delta_i: Optional[int] = None
+        ps_max_confirmed = bool(event.get("ps_max_confirmed", False))
+        raw_mpd = event.get("max_ps_delta")
+        if _is_strict_int(raw_mpd):
+            if ("ps_max_confirmed" not in event) or ps_max_confirmed:
+                max_ps_delta_i = int(raw_mpd)
+        else:
+            cap_before = event.get("ps_cap_before")
+            cap_after = event.get("ps_cap_after")
+            if ps_max_confirmed and _is_strict_int(cap_before) and _is_strict_int(cap_after):
+                max_ps_delta_i = int(cap_after) - int(cap_before)
+        if max_ps_delta_i is not None and not (-100 <= max_ps_delta_i <= 100):
+            max_ps_delta_i = None
+
         gasha_gold_gate = (
             atomic_clean
             and mates == 0
@@ -4261,30 +4412,95 @@ class CrowdDictObserver:
             and (not has_talent_mod)
         )
 
-        # 未通过扭蛋纯净门禁：未知项仅降级为 info_only，已知项直接丢弃绝不误报！
+        # 未通过 gold 门禁：
+        # - 已知扭蛋一律静默丢弃（绝不误报暗改）；
+        # - 未知扭蛋若满足 atomic_clean 且非过期池，则走 silver 纯净边界隔离档（保留纯净结构真值，mates>0 严禁锁维/反算）；
+        # - 否则降级为 unknown_id (info_only)。
         if not gasha_gold_gate:
-            if not is_known_static and overlay_hit is None:
-                payload_fb: dict[str, Any] = {
-                    "cfg_id": cid,
-                    "mates": max(0, mates),
-                    "has_ponto": has_ponto,
-                    "price_clean": price_clean,
-                }
-                if _is_strict_int(round_num) and round_num > 0:
-                    payload_fb["round"] = int(round_num)
-                if raw_price is not None and _is_strict_int(raw_price) and raw_price >= 0:
-                    payload_fb["price" if price_clean else "price_paid"] = int(raw_price)
-                if trans_list:
-                    payload_fb["trans_id_list"] = trans_list
-                return [{
-                    "obs_key": f"gasha:{fam}:{cid}",
-                    "obs_kind": "unknown_id",
-                    "chapter_family": fam,
-                    "clean_grade": "info_only",
-                    "conflict_local": 0,
-                    "payload": payload_fb,
-                }]
-            return []
+            if is_known_static or overlay_hit is not None:
+                return []
+            if atomic_clean and (not gasha_pool_stale):
+                stat_deltas_s, clean_stat_s = _extract_stat_deltas_and_clean(event, state)
+                prop_max_deltas_s = _extract_prop_max_deltas(event)
+                ps_delta_s, ps_before_s, ps_after_s, ps_cap_s, clean_ps_s = _extract_ps_and_clean(event, state)
+                states_added_s = _extract_int_list(event.get("states_added"))
+                gold_delta_raw_s = event.get("gold_delta")
+                gold_delta_s = int(gold_delta_raw_s) if _is_strict_int(gold_delta_raw_s) else None
+                # 核心纯净边界：mates > 0 或 has_ponto 时队友/碰头可能附赠额外属性维/精力/金币，
+                # 强制 clean_stat=False, clean_ps=False，绝不计算/写入 base_lo/base_hi/inferred_*！
+                eff_clean_stat_s = False if (mates > 0 or has_ponto) else clean_stat_s
+                eff_clean_ps_s = False if (mates > 0 or has_ponto) else clean_ps_s
+                has_any_signal = bool(
+                    prop_max_deltas_s
+                    or (max_ps_delta_i is not None and max_ps_delta_i != 0)
+                    or states_added_s
+                    or stat_deltas_s
+                    or ps_delta_s != 0
+                    or (gold_delta_s is not None and gold_delta_s != 0)
+                )
+                if has_any_signal:
+                    payload_sv: dict[str, Any] = {
+                        "cfg_id": cid,
+                        "mates": max(0, mates),
+                        "has_ponto": has_ponto,
+                        "price_clean": price_clean,
+                        "atomic_clean": True,
+                        "clean_stat": eff_clean_stat_s,
+                        "clean_ps": eff_clean_ps_s,
+                    }
+                    if _is_strict_int(round_num) and round_num > 0:
+                        payload_sv["round"] = int(round_num)
+                    if raw_price is not None and _is_strict_int(raw_price) and raw_price >= 0:
+                        payload_sv["price" if price_clean else "price_paid"] = int(raw_price)
+                    if trans_list:
+                        payload_sv["trans_id_list"] = trans_list
+                    if prop_max_deltas_s:
+                        payload_sv["prop_max_deltas"] = prop_max_deltas_s
+                    if max_ps_delta_i is not None and max_ps_delta_i != 0:
+                        payload_sv["max_ps_delta"] = max_ps_delta_i
+                    if states_added_s:
+                        payload_sv["states_added"] = states_added_s
+                    if stat_deltas_s:
+                        payload_sv["stat_deltas"] = {str(k): v for k, v in sorted(stat_deltas_s.items())}
+                    if gold_delta_s is not None:
+                        payload_sv["gold_delta"] = gold_delta_s
+                    if ps_delta_s != 0:
+                        payload_sv["ps_delta"] = ps_delta_s
+                        if ps_before_s is not None:
+                            payload_sv["ps_before"] = ps_before_s
+                        if ps_after_s is not None:
+                            payload_sv["ps_after"] = ps_after_s
+                        if ps_cap_s is not None:
+                            payload_sv["ps_cap"] = ps_cap_s
+                    return [{
+                        "obs_key": f"gasha:{fam}:{cid}",
+                        "obs_kind": "gasha_diff",
+                        "chapter_family": fam,
+                        "clean_grade": "silver",
+                        "conflict_local": 0,
+                        "payload": payload_sv,
+                    }]
+
+            payload_fb: dict[str, Any] = {
+                "cfg_id": cid,
+                "mates": max(0, mates),
+                "has_ponto": has_ponto,
+                "price_clean": price_clean,
+            }
+            if _is_strict_int(round_num) and round_num > 0:
+                payload_fb["round"] = int(round_num)
+            if raw_price is not None and _is_strict_int(raw_price) and raw_price >= 0:
+                payload_fb["price" if price_clean else "price_paid"] = int(raw_price)
+            if trans_list:
+                payload_fb["trans_id_list"] = trans_list
+            return [{
+                "obs_key": f"gasha:{fam}:{cid}",
+                "obs_kind": "unknown_id",
+                "chapter_family": fam,
+                "clean_grade": "info_only",
+                "conflict_local": 0,
+                "payload": payload_fb,
+            }]
 
         stat_deltas, clean_stat = _extract_stat_deltas_and_clean(event, state)
         prop_max_deltas = _extract_prop_max_deltas(event)
@@ -4418,7 +4634,7 @@ class CrowdDictObserver:
             clean_grade = "gold"
         elif pos_stats and not neg_stats and clean_stat and not bucket_unambiguous:
             clean_grade = "silver"
-        elif states_added or prop_max_deltas or (ps_delta != 0 and clean_ps):
+        elif states_added or prop_max_deltas or (max_ps_delta_i is not None and max_ps_delta_i != 0) or (ps_delta != 0 and clean_ps):
             clean_grade = "silver"
         else:
             clean_grade = "info_only"
@@ -4428,6 +4644,7 @@ class CrowdDictObserver:
             "mates": 0,
             "has_ponto": False,
             "price_clean": price_clean,
+            "atomic_clean": True,
             "mult_num": mult_num,
             "mult_den": mult_den,
             "clean_stat": clean_stat,
@@ -4446,6 +4663,8 @@ class CrowdDictObserver:
             payload_g["stat_deltas"] = {str(k): v for k, v in sorted(stat_deltas.items())}
         if prop_max_deltas:
             payload_g["prop_max_deltas"] = prop_max_deltas
+        if max_ps_delta_i is not None and max_ps_delta_i != 0:
+            payload_g["max_ps_delta"] = max_ps_delta_i
         if states_added:
             payload_g["states_added"] = states_added
         if gold_delta_i is not None:
@@ -4547,16 +4766,267 @@ class CrowdDictObserver:
             "payload": payload,
         }]
 
+    def _handle_gasha_card(self, event: dict, state: Optional[dict]) -> list[dict]:
+        """
+        v2 解耦扭蛋卡面观测构造器（obs_kind='gasha_card'）：
+        强制落实四重防误截硬闸 + 第 5 条雪原 PPA 紫泡剥离真机排雷规则：
+        1. 前景焦点硬闸（foreground_verified 必须显式为 True）；
+        2. UI 选框锚点 + 日志 price 一致硬闸（ui_anchor_verified & price_aligned）；
+        3. 仅未知 ID 触发（静态表、blizzard_gashapon 与非 provisional gasha_specs 均未命中）；
+        4. card_desc 先合并空白并剥离 PPA 紫泡，再与 card_title 一并过反聊天与强化隐私校验。
+        """
+        raw_cid = event.get("cfg_id", event.get("orig_cfg_id"))
+        if not (_is_strict_int(raw_cid) and raw_cid > 0):
+            return []
+        cid = int(raw_cid)
+
+        # 硬闸 1 & 2：前景焦点 + UI 结构锚点 + 价格一致（全部 fail-closed，缺省一律拒收）
+        if not bool(event.get("foreground_verified", False)):
+            return []
+        if not bool(event.get("ui_anchor_verified", False)) or not bool(event.get("price_aligned", False)):
+            return []
+
+        fam = _resolve_chapter_family(event, state)
+        trans_list = _extract_int_list(event.get("trans_id_list"), max_len=6)
+
+        # 硬闸 3：仅未知 ID 触发
+        if fam == "blizzard" and 30000 <= cid <= 39999:
+            st_base, _ = cc.resolve_blizzard_gashapon_base_and_tier(cid, trans_id_list=trans_list)
+            if st_base is not None:
+                return []
+            if lookup_overlay_blizzard_gasha(cid, trans_id_list=trans_list) is not None:
+                return []
+            ov_spec = lookup_overlay_gasha_spec(cid, fam, trans_id_list=trans_list)
+            if isinstance(ov_spec, dict) and not ov_spec.get("provisional"):
+                return []
+        else:
+            base_legacy, _ = _normalize_legacy_gasha_id(cid)
+            if base_legacy in cc.GASHAPON_CFG_NOTES:
+                return []
+            ov_spec = lookup_overlay_gasha_spec(cid, fam, trans_id_list=trans_list)
+            if isinstance(ov_spec, dict) and not ov_spec.get("provisional"):
+                return []
+
+        # 硬闸 4 + 第 5 条真机排雷：剥离雪原 PPA 紫泡并拦截聊天文本/隐私
+        raw_title = str(event.get("card_title", event.get("title")) or "").strip()
+        raw_desc = normalize_card_desc_text(event.get("card_desc", event.get("body") or ""))
+        if not is_safe_card_title(raw_title) or is_polluted_gasha_ocr_title(raw_title, cfg_id=cid):
+            return []
+        if not is_safe_card_desc(raw_desc):
+            return []
+
+        lineup = _extract_lineup_ids(event, state)
+        sels = (state or {}).get("weekend_selections") if isinstance(state, dict) else None
+        act_disc = isinstance(sels, dict) and isinstance(sels.get(17), dict) and sels[17].get("status") == 2
+        has_disc = bool(event.get("has_discount") or act_disc or (lineup & GASHA_DISCOUNT_CHAR_IDS))
+        if "price_clean" in event:
+            price_clean = bool(event["price_clean"]) and not has_disc
+        else:
+            price_clean = not has_disc
+
+        payload: dict[str, Any] = {
+            "cfg_id": cid,
+            "card_title": raw_title[:24],
+            "card_desc": raw_desc[:80],
+            "price_clean": price_clean,
+        }
+        round_num = event.get("round", (state or {}).get("round") if isinstance(state, dict) else None)
+        if _is_strict_int(round_num) and round_num > 0:
+            payload["round"] = int(round_num)
+        raw_price = event.get("price", event.get("price_paid"))
+        if _is_strict_int(raw_price) and raw_price >= 0:
+            payload["price" if price_clean else "price_paid"] = int(raw_price)
+        if trans_list:
+            payload["trans_id_list"] = trans_list
+        upg_tier = event.get("upgrade_tier")
+        if _is_strict_int(upg_tier) and int(upg_tier) in (0, 1, 2):
+            payload["upgrade_tier"] = int(upg_tier)
+        t_color = str(event.get("tier_color") or "").strip().lower()
+        if t_color and t_color in GASHA_TIER_COLORS:
+            payload["tier_color"] = t_color
+        conf = event.get("confidence")
+        if _is_finite_num(conf) and 0.0 <= float(conf) <= 1.0:
+            payload["confidence"] = round(float(conf), 4)
+        raw_reason = str(event.get("reason") or "").strip()
+        if raw_reason:
+            payload["reason"] = raw_reason[:MAX_PAYLOAD_STR_LEN]
+
+        # 可选 base_cfg_id（仅命中确定性老模板且不违反雪原专属新蛋族硬隔离时附带）
+        base_id = event.get("base_cfg_id")
+        if (
+            _is_strict_int(base_id)
+            and base_id in cc.GASHAPON_CFG_NOTES
+            and not is_approx_gasha_ocr_reason(raw_reason)
+            and not (fam == "blizzard" and is_blizzard_exclusive_gasha_id(cid) and int(base_id) < 30000)
+        ):
+            payload["base_cfg_id"] = int(base_id)
+
+        # 扁平化透传无歧义结构化 inferred_spec（严禁写入 gain，统一使用 per_stat_gain）
+        inferred_spec = event.get("inferred_spec")
+        if isinstance(inferred_spec, dict):
+            spec_int_bounds = (
+                ("stat", 101, 106),
+                ("per_stat_gain", 0, 300),
+                ("gain_min", 0, 300),
+                ("gain_max", 0, 300),
+                ("ps_gain", -120, 200),
+                ("ps_cap_delta", -50, 50),
+                ("extra_gold", 0, 500),
+                ("instant_gold", 0, 500),
+                ("train_ps_cost_pct", -50, 100),
+                ("train_ps_cost_turns", 0, 30),
+                ("sure_success_days", 0, 20),
+                ("gasha_high_tier_prob_pct", 0, 100),
+                ("gasha_price_add", 0, 100),
+            )
+            for sk, slo, shi in spec_int_bounds:
+                sv = inferred_spec.get(sk)
+                if _is_strict_int(sv) and slo <= int(sv) <= shi:
+                    payload[sk] = int(sv)
+            if isinstance(inferred_spec.get("stats"), list) and 2 <= len(inferred_spec["stats"]) <= 6:
+                st_dims = [int(x) for x in inferred_spec["stats"] if _is_strict_int(x) and 101 <= int(x) <= 106]
+                if len(st_dims) == len(inferred_spec["stats"]) and len(set(st_dims)) == len(st_dims):
+                    payload["stats"] = st_dims
+            for sbk in ("rec_one_stat", "rec_two_stats", "drain_all_ps", "no_drain_ps"):
+                if isinstance(inferred_spec.get(sbk), bool) and inferred_spec[sbk]:
+                    payload[sbk] = True
+
+        clean_grade = (
+            "gold"
+            if (_is_finite_num(conf) and float(conf) >= MIN_GASHA_OCR_CONFIDENCE)
+            else "silver"
+        )
+        return [{
+            "obs_key": f"gasha:{fam}:{cid}",
+            "obs_kind": "gasha_card",
+            "chapter_family": fam,
+            "clean_grade": clean_grade,
+            "conflict_local": 0,
+            "payload": payload,
+        }]
+
+    def _handle_event_branch_diff(self, event: dict, state: Optional[dict]) -> list[dict]:
+        """纯数字零 OCR 剧情/心愿分支结算差分（obs_kind='event_branch_diff'）。"""
+        ev_id = event.get("event_id")
+        br_idx = event.get("branch_idx")
+        if not (_is_strict_int(ev_id) and ev_id > 0):
+            return []
+        if not (_is_strict_int(br_idx) and 1 <= br_idx <= 10):
+            return []
+        # 跳过球星卡动态缩放事件（100000..199999）
+        if 100000 <= ev_id < 200000:
+            return []
+        # 硬锁「只补未知、绝不覆写静态已知」：跳过静态表或 overlay 已收录的 (event_id, branch_idx)
+        if is_known_static_event_choice(int(ev_id), int(br_idx)):
+            return []
+        ov_ev = lookup_overlay_event_choice(int(ev_id))
+        if isinstance(ov_ev, dict):
+            ov_branches = ov_ev.get("branches")
+            if isinstance(ov_branches, dict) and str(int(br_idx)) in ov_branches:
+                return []
+        fam = _resolve_chapter_family(event, state)
+        atomic_clean = bool(event.get("atomic_clean", False))
+        payload: dict[str, Any] = {
+            "event_id": int(ev_id),
+            "branch_idx": int(br_idx),
+            "atomic_clean": atomic_clean,
+        }
+        round_num = event.get("round", (state or {}).get("round") if isinstance(state, dict) else None)
+        if _is_strict_int(round_num) and round_num > 0:
+            payload["round"] = int(round_num)
+        main_cid = event.get("main_char_id", (state or {}).get("main_char_id") if isinstance(state, dict) else None)
+        if _is_strict_int(main_cid) and main_cid > 0:
+            payload["main_char_id"] = int(main_cid)
+        for fk in ("ps_delta", "gold_delta"):
+            v = event.get(fk)
+            if _is_strict_int(v):
+                payload[fk] = int(v)
+        prop_d = _to_int_stat_map(event.get("prop_deltas"))
+        if prop_d:
+            payload["prop_deltas"] = {str(k): v for k, v in sorted(prop_d.items()) if v != 0}
+        prop_max_d = _to_int_stat_map(event.get("prop_max_deltas"))
+        if prop_max_d:
+            payload["prop_max_deltas"] = {str(k): v for k, v in sorted(prop_max_d.items()) if v != 0}
+        st_added = _extract_int_list(event.get("states_added"))
+        if st_added:
+            payload["states_added"] = st_added
+
+        return [{
+            "obs_key": f"event:{fam}:{int(ev_id)}_{int(br_idx)}",
+            "obs_kind": "event_branch_diff",
+            "chapter_family": fam,
+            "clean_grade": "gold" if atomic_clean else "silver",
+            "conflict_local": 0,
+            "payload": payload,
+        }]
+
+    def _handle_wish_task_obs(self, event: dict, state: Optional[dict]) -> list[dict]:
+        """纯数字零 OCR 通用 edu_target_task 角色心愿任务观测（obs_kind='wish_task_obs'）。"""
+        t_id = event.get("task_cfg_id")
+        if not (_is_strict_int(t_id) and t_id > 0):
+            return []
+        if lookup_overlay_wish_task(int(t_id)) is not None:
+            return []
+        phase = str(event.get("obs_phase") or "").strip().lower()
+        if phase not in WISH_TASK_OBS_PHASES:
+            return []
+        fam = _resolve_chapter_family(event, state)
+        payload: dict[str, Any] = {
+            "task_cfg_id": int(t_id),
+            "obs_phase": phase,
+        }
+        round_num = event.get("round", (state or {}).get("round") if isinstance(state, dict) else None)
+        if _is_strict_int(round_num) and round_num > 0:
+            payload["round"] = int(round_num)
+        main_cid = event.get("main_char_id", (state or {}).get("main_char_id") if isinstance(state, dict) else None)
+        if _is_strict_int(main_cid) and main_cid > 0:
+            payload["main_char_id"] = int(main_cid)
+        for fk in (
+            "progress_before",
+            "progress_after",
+            "left_round",
+            "inferred_stat_id",
+            "reward_ps_delta",
+            "reward_gold_delta",
+        ):
+            v = event.get(fk)
+            if _is_strict_int(v):
+                if fk == "inferred_stat_id" and int(v) not in (0, 101, 102, 103, 104, 105, 106):
+                    continue
+                payload[fk] = int(v)
+        inf_kind = str(event.get("inferred_kind") or "").strip().lower()
+        if inf_kind and inf_kind in WISH_TASK_OBS_INFERRED_KINDS:
+            payload["inferred_kind"] = inf_kind
+        r_props = _to_int_stat_map(event.get("reward_prop_deltas"))
+        if r_props:
+            payload["reward_prop_deltas"] = {str(k): v for k, v in sorted(r_props.items()) if v != 0}
+        r_pmax = _to_int_stat_map(event.get("reward_prop_max_deltas"))
+        if r_pmax:
+            payload["reward_prop_max_deltas"] = {str(k): v for k, v in sorted(r_pmax.items()) if v != 0}
+        r_states = _extract_int_list(event.get("reward_states_added"))
+        if r_states:
+            payload["reward_states_added"] = r_states
+
+        return [{
+            "obs_key": f"wish:{fam}:{int(t_id)}",
+            "obs_kind": "wish_task_obs",
+            "chapter_family": fam,
+            "clean_grade": "gold" if phase == "completed" else "silver",
+            "conflict_local": 0,
+            "payload": payload,
+        }]
+
     def _handle_store_ocr(self, event: dict, state: Optional[dict]) -> list[dict]:
         """商店详情按需 OCR 白名单观测构造器（零原图、零路径、严格过滤脏标题与近似规则）。"""
         raw_iid = event.get("item_id")
         if not (_is_strict_int(raw_iid) and raw_iid > 0):
             return []
         iid = int(raw_iid)
+        fam = _resolve_chapter_family(event, state)
+        if not is_valid_store_item_id_for_crowd(iid, fam):
+            return []
         if iid in KNOWN_SHIRAKAMI_STORE_IDS:
             return []
-
-        fam = _resolve_chapter_family(event, state)
         # 硬锁：静态表已收录项不再重复报 OCR 补录
         if fam == "blizzard" and iid in cc.BLIZZARD_STORE_ITEM_CATALOG:
             return []

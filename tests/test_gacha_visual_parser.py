@@ -1098,14 +1098,26 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
             {"idx": 3, "cfg_id": 30055, "price": 80, "mates": 1},
         ]
         resolved = {
-            1: {"base_cfg_id": 1127, "cfg_id": 1127, "upgrade_tier": 0, "title": "极寒苦行", "reason": "recommended_two_stats_approx", "confidence": 0.65, "tier_color": "gold"},
-            2: {"base_cfg_id": 95, "cfg_id": 95, "upgrade_tier": 0, "title": "# 30319", "reason": "minigame_boost_95_96", "confidence": 0.94, "tier_color": "purple"},
-            3: {"base_cfg_id": 95, "cfg_id": 95, "upgrade_tier": 1, "title": "小游戏强化", "reason": "minigame_boost_95_96", "confidence": 0.94, "tier_color": "purple"},
+            1: {"base_cfg_id": 1127, "cfg_id": 1127, "upgrade_tier": 0, "title": "极寒苦行", "reason": "recommended_two_stats_approx", "confidence": 0.65, "tier_color": "gold", "foreground_verified": True},
+            2: {"base_cfg_id": 95, "cfg_id": 95, "upgrade_tier": 0, "title": "# 30319", "reason": "minigame_boost_95_96", "confidence": 0.94, "tier_color": "purple", "foreground_verified": True},
+            3: {"base_cfg_id": 95, "cfg_id": 95, "upgrade_tier": 1, "title": "小游戏强化", "reason": "minigame_boost_95_96", "confidence": 0.94, "tier_color": "purple", "foreground_verified": True},
         }
         gvp.apply_visual_blizzard_unknown_gacha_to_state(st, resolved)
         evs = [e for e in (st.get("_crowd_events") or []) if e.get("type") == "gasha_ocr"]
         self.assertEqual(len(evs), 1)
         self.assertEqual(evs[0]["cfg_id"], 30055)
+
+        # 3b) 非前台抓帧（foreground_verified=False 或缺失）允许本地 HUD 生效，但严禁发射 gasha_ocr 上报
+        st_nofg = esm.make_initial_state()
+        st_nofg["chapter_cfg_id"] = 6
+        st_nofg["gashapon_list"] = [{"idx": 1, "cfg_id": 30055, "price": 80, "mates": 1}]
+        self.assertTrue(
+            gvp.apply_visual_blizzard_unknown_gacha_to_state(
+                st_nofg,
+                {1: {"base_cfg_id": 95, "cfg_id": 95, "upgrade_tier": 1, "title": "小游戏强化", "reason": "minigame_boost_95_96", "confidence": 0.94, "tier_color": "purple", "foreground_verified": False}},
+            )
+        )
+        self.assertEqual([e for e in (st_nofg.get("_crowd_events") or []) if e.get("type") == "gasha_ocr"], [])
 
         # 4) 基础款「小游戏强化」正文含「小游戏额外获得20点体能」，不得被误判 upgrade_tier=1
         r_mg95 = gvp.match_gacha_card_from_text(
@@ -1227,6 +1239,106 @@ class TestGachaChainOfflineReferenceImages(unittest.TestCase):
         )
         self.assertTrue(is_unk)
         self.assertIn("未收录", str((eff_vo or {}).get("short") or ""))
+
+    def test_blizzard_ppa_bubble_strip_and_cold_temper_30308_gasha_card_gates(self) -> None:
+        """刀 2：雪原紫泡容错剥离（含漏认 + / 误认 十）、拆 30308 凑 30307 旧逻辑与 gasha_card 四重防误截硬闸。"""
+        # 1) 雪原 PPA 紫泡各种 OCR 形态剥离，同时不误伤 4回合 / +10%
+        cases = (
+            ("体能、意识各+60\n[+48]，本局精力上限-15", "体能、意识各+60，本局精力上限-15"),
+            ("体能、意识各+60 [48]，本局精力上限-15", "体能、意识各+60，本局精力上限-15"),
+            ("体能、意识各+60 [十48]，本局精力上限-15", "体能、意识各+60，本局精力上限-15"),
+            ("体能、意识各+105 (+63)，本局精力上限-20", "体能、意识各+105，本局精力上限-20"),
+            ("体能、意识各+105 十63，本局精力上限-20", "体能、意识各+105，本局精力上限-20"),
+            ("体能、意识各+105 63，本局精力上限-20", "体能、意识各+105，本局精力上限-20"),
+            ("随机1项推荐属性+36~128 [十43]", "随机1项推荐属性+36~128"),
+            ("两项推荐属性各+78，立刻扣除40精力且4回合训练精力消耗+10%", "两项推荐属性各+78，立刻扣除40精力且4回合训练精力消耗+10%"),
+        )
+        for raw_txt, exp_txt in cases:
+            self.assertEqual(gvp.normalize_gacha_card_desc(raw_txt), exp_txt, raw_txt)
+
+        # 2) 紫蛋 30307「以寒淬骨」仍精准命中；金蛋 30308「以寒淬骨+」严禁凑成 30307，输出剥离紫泡的 card_desc 与 per_stat_gain
+        m_30307 = gvp.match_gacha_card_from_text(
+            ["以寒淬骨", "体能、意识各+60 [十48]，本局精力上限-15", "80"],
+            tier_color="purple",
+            price_override=80,
+        )
+        self.assertTrue(m_30307["matched"])
+        self.assertEqual(m_30307["base_cfg_id"], 30307)
+        self.assertEqual(m_30307["card_desc"], "体能、意识各+60，本局精力上限-15")
+
+        m_30308 = gvp.match_gacha_card_from_text(
+            ["以寒淬骨+", "体能、意识各+105", "[+63]，本局精力上限-20", "100"],
+            tier_color="gold",
+            price_override=100,
+        )
+        self.assertFalse(m_30308["matched"])
+        self.assertEqual(m_30308["base_cfg_id"], 0)
+        self.assertEqual(m_30308["card_title"], "以寒淬骨+")
+        self.assertEqual(m_30308["card_desc"], "体能、意识各+105，本局精力上限-20")
+        self.assertEqual(m_30308["ocr_price"], 100)
+        self.assertEqual(
+            m_30308["inferred_spec"],
+            {"stats": [104, 106], "per_stat_gain": 105, "ps_cap_delta": -20},
+        )
+
+        # 3) 四重防误截硬闸：前景焦点 + 价格一致 + 仅未知 ID + 文本清洗
+        img = Image.new("RGB", (1280, 720), (242, 244, 248))
+
+        class _GoldColdTemperOcr:
+            def recognize_text(self, _crop, single_line: bool = False):
+                return {
+                    "ok": True,
+                    "lines": ["以寒淬骨+", "体能、意识各+105 [十63]，本局精力上限-20", "100"],
+                    "text": "",
+                }
+
+        st = sm.make_initial_state()
+        st["chapter_cfg_id"] = 6
+        st["exp_round"] = 20
+        st["round"] = 20
+        st["gashapon_list"] = [
+            {"idx": 1, "cfg_id": 30001, "price": 60, "mates": 0},
+            {"idx": 2, "cfg_id": 30308, "price": 100, "mates": 0, "trans_id_list": [30308, 30320, 30332]},
+            {"idx": 3, "cfg_id": 30004, "price": 60, "mates": 0},
+        ]
+        pool_sig = gvp.build_blizzard_gacha_pool_sig(st)
+
+        # 3a) 前台未验证 -> emit 返回 0
+        parsed_nofg = gvp.parse_blizzard_unknown_gacha_frame(
+            img,
+            base_pool=st["gashapon_list"],
+            target_slots={2},
+            ocr_engine=_GoldColdTemperOcr(),
+            foreground_verified=False,
+        )
+        self.assertEqual(
+            gvp.emit_visual_blizzard_gasha_card_observations(
+                st, parsed_nofg["card_observations_by_idx"], expected_pool_sig=pool_sig
+            ),
+            0,
+        )
+
+        # 3b) 前台验证通过 + 价格对齐 + 未知雪原新蛋 30308 -> 干净发射 gasha_card 且无紫泡
+        parsed_fg = gvp.parse_blizzard_unknown_gacha_frame(
+            img,
+            base_pool=st["gashapon_list"],
+            target_slots={2},
+            ocr_engine=_GoldColdTemperOcr(),
+            foreground_verified=True,
+        )
+        self.assertIn(2, parsed_fg["card_observations_by_idx"])
+        self.assertEqual(
+            gvp.emit_visual_blizzard_gasha_card_observations(
+                st, parsed_fg["card_observations_by_idx"], expected_pool_sig=pool_sig
+            ),
+            1,
+        )
+        evs = st.get("_crowd_events") or []
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["type"], "gasha_card")
+        self.assertEqual(evs[0]["cfg_id"], 30308)
+        self.assertEqual(evs[0]["card_desc"], "体能、意识各+105，本局精力上限-20")
+        self.assertNotIn("base_cfg_id", evs[0])
 
 
 if __name__ == "__main__":

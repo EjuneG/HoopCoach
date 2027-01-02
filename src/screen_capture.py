@@ -1127,3 +1127,45 @@ def query_game_window_xid() -> str:
     """通过 xwininfo 只读获取当前可见游戏窗口 XID（供选技能视觉自学习小图抓取使用）。"""
     _, wid = query_game_window_display_and_xid()
     return wid
+
+
+def is_game_window_foreground(hwnd: Optional[int] = None) -> bool:
+    """
+    只读检测《篮球少女》游戏主窗口当前是否位于系统前台焦点。
+    用于 gasha_card / 商店按需视觉 OCR 前台焦点硬闸（防止微信/QQ/浏览器弹窗遮挡误截）。
+    任一环境异常或无法确认前台时一律保守返回 False。
+    """
+    if IS_WINDOWS:
+        try:
+            target = int(hwnd or _find_windows_game_hwnd() or 0)
+            if target <= 0:
+                return False
+            user32 = ctypes.windll.user32
+            _set_ctypes_sig(user32, "GetForegroundWindow", [], ctypes.c_void_p)
+            fg = int(user32.GetForegroundWindow() or 0)
+            return fg > 0 and fg == target
+        except Exception:
+            return False
+
+    try:
+        wid_s = _find_linux_game_window_id()
+        if not wid_s:
+            return False
+        target_id = int(str(wid_s).strip(), 0)
+        if target_id <= 0:
+            return False
+        if not shutil.which("xprop"):
+            return False
+        out = subprocess.check_output(
+            ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=0.25,
+        )
+        m = re.search(r"window id #\s*(0x[0-9a-fA-F]+|\d+)", out)
+        if not m:
+            return False
+        active_id = int(m.group(1), 0)
+        return active_id > 0 and active_id == target_id
+    except Exception:
+        return False

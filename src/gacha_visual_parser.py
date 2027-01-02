@@ -58,11 +58,191 @@ _STAT_CN_BY_OFFSET: tuple[str, ...] = ("投射", "弹跳", "防守", "体能", "
 _RE_PLUS_NUM = re.compile(r"\+\s*(\d+)")
 # 随机区间属性增益（如 `+36 ~ 128` / `+15~60` / `+36至128`），避免把区间下限误当固定值
 _RE_RANGE_PLUS = re.compile(r"\+\s*(\d{1,3})\s*[~～\-－—至到]\s*\+?\s*(\d{1,3})")
-# 雪原扭蛋建筑 PPA 紫色/火焰泡泡（支持紧跟单值 `+20 +5` / `+48(+12)` 以及紧跟区间 `+36~128(+43)` / `+36~128+43`）
+# 雪原扭蛋建筑 PPA 紫色/火焰泡泡（兼顾方括号/圆括号/无括号，以及发光紫泡偶发漏认 `+` 或误认 `十`）
+# 例：`+60 [+48]` / `+60 [48]` / `+60 [十48]` / `+60(+48)` / `+60 +48` / `+60 十48` / `+60 48，`
+# 区间例：`+36~128 [+43]` / `+36~128 [十43]` / `+36~128 (43)` / `+36~128+43` / `+36~128 43`
+_PPA_TAIL_UNIT_GUARD = r"(?!\s*(?:%|回合|天|周|金|个|项|次|级|点|名|位|种|张|星|层))"
 _RE_BLIZZARD_RANGE_PPA_BUBBLE = re.compile(
-    r"(\+\s*\d{1,3}\s*[~～\-－—至到]\s*\+?\s*\d{1,3})(?:\s*\(\s*\+\s*(\d{1,3})\s*\)|\s*\+\s*(\d{1,3}))(?!\s*%)"
+    r"(\+\s*\d{1,3}\s*[~～\-－—至到]\s*\+?\s*\d{1,3})"
+    r"(?:"
+    r"\s*[\(\[]\s*[+＋十]?\s*(\d{1,3})\s*[\)\]]"
+    r"|\s*[+＋十]\s*(\d{1,3})" + _PPA_TAIL_UNIT_GUARD +
+    r"|\s+(\d{1,3})" + _PPA_TAIL_UNIT_GUARD +
+    r")(?!\s*%)"
 )
-_RE_BLIZZARD_PPA_BUBBLE = re.compile(r"(\+\s*\d{1,3})(?:\s*\(\s*\+\s*(\d{1,3})\s*\)|\s*\+\s*(\d{1,3}))(?!\s*%)")
+_RE_BLIZZARD_PPA_BUBBLE = re.compile(
+    r"(\+\s*\d{1,3})"
+    r"(?:"
+    r"\s*[\(\[]\s*[+＋十]?\s*(\d{1,3})\s*[\)\]]"
+    r"|\s*[+＋十]\s*(\d{1,3})" + _PPA_TAIL_UNIT_GUARD +
+    r"|\s+(\d{1,3})" + _PPA_TAIL_UNIT_GUARD +
+    r")(?!\s*%)"
+)
+
+
+def strip_blizzard_ppa_bubbles(text: str) -> tuple[str, list[int]]:
+    """
+    合并空白并剥离雪原扭蛋/商店卡面上的动态 PPA 紫色/火焰泡泡数值。
+    兼容：
+    - 全角/半角标点与跨行断句（先合并为单空格再剥离，防止 `+60\\n48` 粘成 `+6048`）；
+    - `[+48]` / `(+48)` / `+48` / `[48]` / `(48)` / `[十48]` / `(十48)` / `十48` / 紧跟空白的裸紫泡数字 `48`；
+    - 负向前瞻保护 `4回合`、`+10%` 等正常游戏句式不被误删。
+    返回 `(stripped_text, extracted_bubble_values)`。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return "", []
+    s = (
+        s.replace("＋", "+")
+        .replace("－", "-")
+        .replace("％", "%")
+        .replace("［", "[")
+        .replace("］", "]")
+        .replace("【", "[")
+        .replace("】", "]")
+        .replace("（", "(")
+        .replace("）", ")")
+        .replace("～", "~")
+    )
+    # 先合并跨行/连续空白为单空格，保留数字边界以便准确剥离无符号紫泡
+    s = re.sub(r"\s+", " ", s).strip()
+    bubbles: list[int] = []
+
+    def _on_bubble(m: re.Match) -> str:
+        bub = m.group(2) or m.group(3) or m.group(4)
+        if bub:
+            try:
+                bubbles.append(int(bub))
+            except ValueError:
+                pass
+        return m.group(1)
+
+    for _ in range(3):
+        prev = s
+        s = _RE_BLIZZARD_RANGE_PPA_BUBBLE.sub(_on_bubble, s)
+        s = _RE_BLIZZARD_PPA_BUBBLE.sub(_on_bubble, s)
+        if s == prev:
+            break
+    # 清理剥离后可能残留的空括号与多余空白（两侧均为数字时保留单空格防粘连）
+    s = re.sub(r"\[\s*\]|\(\s*\)", "", s)
+    s = re.sub(r"(?<!\d)\s+|\s+(?!\d)", "", s).strip()
+    return s, bubbles
+
+
+def normalize_gacha_card_desc(body: str) -> str:
+    """规范化用于 gasha_card 上报的扭蛋卡面效果说明：合并空白并彻底剥离雪原动态 PPA 紫泡/火焰泡。"""
+    cleaned, _ = strip_blizzard_ppa_bubbles(body)
+    return cleaned
+
+
+def _normalize_gacha_card_title(title: str) -> str:
+    """规范化用于 gasha_card 上报的扭蛋卡面标题：全角转半角并合并多余空白。"""
+    s = _normalize_card_text_line(title)
+    s = re.sub(r"\s+", "", s).strip()
+    return s[:24]
+
+
+def _infer_gasha_card_spec_from_text(
+    *,
+    title: str,
+    card_desc: str,
+    tier_color: str,
+    price: Optional[int],
+    nums_plus: list[int],
+    plus_ranges: list[tuple[int, int]],
+    visual_override: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    从已剥离紫泡的规范化卡面文本与解析线索中提取保守结构化 spec 线索（严格使用无歧义 `per_stat_gain`）。
+    仅用于 `gasha_card` 辅助审核台融合，不编造不确定字段。
+    """
+    spec: dict[str, Any] = {}
+    if isinstance(visual_override, dict):
+        st_single = visual_override.get("stat")
+        st_multi = visual_override.get("stats")
+        rec1 = bool(visual_override.get("rec_one_stat"))
+        rec2 = bool(visual_override.get("rec_two_stats"))
+        raw_gain = visual_override.get("gain")
+        if isinstance(st_multi, (list, tuple)) and 2 <= len(st_multi) <= 6:
+            dims = [int(x) for x in st_multi if isinstance(x, int) and 101 <= x <= 106]
+            if len(dims) == len(st_multi) and len(set(dims)) == len(dims):
+                spec["stats"] = dims
+                if isinstance(raw_gain, int) and raw_gain > 0:
+                    spec["per_stat_gain"] = max(1, raw_gain // len(dims))
+        elif isinstance(st_single, int) and 101 <= st_single <= 106:
+            spec["stat"] = st_single
+            if isinstance(raw_gain, int) and raw_gain > 0:
+                spec["per_stat_gain"] = raw_gain
+        elif rec2:
+            spec["rec_two_stats"] = True
+            if isinstance(raw_gain, int) and raw_gain > 0:
+                spec["per_stat_gain"] = max(1, raw_gain // 2)
+        elif rec1:
+            spec["rec_one_stat"] = True
+            if isinstance(raw_gain, int) and raw_gain > 0:
+                spec["per_stat_gain"] = raw_gain
+
+        for k in (
+            "gain_min",
+            "gain_max",
+            "ps_gain",
+            "ps_cap_delta",
+            "drain_all_ps",
+            "no_drain_ps",
+            "extra_gold",
+            "instant_gold",
+            "train_ps_cost_pct",
+            "train_ps_cost_turns",
+            "sure_success_days",
+            "gasha_high_tier_prob_pct",
+            "gasha_price_add",
+        ):
+            val = visual_override.get(k)
+            if val is not None and val is not False and val != 0:
+                spec[k] = val
+        return spec
+
+    # 未命中闭集模板时的纯声明保守提取（仅读显式属性+数值/区间/精力上限变化）
+    body_ns = card_desc
+    if not body_ns:
+        return spec
+    mentioned_dims: list[int] = []
+    for kw, (_off, sid) in _STAT_NAME_MAP.items():
+        if kw in body_ns and sid not in mentioned_dims:
+            mentioned_dims.append(sid)
+    if "全属性" in body_ns or "所有属性" in body_ns:
+        spec["stats"] = [101, 102, 103, 104, 105, 106]
+    elif "两项推荐" in body_ns or "2项推荐" in body_ns or "两个推荐" in body_ns:
+        spec["rec_two_stats"] = True
+    elif "推荐属性" in body_ns:
+        spec["rec_one_stat"] = True
+    elif len(mentioned_dims) == 1:
+        spec["stat"] = mentioned_dims[0]
+    elif 2 <= len(mentioned_dims) <= 6:
+        spec["stats"] = mentioned_dims
+
+    if plus_ranges:
+        lo_r, hi_r = plus_ranges[0]
+        if 1 <= lo_r <= hi_r <= 300:
+            spec["gain_min"] = lo_r
+            spec["gain_max"] = hi_r
+    elif nums_plus:
+        cand = next((n for n in nums_plus if 5 <= n <= 300), None)
+        if cand is not None and any(k in spec for k in ("stat", "stats", "rec_one_stat", "rec_two_stats")):
+            spec["per_stat_gain"] = cand
+
+    m_cap_drop = re.search(r"(?:精力|体力)上限\s*-\s*(\d{1,2})", body_ns)
+    if m_cap_drop:
+        cap_v = int(m_cap_drop.group(1))
+        if 1 <= cap_v <= 50:
+            spec["ps_cap_delta"] = -cap_v
+    else:
+        m_cap_add = re.search(r"(?:精力|体力)上限\s*\+\s*(\d{1,2})", body_ns)
+        if m_cap_add:
+            cap_v = int(m_cap_add.group(1))
+            if 1 <= cap_v <= 50:
+                spec["ps_cap_delta"] = cap_v
+    return spec
 # 通用副作用/负代价关键词：命中时禁止将老数值规则标为高置信精确模板上报众包 gold
 _GENERIC_SIDE_EFFECT_KW: tuple[str, ...] = (
     "精力", "消耗", "负面", "状态", "锁定", "回合", "献祭", "苦行",
@@ -641,31 +821,19 @@ def match_gacha_card_from_text(
       }
     """
     upgrade_tier, clean_lines, enh_line = _extract_upgrade_tier_and_clean_lines(raw_lines)
-    price, content_lines = _extract_price_from_lines(clean_lines)
-    if price_override is not None:
-        price = int(price_override)
+    ocr_price, content_lines = _extract_price_from_lines(clean_lines)
+    price = int(price_override) if price_override is not None else ocr_price
 
     compact_enh = _RE_CLEAN_SPACE.sub("", enh_line)
     has_astro_box = "占星" in compact_enh
     title, body = _split_title_and_body(content_lines, title_covered=has_astro_box)
+    card_title = _normalize_gacha_card_title(title)
     full_txt = f"{title} {body}".strip()
     compact_title = _RE_CLEAN_SPACE.sub("", title)
     compact_full = _RE_CLEAN_SPACE.sub("", full_txt)
-    body_ns_raw = re.sub(r"\s+", "", body)
-    # 剥离雪原建筑 PPA 紫色泡泡增量（如 `防守属性+20+5` -> 保留主值 `+20`，避免泡泡 `+5`/`+10`/`+6` 误导档位判别）
-    ppa_bubbles: list[int] = []
-
-    def _strip_ppa_match(m: re.Match) -> str:
-        bub = m.group(2) or m.group(3)
-        if bub:
-            try:
-                ppa_bubbles.append(int(bub))
-            except ValueError:
-                pass
-        return m.group(1)
-
-    body_ns = _RE_BLIZZARD_RANGE_PPA_BUBBLE.sub(_strip_ppa_match, body_ns_raw)
-    body_ns = _RE_BLIZZARD_PPA_BUBBLE.sub(_strip_ppa_match, body_ns)
+    # 合并空白并剥离雪原建筑 PPA 紫色/火焰泡泡（兼顾漏认 `+` 与误认 `十`），同时作为干净的 card_desc
+    card_desc, ppa_bubbles = strip_blizzard_ppa_bubbles(body)
+    body_ns = re.sub(r"\s+", "", card_desc)
     enh_ns = re.sub(r"\s+", "", enh_line)
     plus_cnt = _count_title_pluses(title)
     nums_plus = [int(x) for x in _RE_PLUS_NUM.findall(body_ns)]
@@ -678,7 +846,9 @@ def match_gacha_card_from_text(
 
     base_id = 0
     reason = ""
+    unmatched_reason = "unmatched_card_text"
     visual_override: Optional[dict[str, Any]] = None
+    explicit_inferred_spec: Optional[dict[str, Any]] = None
 
     # ── 1. 笔记继承 T0 真神彩蛋 (#82) ──
     if ("笔记" in compact_full) and any(k in compact_full for k in ("计算", "继承", "触发", "直接")):
@@ -806,8 +976,10 @@ def match_gacha_card_from_text(
             "short": f"🌈极光献祭·双推+{per_v}(-{ps_drop}体)",
         }
 
-    # ── 2.7 雪原负代价双维蛋「以寒淬骨 / 以寒淬骨+」（#30307：体能、意识各+60，本局精力上限-15）──
-    # 必须在下方第 16 条单属性直加前拦截，避免被误认作单维体能蛋 #13/#19 而漏算意识与精力上限-15
+    # ── 2.7 雪原负代价双维蛋「以寒淬骨」（#30307 紫蛋：体能、意识各+60，本局精力上限-15）──
+    # 必须在下方第 16 条单属性直加前拦截，避免被误认作单维体能蛋 #13/#19 而漏算意识与精力上限；
+    # 严禁将金蛋「以寒淬骨+」（#30308：体能意识各+105、上限-20、原价100）硬凑成 #30307：
+    # 命中金蛋特征时保持 base_id=0，由 gasha_card 带着剥离紫泡后的 card_desc 与 inferred_spec 干净上报。
     elif (
         ("以寒淬骨" in compact_title)
         or (
@@ -816,19 +988,34 @@ def match_gacha_card_from_text(
             and bool(re.search(r"(?:精力|体力)上限\s*[-－—]\s*\d{1,2}", body_ns))
         )
     ):
-        base_id = 30307
-        per_v = next((n for n in nums_plus if 20 <= n <= 150), 60)
+        per_v = next((n for n in nums_plus if 20 <= n <= 180), 60)
         m_cap_drop = re.search(r"(?:精力|体力)上限\s*[-－—]\s*(\d{1,2})", body_ns)
         cap_drop = int(m_cap_drop.group(1)) if m_cap_drop else 15
-        tier_ico = "✨" if (plus_cnt >= 1 or tier_color == "gold") else "🟣"
-        reason = "blizzard_cold_temper_30307"
-        visual_override = {
-            "stat": 0,
-            "stats": (104, 106),
-            "gain": per_v * 2,
-            "ps_cap_delta": -cap_drop,
-            "short": f"{tier_ico}体能意识各+{per_v}(上限-{cap_drop})",
-        }
+        is_gold_cold_temper_plus = (
+            plus_cnt >= 1
+            or tier_color == "gold"
+            or per_v >= 85
+            or cap_drop >= 18
+            or (price is not None and price >= 95)
+        )
+        if is_gold_cold_temper_plus:
+            base_id = 0
+            unmatched_reason = "blizzard_new_card_cold_temper_plus"
+            explicit_inferred_spec = {
+                "stats": [104, 106],
+                "per_stat_gain": per_v,
+                "ps_cap_delta": -cap_drop,
+            }
+        else:
+            base_id = 30307
+            reason = "blizzard_cold_temper_30307"
+            visual_override = {
+                "stat": 0,
+                "stats": (104, 106),
+                "gain": per_v * 2,
+                "ps_cap_delta": -cap_drop,
+                "short": f"🟣体能意识各+{per_v}(上限-{cap_drop})",
+            }
 
     # ── 2.8 雪原紫卡「高端购物」（#30311：步行街金色和彩色扭蛋出现概率+5%，扭蛋价格+15）──
     elif (
@@ -1203,20 +1390,40 @@ def match_gacha_card_from_text(
                     "short": f"✨随机属性+{g_val}",
                 }
 
+    inferred_spec = (
+        dict(explicit_inferred_spec)
+        if isinstance(explicit_inferred_spec, dict)
+        else _infer_gasha_card_spec_from_text(
+            title=card_title,
+            card_desc=card_desc,
+            tier_color=tier_color,
+            price=price,
+            nums_plus=nums_plus,
+            plus_ranges=plus_ranges,
+            visual_override=visual_override,
+        )
+    )
+
     if base_id <= 0:
-        return {
+        out_unmatched: dict[str, Any] = {
             "matched": False,
             "base_cfg_id": 0,
             "cfg_id": 0,
             "upgrade_tier": upgrade_tier,
             "price": price,
+            "ocr_price": ocr_price,
             "title": title,
+            "card_title": card_title,
             "body": body,
+            "card_desc": card_desc,
             "enh_line": enh_line,
             "tier_color": tier_color,
-            "reason": "unmatched_card_text",
+            "reason": unmatched_reason,
             "confidence": 0.0,
         }
+        if inferred_spec:
+            out_unmatched["inferred_spec"] = inferred_spec
+        return out_unmatched
 
     cfg_id = _compose_upgraded_cfg_id(base_id, upgrade_tier)
     # 常规增强款（tier=1）：若 OCR 已清晰读出 `[增强] 额外获得...` 的精确属性增量，直传给下游估值器避免依赖近似倍率
@@ -1238,8 +1445,11 @@ def match_gacha_card_from_text(
         "cfg_id": cfg_id,
         "upgrade_tier": upgrade_tier,
         "price": price,
+        "ocr_price": ocr_price,
         "title": title,
+        "card_title": card_title,
         "body": body,
+        "card_desc": card_desc,
         "enh_line": enh_line,
         "tier_color": tier_color,
         "reason": reason,
@@ -1247,6 +1457,8 @@ def match_gacha_card_from_text(
     }
     if visual_override is not None:
         out["visual_override"] = visual_override
+    if inferred_spec:
+        out["inferred_spec"] = inferred_spec
     return out
 
 
@@ -1597,6 +1809,7 @@ def parse_blizzard_unknown_gacha_frame(
     base_pool: list[dict],
     target_slots: set[int] | list[int] | tuple[int, ...],
     ocr_engine: Optional[locr.LocalOcrEngine] = None,
+    foreground_verified: bool = False,
 ) -> dict[str, Any]:
     """
     雪原未知 30xxx 单/双槽按需增量 OCR：
@@ -1711,6 +1924,7 @@ def parse_blizzard_unknown_gacha_frame(
         }
 
     resolved_by_idx: dict[int, dict[str, Any]] = {}
+    card_observations_by_idx: dict[int, dict[str, Any]] = {}
     cards_diag: list[dict[str, Any]] = []
 
     for idx in sorted(ocr_slots_set):
@@ -1747,9 +1961,18 @@ def parse_blizzard_unknown_gacha_frame(
 
         # 日志已给出精确价格，直接 price_override 透传，不要求底部价格 OCR 必过且绝不篡改原价/原mates/原cfg_id
         parsed = match_gacha_card_from_text(raw_lines, tier_color=tier_color, price_override=orig_price)
+        ocr_price = parsed.get("ocr_price")
+        if ocr_price is None and foreground_verified:
+            try:
+                ocr_price = _ocr_price_button_fallback(crop, eng)
+            except Exception:
+                ocr_price = None
+        price_aligned = (ocr_price is not None) and (int(ocr_price) == orig_price)
         parsed["idx"] = idx
         parsed["orig_cfg_id"] = orig_cid
         parsed["mates"] = orig_mates
+        parsed["ocr_price"] = ocr_price
+        parsed["price_aligned"] = price_aligned
         parsed["white_ratio"] = round(white_ratios[idx - 1], 3)
         parsed["raw_lines"] = raw_lines
         cards_diag.append(parsed)
@@ -1773,7 +1996,57 @@ def parse_blizzard_unknown_gacha_frame(
                 "title": str(parsed.get("title") or ""),
                 "tier_color": str(tier_color),
                 "confidence": float(parsed.get("confidence", 0.0) or 0.0),
+                "foreground_verified": bool(foreground_verified),
             }
+
+        # gasha_card 解耦采集候选（同时覆盖未命中老母本的全新雪原蛋如 30308 以寒淬骨+）：
+        # 严格执行四重防误截之 UI 结构 + 价格一致 + 剥离紫泡文本层门禁，前景焦点在 emit 处再次硬闸核验。
+        c_title = str(parsed.get("card_title") or _normalize_gacha_card_title(str(parsed.get("title") or "")))
+        c_desc = str(parsed.get("card_desc") or normalize_gacha_card_desc(str(parsed.get("body") or "")))
+        if (
+            price_aligned
+            and c_title
+            and c_desc
+            and not crowd_dict.is_polluted_gasha_ocr_title(c_title, cfg_id=orig_cid)
+            and crowd_dict.is_safe_card_title(c_title)
+            and crowd_dict.is_safe_card_desc(c_desc)
+        ):
+            raw_rsn = str(parsed.get("reason") or "")
+            raw_base = int(parsed.get("base_cfg_id", 0) or 0)
+            # 仅确定性老模板且不违反雪原专属新蛋隔离时才附带 base_cfg_id；新雪原蛋绝不强凑近亲母本
+            safe_base_id = (
+                raw_base
+                if (
+                    parsed.get("matched")
+                    and raw_base > 0
+                    and not crowd_dict.is_approx_gasha_ocr_reason(raw_rsn)
+                    and not (crowd_dict.is_blizzard_exclusive_gasha_id(orig_cid) and raw_base < 30000)
+                )
+                else 0
+            )
+            card_conf = float(parsed.get("confidence", 0.0) or 0.0)
+            if card_conf <= 0.0:
+                card_conf = 0.90 if price_aligned else 0.70
+            card_obs: dict[str, Any] = {
+                "idx": idx,
+                "orig_cfg_id": orig_cid,
+                "price": orig_price,
+                "ocr_price": int(ocr_price),
+                "price_aligned": True,
+                "ui_anchor_verified": True,
+                "foreground_verified": bool(foreground_verified),
+                "upgrade_tier": int(parsed.get("upgrade_tier", 0) or 0),
+                "tier_color": str(tier_color),
+                "card_title": c_title,
+                "card_desc": c_desc,
+                "reason": raw_rsn,
+                "confidence": round(min(1.0, card_conf), 4),
+            }
+            if safe_base_id > 0:
+                card_obs["base_cfg_id"] = safe_base_id
+            if isinstance(parsed.get("inferred_spec"), dict) and parsed["inferred_spec"]:
+                card_obs["inferred_spec"] = dict(parsed["inferred_spec"])
+            card_observations_by_idx[idx] = card_obs
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     any_resolved = bool(resolved_by_idx)
@@ -1785,9 +2058,130 @@ def parse_blizzard_unknown_gacha_frame(
         "mode": "blizzard_unknown_incremental",
         "ocr_slots": sorted(ocr_slots_set),
         "resolved_by_idx": resolved_by_idx,
+        "card_observations_by_idx": card_observations_by_idx,
+        "foreground_verified": bool(foreground_verified),
         "cards": cards_diag,
         "elapsed_ms": elapsed_ms,
     }
+
+
+def emit_visual_blizzard_gasha_card_observations(
+    state: dict,
+    card_observations_by_idx: dict[int, dict[str, Any]],
+    *,
+    expected_pool_sig: Optional[tuple] = None,
+    foreground_verified: Optional[bool] = None,
+) -> int:
+    """
+    将通过四重防误截硬闸与雪原 PPA 紫泡剥离的未知扭蛋卡面观测写入状态机 `_crowd_events`（`type='gasha_card'`）：
+    1. 前景焦点硬闸：抓帧瞬间游戏主窗口必须位于系统前台焦点；
+    2. 日志状态 + UI 结构锚点硬闸：仍在雪原扭蛋非过期池视图、池指纹一致、白底模板与日志 price 一致；
+    3. 仅未知 ID 触发：静态表与 overlay（blizzard_gashapon / 非 provisional gasha_specs）均未命中；
+    4. 文本清洗与隐私闸门：合并空白并剥离 PPA 紫泡后的 `card_desc` 与 `card_title` 通过安全与反聊天过滤。
+    返回成功写入的 `gasha_card` 事件条数。
+    """
+    if not _is_blizzard_state(state):
+        return 0
+    if state.get("gasha_pool_stale") or not isinstance(card_observations_by_idx, dict) or not card_observations_by_idx:
+        return 0
+    if expected_pool_sig is not None and build_blizzard_gacha_pool_sig(state) != expected_pool_sig:
+        return 0
+
+    g_list = state.get("gashapon_list")
+    if not isinstance(g_list, list) or not g_list:
+        return 0
+
+    emitted_cids = state.setdefault("_gasha_card_emitted_cids", set())
+    if not isinstance(emitted_cids, set):
+        emitted_cids = set()
+        state["_gasha_card_emitted_cids"] = emitted_cids
+
+    emitted = 0
+    for pos, g in enumerate(g_list, 1):
+        if not isinstance(g, dict):
+            continue
+        slot_i = int(g.get("idx", pos) or pos)
+        entry = card_observations_by_idx.get(slot_i)
+        if not isinstance(entry, dict):
+            continue
+        orig_cid = int(g.get("cfg_id", 0) or 0)
+        entry_orig = int(entry.get("orig_cfg_id", 0) or 0)
+        if orig_cid <= 0 or (entry_orig > 0 and entry_orig != orig_cid):
+            continue
+        if orig_cid in emitted_cids:
+            continue
+
+        # 硬闸 1：前景焦点
+        eff_fg = bool(entry.get("foreground_verified", False)) if foreground_verified is None else bool(foreground_verified)
+        if not eff_fg:
+            continue
+
+        # 硬闸 2：UI 结构锚点 + 日志 price 一致
+        if not bool(entry.get("ui_anchor_verified", False)) or not bool(entry.get("price_aligned", False)):
+            continue
+        log_price = int(g.get("price", 0) or 0)
+        ocr_price = entry.get("ocr_price")
+        if ocr_price is None or int(ocr_price) != log_price:
+            continue
+
+        # 硬闸 3：仅静态表与 overlay 均未命中时触发
+        trans_ids = [int(x) for x in (g.get("trans_id_list") or []) if isinstance(x, int) and x > 0]
+        if 30000 <= orig_cid < 40000:
+            st_base, _ = resolve_blizzard_gashapon_base_and_tier(orig_cid, trans_id_list=trans_ids)
+            if st_base is not None:
+                continue
+            if crowd_dict.lookup_overlay_blizzard_gasha(orig_cid, trans_id_list=trans_ids) is not None:
+                continue
+            ov_spec = crowd_dict.lookup_overlay_gasha_spec(orig_cid, "blizzard", trans_id_list=trans_ids)
+            if isinstance(ov_spec, dict) and not ov_spec.get("provisional"):
+                continue
+        else:
+            continue
+
+        # 硬闸 4 + 第 5 条真机排雷：再次规范化并剥离雪原 PPA 紫泡/火焰泡，拦截聊天文本与隐私串
+        card_title = _normalize_gacha_card_title(str(entry.get("card_title") or ""))
+        card_desc = normalize_gacha_card_desc(str(entry.get("card_desc") or ""))
+        if (
+            not card_title
+            or not card_desc
+            or crowd_dict.is_polluted_gasha_ocr_title(card_title, cfg_id=orig_cid)
+            or not crowd_dict.is_safe_card_title(card_title)
+            or not crowd_dict.is_safe_card_desc(card_desc)
+        ):
+            continue
+
+        upg_t = int(entry.get("upgrade_tier", 0) or 0)
+        if trans_ids and trans_ids[-1] == orig_cid and 1 <= len(trans_ids) <= 3:
+            upg_t = len(trans_ids) - 1
+
+        ev: dict[str, Any] = {
+            "type": "gasha_card",
+            "chapter_cfg_id": int(state.get("chapter_cfg_id", 6) or 6),
+            "chapter_family": "blizzard",
+            "round": int(state.get("exp_round") or state.get("round") or 0),
+            "cfg_id": orig_cid,
+            "price": log_price,
+            "upgrade_tier": upg_t,
+            "trans_id_list": trans_ids,
+            "tier_color": str(entry.get("tier_color") or ""),
+            "card_title": card_title,
+            "card_desc": card_desc,
+            "reason": str(entry.get("reason") or ""),
+            "confidence": round(min(1.0, float(entry.get("confidence", 0.0) or 0.0)), 4),
+            "foreground_verified": True,
+            "ui_anchor_verified": True,
+            "price_aligned": True,
+        }
+        base_id = int(entry.get("base_cfg_id", 0) or 0)
+        if base_id > 0 and not (crowd_dict.is_blizzard_exclusive_gasha_id(orig_cid) and base_id < 30000):
+            ev["base_cfg_id"] = base_id
+        if isinstance(entry.get("inferred_spec"), dict) and entry["inferred_spec"]:
+            ev["inferred_spec"] = dict(entry["inferred_spec"])
+
+        crowd_dict.append_crowd_event(state, ev)
+        emitted_cids.add(orig_cid)
+        emitted += 1
+    return emitted
 
 
 def apply_visual_blizzard_unknown_gacha_to_state(
@@ -1795,6 +2189,7 @@ def apply_visual_blizzard_unknown_gacha_to_state(
     resolved_by_idx: dict[int, dict[str, Any]],
     *,
     expected_pool_sig: Optional[tuple] = None,
+    foreground_verified: Optional[bool] = None,
 ) -> bool:
     """
     将雪原未知 30xxx 单槽 OCR 命中结果安全写入进程/状态机内存缓存并绑定回当前扭蛋槽：
@@ -1868,8 +2263,14 @@ def apply_visual_blizzard_unknown_gacha_to_state(
                     raw_reason,
                     title=raw_title,
                 )
+            eff_fg_ocr = (
+                bool(foreground_verified)
+                if foreground_verified is not None
+                else bool(entry.get("foreground_verified", False))
+            )
             if (
-                conf_val >= crowd_dict.MIN_GASHA_OCR_CONFIDENCE
+                eff_fg_ocr
+                and conf_val >= crowd_dict.MIN_GASHA_OCR_CONFIDENCE
                 and not crowd_dict.is_approx_gasha_ocr_reason(raw_reason)
                 and not crowd_dict.is_polluted_gasha_ocr_title(raw_title, cfg_id=orig_cid)
             ):
@@ -1952,6 +2353,7 @@ class GachaChainAutoCaptureController:
         is_blizzard_pool_still_pending: Optional[Callable[[tuple], bool]] = None,
         get_blizzard_parse_context: Optional[Callable[[tuple], tuple[Optional[list[dict]], Optional[set[int]]]]] = None,
         capture_fn: Optional[Callable[[], Any]] = None,
+        is_foreground_fn: Optional[Callable[[], bool]] = None,
         ocr_engine: Optional[locr.LocalOcrEngine] = None,
         initial_delay_sec: float = 0.75,
         blizzard_initial_delay_sec: float = 0.35,
@@ -1969,6 +2371,7 @@ class GachaChainAutoCaptureController:
         self.is_blizzard_pool_still_pending = is_blizzard_pool_still_pending
         self.get_blizzard_parse_context = get_blizzard_parse_context
         self.capture_fn = capture_fn
+        self.is_foreground_fn = is_foreground_fn
         self.ocr_engine = ocr_engine
         self.initial_delay_sec = max(0.0, float(initial_delay_sec))
         self.blizzard_initial_delay_sec = max(0.0, float(blizzard_initial_delay_sec))
@@ -2146,8 +2549,23 @@ class GachaChainAutoCaptureController:
             return res.get("image") if res.get("ok") else None
         return res
 
+    def _check_game_foreground(self) -> bool:
+        if callable(self.is_foreground_fn):
+            try:
+                return bool(self.is_foreground_fn())
+            except Exception:
+                return False
+        if callable(self.capture_fn):
+            # 注入了自定义 capture_fn（如离线单测）但未注入前台探针时，保守视为未确认前台
+            return False
+        try:
+            return bool(sc.is_game_window_foreground())
+        except Exception:
+            return False
+
     def _run_blizzard_unknown_once(self, pool_sig: tuple, gen_i: int, delay_sec: float) -> None:
         last_parsed: dict[str, Any] = {"ok": False, "all_resolved": False, "reason": "cancelled"}
+        collected_card_obs: dict[int, dict[str, Any]] = {}
         try:
             if delay_sec > 0:
                 time.sleep(delay_sec)
@@ -2172,6 +2590,7 @@ class GachaChainAutoCaptureController:
                 if not base_pool_ctx or not rem_targets:
                     last_parsed = {"ok": bool(resolved_slots_done), "all_resolved": True, "reason": "no_target_slots"}
                     return
+                fg_before = self._check_game_foreground()
                 try:
                     frame = self._capture_frame()
                 except Exception:
@@ -2181,12 +2600,20 @@ class GachaChainAutoCaptureController:
                         time.sleep(self.retry_delay_sec)
                         continue
                     return
+                fg_verified = fg_before and self._check_game_foreground()
                 parsed = parse_blizzard_unknown_gacha_frame(
                     frame,
                     base_pool=base_pool_ctx,
                     target_slots=rem_targets,
                     ocr_engine=self.ocr_engine,
+                    foreground_verified=fg_verified,
                 )
+                if isinstance(parsed.get("card_observations_by_idx"), dict):
+                    for k_obs, v_obs in parsed["card_observations_by_idx"].items():
+                        if isinstance(v_obs, dict) and v_obs.get("foreground_verified"):
+                            collected_card_obs[int(k_obs)] = dict(v_obs)
+                if collected_card_obs:
+                    parsed["card_observations_by_idx"] = dict(collected_card_obs)
                 last_parsed = parsed
                 self._record_diag(0, attempt, parsed)
                 if parsed.get("ok") and parsed.get("resolved_by_idx"):
@@ -2216,8 +2643,11 @@ class GachaChainAutoCaptureController:
                     self._in_flight_blizzard_sig = None
                     should_notify_finish = (not self._closed)
             if should_notify_finish and callable(self.on_blizzard_unknown_finished):
+                final_payload = dict(last_parsed)
+                if collected_card_obs and "card_observations_by_idx" not in final_payload:
+                    final_payload["card_observations_by_idx"] = dict(collected_card_obs)
                 try:
-                    self.on_blizzard_unknown_finished(pool_sig, dict(last_parsed))
+                    self.on_blizzard_unknown_finished(pool_sig, final_payload)
                 except Exception:
                     pass
 
